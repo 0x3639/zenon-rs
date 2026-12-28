@@ -1,10 +1,6 @@
-//! 1:1 port of Go `rpc/api/subscribe/*_test.go` (all 23 tests across 5 files)
-//! plus `#322` shutdown/install-race/double-start regression tests:
-//! - `api_internal_test.go` (10)
-//! - `api_test.go` (1)
-//! - `async_delivery_test.go` (7)
-//! - `insert_momentum_broadcast_test.go` (1) + `insert_momentum_test.go` (1)
-//! - `teardown_test.go` (3)
+//! `ledger.subscribe`: what the subscribers are told, the limits, and that a slow or vanished
+//! client costs nobody else anything. What goes over the wire is replayed from go-zenon-v1 in
+//! `tests/rpc_v1_parity/ws.rs`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -14,26 +10,27 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::io::{
+    AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
+};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use zenon_chain::MomentumEventListener;
 use zenon_common::types::{Address, Hash};
 use zenon_nom::{
     AccountBlock as NomAccountBlock, DescendantBlocks, DetailedMomentum, Momentum as NomMomentum,
     BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
+    MAX_DESCENDANT_DEPTH,
 };
 
 use crate::rpc::api::subscribe::api::{
-    account_block_events, SubscribeServer, DEFAULT_MAX_SUBSCRIPTIONS, ERR_SUBSCRIBE_BACKLOG_FULL,
-    ERR_SUBSCRIBE_SERVER_STOPPED, ERR_SUBSCRIPTION_LIMIT_REACHED, INSTALL_SIZE,
-};
-use crate::rpc::api::subscribe::subscription::{
-    SubscriptionOptions, SubscriptionType, DELIVER_QUEUE_SIZE,
+    account_block_events, SubscribeServer, DEFAULT_MAX_SUBSCRIPTIONS,
+    ERR_SUBSCRIPTION_LIMIT_REACHED,
 };
 use crate::rpc::server::json::read_next_json_value;
 use crate::rpc::server::{
-    dial_in_proc, CodecOption, JsonWriter, RpcService, Server, ServerCodec, ServiceBuilder,
-    StreamCodec, MAX_PENDING_NOTIFICATIONS,
+    dial_in_proc, CodecOption, Server, ServerCodec, StreamCodec, ERR_TOO_MANY_SUBSCRIPTIONS,
+    MAX_QUEUED_NOTIFICATIONS,
 };
 use crate::zenon::mock::{new_mock_zenon, MockZenon};
 use crate::zenon::Zenon;
@@ -62,22 +59,9 @@ async fn wait_live(server: &SubscribeServer, want: usize) {
     }
 }
 
-async fn wait_installed(server: &SubscribeServer, ty: SubscriptionType, want: usize) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server.installed_count(ty) != want {
-        if Instant::now() > deadline {
-            panic!(
-                "installed({ty:?}) = {}, want {want}",
-                server.installed_count(ty)
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-}
-
 /// Custom AsyncWrite wrapper whose writes fail once `fail` is flipped on.
 struct FailableWrite {
-    inner: tokio::io::WriteHalf<DuplexStream>,
+    inner: WriteHalf<DuplexStream>,
     fail: Arc<AtomicBool>,
 }
 
@@ -111,7 +95,7 @@ impl AsyncWrite for FailableWrite {
 
 /// Custom AsyncWrite wrapper that blocks writes once `block` is enabled until `release` notifies.
 struct GateAfterWrite {
-    inner: tokio::io::WriteHalf<DuplexStream>,
+    inner: WriteHalf<DuplexStream>,
     block: Arc<AtomicBool>,
     release: Arc<Notify>,
     in_gate: Arc<AtomicBool>,
@@ -142,8 +126,8 @@ impl AsyncWrite for GateAfterWrite {
 }
 
 async fn raw_subscribe(
-    client_w: &mut tokio::io::WriteHalf<DuplexStream>,
-    client_r: &mut BufReader<tokio::io::ReadHalf<DuplexStream>>,
+    client_w: &mut WriteHalf<DuplexStream>,
+    client_r: &mut BufReader<ReadHalf<DuplexStream>>,
     id: usize,
     params: &str,
 ) -> String {
@@ -158,128 +142,106 @@ async fn raw_subscribe(
     val["result"].as_str().unwrap().to_owned()
 }
 
-// ---------------------------------------------------------------------------
-// 1. api_internal_test.go (10 tests)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_subscribe_backlog_full_does_not_block() {
-    let mock = new_mock_zenon();
-    // Do NOT start worker so install_tx fills up at INSTALL_SIZE.
-    let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.set_max_subscriptions(INSTALL_SIZE + 10);
-    sub_srv.init().unwrap();
-
-    let rpc_srv = Server::new();
-    rpc_srv.set_max_subscriptions_per_conn(INSTALL_SIZE + 10);
-    rpc_srv
-        .register_name("ledger", sub_srv.api().as_ref())
-        .unwrap();
-    let client = dial_in_proc(Arc::clone(&rpc_srv));
-
-    let mut subs = Vec::new();
-    for _ in 0..INSTALL_SIZE {
-        subs.push(
-            client
-                .subscribe::<Value>("ledger", vec![json!("momentums")], 1)
-                .await
-                .unwrap(),
-        );
-    }
-
-    // Next subscribe must fail immediately with ERR_SUBSCRIBE_BACKLOG_FULL (never block).
-    let err = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.subscribe::<Value>("ledger", vec![json!("momentums")], 1),
-    )
-    .await
-    .expect("subscribe blocked on full backlog")
-    .err()
-    .expect("expected backlog full error");
-    assert_eq!(err.message(), ERR_SUBSCRIBE_BACKLOG_FULL);
-
-    drop(subs);
-    client.close().await;
-    rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
-    mock.stop_panic();
+/// A client that reads only when it is told to, over a connection that holds little.
+struct SlowClient {
+    read: BufReader<ReadHalf<DuplexStream>>,
+    write: WriteHalf<DuplexStream>,
+    served: JoinHandle<()>,
 }
 
-#[tokio::test]
-async fn test_rejected_subscribe_leaves_no_handler_owned_subscription() {
-    let mock = new_mock_zenon();
-    let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.set_max_subscriptions(INSTALL_SIZE + 10);
-    sub_srv.init().unwrap();
-
-    // Fill backlog without worker running.
-    let fill_rpc = Server::new();
-    fill_rpc.set_max_subscriptions_per_conn(INSTALL_SIZE + 10);
-    fill_rpc
-        .register_name("ledger", sub_srv.api().as_ref())
-        .unwrap();
-    let fill_client = dial_in_proc(Arc::clone(&fill_rpc));
-    let mut held = Vec::new();
-    for _ in 0..INSTALL_SIZE {
-        held.push(
-            fill_client
-                .subscribe::<Value>("ledger", vec![json!("momentums")], 1)
-                .await
-                .unwrap(),
-        );
-    }
-
-    // Probe service verifies notifier does NOT hold a subscription after backlog rejection.
-    struct BacklogProbe {
-        sub_srv: Arc<SubscribeServer>,
-        rejected_without_sub: Arc<AtomicBool>,
-    }
-    impl RpcService for BacklogProbe {
-        fn register(&self, builder: &mut ServiceBuilder) {
-            let srv = Arc::clone(&self.sub_srv);
-            let flag = Arc::clone(&self.rejected_without_sub);
-            builder.subscription("momentums", move |ctx, _args| {
-                let res = srv.subscribe_with_ctx(&ctx, SubscriptionOptions::momentums());
-                if let Err(ref e) = res {
-                    if e.message() == ERR_SUBSCRIBE_BACKLOG_FULL {
-                        let notifier = ctx.notifier().unwrap();
-                        // If no subscription was created before rejecting, take_subscription() is None.
-                        if notifier.take_subscription().is_none() {
-                            flag.store(true, Ordering::Release);
-                        }
-                    }
-                }
-                res
-            });
+impl SlowClient {
+    fn connect(server: &Arc<Server>) -> Self {
+        let (server_end, client_end) = tokio::io::duplex(64);
+        let (read, write) = tokio::io::split(server_end);
+        let codec = StreamCodec::new(read, write, "slow");
+        let server = Arc::clone(server);
+        let served = tokio::spawn(async move { server.serve_codec(codec, CodecOption(0)).await });
+        let (read, write) = tokio::io::split(client_end);
+        let read = BufReader::new(read);
+        Self {
+            read,
+            write,
+            served,
         }
     }
 
-    let flag = Arc::new(AtomicBool::new(false));
-    let probe_rpc = Server::new();
-    probe_rpc
-        .register_name(
-            "ledger",
-            &BacklogProbe {
-                sub_srv: Arc::clone(&sub_srv),
-                rejected_without_sub: Arc::clone(&flag),
-            },
-        )
-        .unwrap();
-    let probe_client = dial_in_proc(Arc::clone(&probe_rpc));
-    let err = probe_client
-        .subscribe::<Value>("ledger", vec![json!("momentums")], 1)
-        .await
-        .err()
-        .expect("backlog rejection expected");
-    assert_eq!(err.message(), ERR_SUBSCRIBE_BACKLOG_FULL);
-    assert!(flag.load(Ordering::Acquire));
+    async fn call(&mut self, id: usize, method: &str, params: Value) {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let call = format!("{call}\n");
+        self.write.write_all(call.as_bytes()).await.unwrap();
+    }
 
-    drop(held);
-    probe_client.close().await;
-    fill_client.close().await;
-    probe_rpc.stop();
-    fill_rpc.stop();
-    sub_srv.stop().await.unwrap();
+    /// Waits until the server has started to send something, without taking it.
+    async fn wait_for_bytes(&mut self) {
+        assert!(!self.read.fill_buf().await.unwrap().is_empty());
+    }
+
+    async fn next(&mut self) -> Value {
+        let message = read_next_json_value(&mut self.read);
+        let message = tokio::time::timeout(Duration::from_secs(3), message).await;
+        serde_json::from_slice(&message.expect("nothing comes").unwrap()).unwrap()
+    }
+
+    async fn hang_up(self) {
+        drop((self.read, self.write));
+        self.served.await.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_rejected_subscribe_leaves_no_subscription_behind() {
+    // A call over the global limit takes nothing from what its connection may have, and one over
+    // the connection's limit takes nothing from what the server may have.
+    let mock = new_mock_zenon();
+    let sub_srv = SubscribeServer::new(mock.chain());
+    sub_srv.set_max_subscriptions(3);
+    let rpc_srv = Server::new();
+    rpc_srv.set_max_subscriptions_per_conn(2);
+    rpc_srv
+        .register_name("ledger", sub_srv.api().as_ref())
+        .unwrap();
+    let momentums = || vec![json!("momentums")];
+
+    let one = dial_in_proc(Arc::clone(&rpc_srv));
+    let held = [
+        one.subscribe::<Value>("ledger", momentums(), 1)
+            .await
+            .unwrap(),
+        one.subscribe::<Value>("ledger", momentums(), 1)
+            .await
+            .unwrap(),
+    ];
+    for _ in 0..3 {
+        let refused = one.subscribe::<Value>("ledger", momentums(), 1).await;
+        let refused = refused.err().expect("a third one on this connection");
+        assert_eq!(refused.message(), ERR_TOO_MANY_SUBSCRIPTIONS);
+    }
+    assert_eq!(sub_srv.live_subscriptions(), 2);
+
+    let two = dial_in_proc(Arc::clone(&rpc_srv));
+    let third = two.subscribe::<Value>("ledger", momentums(), 1).await;
+    let third = third.expect("the server has room for one more");
+    for _ in 0..3 {
+        let refused = two.subscribe::<Value>("ledger", momentums(), 1).await;
+        let refused = refused.err().expect("a fourth one on this server");
+        assert_eq!(refused.message(), ERR_SUBSCRIPTION_LIMIT_REACHED);
+    }
+    for sub in held {
+        sub.unsubscribe().await;
+    }
+    let fourth = two.subscribe::<Value>("ledger", momentums(), 1).await;
+    let fourth = fourth.expect("this connection still has room for one more");
+    assert_eq!(sub_srv.live_subscriptions(), 2);
+
+    drop((third, fourth));
+    one.close().await;
+    two.close().await;
+    wait_live(&sub_srv, 0).await;
+    rpc_srv.stop();
     mock.stop_panic();
 }
 
@@ -292,7 +254,6 @@ async fn test_global_subscription_limit_and_configured_limit() {
     assert_eq!(sub_srv.max_subscriptions(), DEFAULT_MAX_SUBSCRIPTIONS);
     sub_srv.set_max_subscriptions(3);
     assert_eq!(sub_srv.max_subscriptions(), 3);
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -342,7 +303,7 @@ async fn test_global_subscription_limit_and_configured_limit() {
     wait_live(&sub_srv, 0).await;
 
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -351,7 +312,6 @@ async fn test_unsubscribe_churn_does_not_starve_global_capacity() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
     sub_srv.set_max_subscriptions(4);
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -370,16 +330,15 @@ async fn test_unsubscribe_churn_does_not_starve_global_capacity() {
     wait_live(&sub_srv, 0).await;
     client.close().await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
 #[tokio::test]
-async fn test_client_letting_go_reclaims_slot_and_watcher_idempotent() {
+async fn test_client_letting_go_reclaims_slot() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
     sub_srv.set_max_subscriptions(2);
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -393,7 +352,7 @@ async fn test_client_letting_go_reclaims_slot_and_watcher_idempotent() {
             .subscribe::<Value>("ledger", vec![json!("momentums")], 2)
             .await
             .unwrap();
-        wait_installed(&sub_srv, SubscriptionType::Momentums, 1).await;
+        assert_eq!(sub_srv.live_subscriptions(), 1);
         // Dropping without explicit unsubscribe triggers Drop + conn close.
         drop(sub);
         client.close().await;
@@ -401,7 +360,7 @@ async fn test_client_letting_go_reclaims_slot_and_watcher_idempotent() {
     wait_live(&sub_srv, 0).await;
 
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -410,7 +369,6 @@ async fn test_global_subscription_limit_under_concurrent_admission() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
     sub_srv.set_max_subscriptions(5);
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -452,96 +410,102 @@ async fn test_global_subscription_limit_under_concurrent_admission() {
     }
     wait_live(&sub_srv, 0).await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
 // ---------------------------------------------------------------------------
-// 2. api_test.go (1 test) + #322 double-start / post-stop-start / stop-vs-install
+// Start and stop
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_subscribe_after_stop_fails_and_lifecycle_idempotent() {
+async fn test_start_and_stop_are_idempotent_and_final() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
-    sub_srv.start().unwrap();
-    // Double start is a safe no-op (no duplicate listener).
-    sub_srv.start().unwrap();
-
     let rpc_srv = Server::new();
     rpc_srv
         .register_name("ledger", sub_srv.api().as_ref())
         .unwrap();
     let client = dial_in_proc(Arc::clone(&rpc_srv));
+    let chain = mock.chain();
+    let listener = Arc::clone(&sub_srv) as Arc<dyn MomentumEventListener>;
 
-    sub_srv.stop().await.unwrap();
-    // Second stop is idempotent.
-    sub_srv.stop().await.unwrap();
-    // Start after stop returns an error instead of leaking a listener.
+    // A second start adds no second listener: one stop takes it away.
+    sub_srv.start().unwrap();
+    sub_srv.start().unwrap();
+    assert!(sub_srv.is_started() && chain.is_registered(&listener));
+    sub_srv.stop();
+    assert!(!sub_srv.is_started() && !chain.is_registered(&listener));
+    sub_srv.stop();
+    // There is no way back.
     assert!(sub_srv.start().is_err());
+    assert!(!sub_srv.is_started() && !chain.is_registered(&listener));
 
-    let err = client
-        .subscribe::<Value>("ledger", vec![json!("momentums")], 2)
+    // Clients may subscribe all the same: nothing will come up.
+    let late = client
+        .subscribe::<Value>("ledger", vec![json!("momentums")], 8)
         .await
-        .err()
-        .expect("subscribe after stop must fail");
-    assert_eq!(err.message(), ERR_SUBSCRIBE_SERVER_STOPPED);
-
+        .expect("a subscription after the stop");
+    assert_eq!(sub_srv.live_subscriptions(), 1);
+    late.unsubscribe().await;
+    assert_eq!(sub_srv.live_subscriptions(), 0);
     client.close().await;
     rpc_srv.stop();
     mock.stop_panic();
 }
 
-#[tokio::test]
-async fn test_stop_overlapping_with_concurrent_installs_does_not_deadlock() {
-    // Direct regression test for #322 Finding 1: SubscribeServer::stop() overlapping with
-    // active install() calls must complete promptly without self-deadlocking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stop_during_subscribes_and_momentums_does_not_deadlock() {
     for _ in 0..5 {
         let mock = new_mock_zenon();
         let sub_srv = SubscribeServer::new(mock.chain());
-        sub_srv.init().unwrap();
         sub_srv.start().unwrap();
-
         let rpc_srv = Server::new();
         rpc_srv
             .register_name("ledger", sub_srv.api().as_ref())
             .unwrap();
 
-        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
         for _ in 0..8 {
-            let c = dial_in_proc(Arc::clone(&rpc_srv));
-            let c_clone = c.clone();
-            tokio::spawn(async move {
-                let _ = c_clone
-                    .subscribe::<Value>("ledger", vec![json!("momentums")], 2)
-                    .await;
-            });
-            clients.push(c);
+            let client = dial_in_proc(Arc::clone(&rpc_srv));
+            tasks.push(tokio::spawn(async move {
+                let sub = client
+                    .subscribe::<Value>("ledger", vec![json!("momentums")], 32)
+                    .await
+                    .unwrap();
+                drop(sub);
+                client.close().await;
+            }));
         }
+        let telling = Arc::clone(&sub_srv);
+        tasks.push(tokio::spawn(async move {
+            for height in 1..=20 {
+                telling.insert_momentum(&momentum_at(height));
+            }
+        }));
+        let stopping = Arc::clone(&sub_srv);
+        tasks.push(tokio::spawn(async move { stopping.stop() }));
 
-        tokio::time::timeout(Duration::from_secs(3), sub_srv.stop())
-            .await
-            .expect("SubscribeServer::stop deadlocked during concurrent installs")
-            .unwrap();
-
-        for c in clients {
-            c.close().await;
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("deadlock")
+                .unwrap();
         }
+        wait_live(&sub_srv, 0).await;
         rpc_srv.stop();
         mock.stop_panic();
     }
 }
 
 // ---------------------------------------------------------------------------
-// 3. insert_momentum_test.go & insert_momentum_broadcast_test.go (2 tests)
+// What a momentum tells
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn test_insert_momentum_descendant_notified_once_and_order() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -554,7 +518,7 @@ async fn test_insert_momentum_descendant_notified_once_and_order() {
         .subscribe::<Value>("ledger", vec![json!("allAccountBlocks")], 8)
         .await
         .unwrap();
-    wait_installed(&sub_srv, SubscriptionType::AllAccountBlocks, 1).await;
+    assert_eq!(sub_srv.live_subscriptions(), 1);
 
     let child_listed = NomAccountBlock {
         hash: Hash::new(b"child-listed"),
@@ -572,12 +536,6 @@ async fn test_insert_momentum_descendant_notified_once_and_order() {
         descendant_blocks: DescendantBlocks(vec![child_unlisted.clone(), child_listed.clone()]),
         ..Default::default()
     };
-
-    let flattened = account_block_events(&[parent.clone(), child_listed.clone()]);
-    assert_eq!(flattened.len(), 3);
-    assert_eq!(flattened[0].hash, parent.hash);
-    assert_eq!(flattened[1].hash, child_unlisted.hash);
-    assert_eq!(flattened[2].hash, child_listed.hash);
 
     let dm = DetailedMomentum {
         momentum: NomMomentum {
@@ -602,19 +560,18 @@ async fn test_insert_momentum_descendant_notified_once_and_order() {
     sub.unsubscribe().await;
     client.close().await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
 // ---------------------------------------------------------------------------
-// 4. async_delivery_test.go (7 tests) & teardown_test.go (3 tests)
+// Clients that are slow or go away
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn test_blocked_connection_does_not_stall_healthy_subscriber_and_preserves_order() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -644,7 +601,7 @@ async fn test_blocked_connection_does_not_stall_healthy_subscriber_and_preserves
     });
 
     raw_subscribe(&mut c_w, &mut c_r, 1, r#"["momentums"]"#).await;
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 1).await;
+    assert_eq!(sub_srv.live_subscriptions(), 1);
     block_flag.store(true, Ordering::Release);
 
     // Healthy subscriber.
@@ -653,7 +610,7 @@ async fn test_blocked_connection_does_not_stall_healthy_subscriber_and_preserves
         .subscribe::<Value>("ledger", vec![json!("momentums")], 32)
         .await
         .unwrap();
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 2).await;
+    assert_eq!(sub_srv.live_subscriptions(), 2);
 
     // Broadcast ordered sequence; healthy subscriber receives all in exact height order quickly.
     for h in 1..=10u64 {
@@ -667,8 +624,8 @@ async fn test_blocked_connection_does_not_stall_healthy_subscriber_and_preserves
         assert_eq!(ev[0]["height"], json!(h));
     }
 
-    // Overflowing the blocked connection's deliver queue drops only its events, not healthy's.
-    for h in 11..=(11 + DELIVER_QUEUE_SIZE as u64 + 10) {
+    // Whoever inserts a momentum is not held up by a full queue either.
+    for h in 11..=(11 + MAX_QUEUED_NOTIFICATIONS as u64 + 10) {
         sub_srv.insert_momentum(&momentum_at(h));
     }
     // Disconnect during blocked write reclaims slot.
@@ -684,7 +641,7 @@ async fn test_blocked_connection_does_not_stall_healthy_subscriber_and_preserves
     healthy.close().await;
     wait_live(&sub_srv, 0).await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -692,7 +649,6 @@ async fn test_blocked_connection_does_not_stall_healthy_subscriber_and_preserves
 async fn test_terminal_write_failure_reclaims_subscriptions_once() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -743,70 +699,46 @@ async fn test_terminal_write_failure_reclaims_subscriptions_once() {
     healthy.close().await;
     wait_live(&sub_srv, 0).await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
 #[tokio::test]
-async fn test_overflow_before_activation_tears_down_connection() {
+async fn test_events_before_the_subscribe_reply_follow_it() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
-    sub_srv.start().unwrap();
-
     let rpc_srv = Server::new();
     rpc_srv
         .register_name("ledger", sub_srv.api().as_ref())
         .unwrap();
 
-    // Gate the subscribe reply itself so notifier stays unactivated while events overflow
-    // MAX_PENDING_NOTIFICATIONS (128).
-    let (server_end, client_end) = tokio::io::duplex(64 * 1024);
-    let (s_r, s_w) = tokio::io::split(server_end);
-    let (_c_r, mut c_w) = tokio::io::split(client_end);
-    let block_flag = Arc::new(AtomicBool::new(true));
-    let release = Arc::new(Notify::new());
-    let in_gate = Arc::new(AtomicBool::new(false));
-    let gated = GateAfterWrite {
-        inner: s_w,
-        block: Arc::clone(&block_flag),
-        release: Arc::clone(&release),
-        in_gate: Arc::clone(&in_gate),
-    };
-    let codec = StreamCodec::with_timeout(s_r, gated, "gated-reply", Duration::from_secs(10));
-    let srv_clone = Arc::clone(&rpc_srv);
-    let codec_clone = Arc::clone(&codec);
-    let serve_task = tokio::spawn(async move {
-        srv_clone.serve_codec(codec_clone, CodecOption(0)).await;
-    });
-
-    let req = r#"{"jsonrpc":"2.0","id":1,"method":"ledger.subscribe","params":["momentums"]}"#;
-    c_w.write_all(req.as_bytes()).await.unwrap();
-    c_w.write_all(b"\n").await.unwrap();
-    c_w.flush().await.unwrap();
-
-    // Wait until subscription is installed while subscribe reply is still gated.
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 1).await;
-
-    // Push more than MAX_PENDING_NOTIFICATIONS momentums to trigger pre-activation overflow.
-    for h in 1..=(MAX_PENDING_NOTIFICATIONS as u64 + 32) {
-        sub_srv.insert_momentum(&momentum_at(h));
-        if codec.closed().is_cancelled() {
-            break;
-        }
-        tokio::task::yield_now().await;
+    // The client does not even read the answer, which does not fit into the connection.
+    let mut client = SlowClient::connect(&rpc_srv);
+    client
+        .call(1, "ledger.subscribe", json!(["momentums"]))
+        .await;
+    wait_live(&sub_srv, 1).await;
+    let held = MAX_QUEUED_NOTIFICATIONS as u64;
+    for height in 1..=held + 32 {
+        sub_srv.insert_momentum(&momentum_at(height));
     }
 
-    tokio::time::timeout(Duration::from_secs(3), codec.closed().cancelled())
-        .await
-        .expect("pre-activation overflow must tear down connection");
-    block_flag.store(false, Ordering::Release);
-    release.notify_waiters();
-    let _ = serve_task.await;
-    wait_live(&sub_srv, 0).await;
+    // It hears first that it has subscribed, then as much as was kept for it.
+    let reply = client.next().await;
+    assert_eq!(reply["id"], json!(1));
+    for height in 1..=held {
+        let told = client.next().await;
+        assert_eq!(told["params"]["subscription"], reply["result"]);
+        assert_eq!(told["params"]["result"][0]["height"], json!(height));
+    }
+    // It has missed the rest, and is told again from now on.
+    sub_srv.insert_momentum(&momentum_at(held + 33));
+    let told = client.next().await;
+    assert_eq!(told["params"]["result"][0]["height"], json!(held + 33));
 
+    client.hang_up().await;
+    wait_live(&sub_srv, 0).await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
     mock.stop_panic();
 }
 
@@ -814,7 +746,6 @@ async fn test_overflow_before_activation_tears_down_connection() {
 async fn test_teardown_under_concurrent_churn_and_address_filters() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -881,13 +812,9 @@ async fn test_teardown_under_concurrent_churn_and_address_filters() {
     }
     wait_live(&sub_srv, 0).await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
-
-// ---------------------------------------------------------------------------
-// Un-consolidated 1:1 Go `rpc/api/subscribe/*_test.go` tests (M6)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn test_configured_global_subscription_limit() {
@@ -927,7 +854,7 @@ async fn test_configured_global_subscription_limit() {
     wait_live(&sub_srv, 0).await;
     client.close().await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -970,7 +897,7 @@ async fn test_unsubscribe_returns_global_capacity() {
 
     client.close().await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -1010,12 +937,12 @@ async fn test_closed_connections_return_global_capacity() {
 
     c2.close().await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
 #[tokio::test]
-async fn test_watcher_ignores_worker_cleanup_of_left_entry() {
+async fn test_momentum_after_an_unsubscribe_reaches_who_is_left() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
     sub_srv.set_max_subscriptions(4);
@@ -1031,134 +958,126 @@ async fn test_watcher_ignores_worker_cleanup_of_left_entry() {
         .subscribe::<Value>("ledger", vec![json!("momentums")], 4)
         .await
         .unwrap();
-    let s2 = client
+    let mut s2 = client
         .subscribe::<Value>("ledger", vec![json!("momentums")], 4)
         .await
         .unwrap();
-    wait_live(&sub_srv, 2).await;
+    assert_eq!(sub_srv.live_subscriptions(), 2);
 
-    // Unsubscribe s1, then trigger broadcast so worker sees cleaned entry while s2 stays live.
     s1.unsubscribe().await;
-    wait_live(&sub_srv, 1).await;
+    assert_eq!(sub_srv.live_subscriptions(), 1);
     sub_srv.insert_momentum(&momentum_at(77));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let told = tokio::time::timeout(Duration::from_secs(2), s2.recv())
+        .await
+        .expect("the other subscription is not told")
+        .unwrap();
+    assert_eq!(told[0]["height"], json!(77));
     assert_eq!(sub_srv.live_subscriptions(), 1);
 
     s2.unsubscribe().await;
     wait_live(&sub_srv, 0).await;
     client.close().await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
 #[test]
-fn test_account_block_events_order() {
-    let child_a = NomAccountBlock {
-        block_type: BLOCK_TYPE_CONTRACT_SEND,
-        hash: Hash::new(b"child-a"),
-        ..Default::default()
+fn test_account_block_events_order_and_repeats() {
+    fn block(name: &str, descendants: &[&NomAccountBlock]) -> NomAccountBlock {
+        NomAccountBlock {
+            hash: Hash::new(name.as_bytes()),
+            descendant_blocks: DescendantBlocks(descendants.iter().map(|b| (*b).clone()).collect()),
+            ..Default::default()
+        }
+    }
+    let hashes = |blocks: &[&NomAccountBlock]| {
+        let blocks: Vec<_> = blocks.iter().map(|b| (*b).clone()).collect();
+        let events = account_block_events(&blocks);
+        events.into_iter().map(|e| e.hash).collect::<Vec<_>>()
     };
-    let child_b = NomAccountBlock {
-        block_type: BLOCK_TYPE_CONTRACT_SEND,
-        hash: Hash::new(b"child-b"),
-        ..Default::default()
-    };
-    let parent = NomAccountBlock {
-        block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
-        hash: Hash::new(b"parent"),
-        descendant_blocks: DescendantBlocks(vec![child_a.clone(), child_b.clone()]),
-        ..Default::default()
-    };
-    let events = account_block_events(std::slice::from_ref(&parent));
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[0].hash, parent.hash);
-    assert_eq!(events[1].hash, child_a.hash);
-    assert_eq!(events[2].hash, child_b.hash);
+    let grandchild = block("grandchild", &[]);
+    let (a, b) = (block("a", &[&grandchild]), block("b", &[]));
+    let parent = block("parent", &[&a, &b]);
+    let other = block("other", &[]);
+    let depth_first = [parent.hash, a.hash, grandchild.hash, b.hash, other.hash];
+
+    assert_eq!(hashes(&[]), []);
+    assert_eq!(hashes(&[&parent, &other]), depth_first);
+    // A descendant that the momentum lists itself is told once, where it comes up first.
+    assert_eq!(hashes(&[&parent, &b, &other, &a, &parent]), depth_first);
+    assert_eq!(
+        hashes(&[&b, &parent]),
+        [b.hash, parent.hash, a.hash, grandchild.hash]
+    );
+
+    // Blocks without a hash are not repeats of each other.
+    let nameless = NomAccountBlock::default();
+    assert_eq!(hashes(&[&nameless, &nameless]), [Hash::default(); 2]);
+
+    // Descendants of the momentum's blocks are told down to the depth that a block may have.
+    let mut chain = block("level", &[]);
+    for level in 0..MAX_DESCENDANT_DEPTH + 3 {
+        let mut parent = block(&format!("level-{level}"), &[]);
+        parent.descendant_blocks = DescendantBlocks(vec![chain]);
+        chain = parent;
+    }
+    assert_eq!(
+        account_block_events(&[chain]).len(),
+        MAX_DESCENDANT_DEPTH + 1
+    );
 }
 
 #[tokio::test]
-async fn test_blocked_connection_queue_overflow_drops_only_that_subscription() {
+async fn test_slow_connection_misses_only_what_its_queue_cannot_hold() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.start().unwrap();
     let rpc_srv = Server::new();
     rpc_srv
         .register_name("ledger", sub_srv.api().as_ref())
         .unwrap();
-
-    // Healthy subscriber
     let healthy_client = dial_in_proc(Arc::clone(&rpc_srv));
-    let mut healthy_sub = healthy_client
-        .subscribe::<Value>("ledger", vec![json!("momentums")], 512)
+    let mut healthy = healthy_client
+        .subscribe::<Value>("ledger", vec![json!("momentums")], 8)
         .await
         .unwrap();
+    let mut slow = SlowClient::connect(&rpc_srv);
+    slow.call(1, "ledger.subscribe", json!(["momentums"])).await;
+    let id = slow.next().await["result"].clone();
 
-    // Blocked subscriber whose write side gates after subscribe reply
-    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
-    let (server_r, server_w) = tokio::io::split(server_end);
-    let (client_r, mut client_w) = tokio::io::split(client_end);
-    let mut client_r = BufReader::new(client_r);
-
-    let block = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(Notify::new());
-    let in_gate = Arc::new(AtomicBool::new(false));
-    let gated_w = GateAfterWrite {
-        inner: server_w,
-        block: Arc::clone(&block),
-        release: Arc::clone(&release),
-        in_gate: Arc::clone(&in_gate),
-    };
-    let codec = StreamCodec::new(server_r, gated_w, "gated-overflow");
-    let srv_clone = Arc::clone(&rpc_srv);
-    let serve_task = tokio::spawn(async move {
-        srv_clone.serve_codec(codec, CodecOption(0)).await;
-    });
-
-    let _sub_id = raw_subscribe(&mut client_w, &mut client_r, 1, r#"["momentums"]"#).await;
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 2).await;
-
-    // Gate writes for the slow subscriber, trigger 1 event so the delivery task blocks in write_json,
-    // and then push more than DELIVER_QUEUE_SIZE events to overflow only its queue.
-    block.store(true, Ordering::Release);
-    sub_srv.insert_momentum(&momentum_at(1));
-    let gate_deadline = Instant::now() + Duration::from_secs(2);
-    while !in_gate.load(Ordering::Acquire) {
-        assert!(
-            Instant::now() < gate_deadline,
-            "timed out waiting for gated write"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    let total = DELIVER_QUEUE_SIZE as u64 + 64;
-    for h in 2..=total {
-        sub_srv.insert_momentum(&momentum_at(h));
-        if h % 16 == 0 {
-            tokio::task::yield_now().await;
+    // One notification is under way and as many as the queue holds wait behind it.
+    let kept = MAX_QUEUED_NOTIFICATIONS as u64 + 1;
+    for height in 1..=kept + 64 {
+        sub_srv.insert_momentum(&momentum_at(height));
+        if height == 1 {
+            slow.wait_for_bytes().await;
         }
+        let told = tokio::time::timeout(Duration::from_secs(3), healthy.recv()).await;
+        let told = told.expect("held up by the slow connection").unwrap();
+        assert_eq!(told[0]["height"], json!(height));
     }
 
-    // Healthy subscriber receives EVERY momentum in order without losing any,
-    // even while the blocked subscriber's queue overflowed and dropped events.
-    for h in 1..=total {
-        let ev = tokio::time::timeout(Duration::from_secs(3), healthy_sub.recv())
-            .await
-            .expect("healthy subscriber must receive all momentums without stalling")
-            .unwrap();
-        assert_eq!(ev.as_array().unwrap()[0]["height"], json!(h));
+    for height in 1..=kept {
+        let told = slow.next().await;
+        assert_eq!(told["params"]["subscription"], id);
+        assert_eq!(told["params"]["result"][0]["height"], json!(height));
     }
+    // The connection and the subscription are none the worse for it.
+    sub_srv.insert_momentum(&momentum_at(kept + 65));
+    let told = slow.next().await;
+    assert_eq!(told["params"]["result"][0]["height"], json!(kept + 65));
+    slow.call(2, "ledger.unsubscribe", json!([id])).await;
+    assert_eq!(slow.next().await["result"], json!(true));
 
-    release.notify_waiters();
-    healthy_sub.unsubscribe().await;
+    slow.hang_up().await;
     healthy_client.close().await;
+    wait_live(&sub_srv, 0).await;
     rpc_srv.stop();
-    let _ = serve_task.await;
-    sub_srv.stop().await.unwrap();
     mock.stop_panic();
 }
 
 #[tokio::test]
-async fn test_slow_connection_does_not_stall_worker() {
+async fn test_slow_connection_does_not_stall_new_subscribers() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
     sub_srv.start().unwrap();
@@ -1188,23 +1107,23 @@ async fn test_slow_connection_does_not_stall_worker() {
     });
 
     let _sub_id = raw_subscribe(&mut client_w, &mut client_r, 1, r#"["momentums"]"#).await;
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 1).await;
+    assert_eq!(sub_srv.live_subscriptions(), 1);
 
     block.store(true, Ordering::Release);
     sub_srv.insert_momentum(&momentum_at(1));
 
-    // A new subscriber can still install and receive while the first connection is blocked.
+    // Others can still subscribe and are told while the first connection is blocked.
     let fast_client = dial_in_proc(Arc::clone(&rpc_srv));
     let mut fast_sub = fast_client
         .subscribe::<Value>("ledger", vec![json!("momentums")], 16)
         .await
         .unwrap();
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 2).await;
+    assert_eq!(sub_srv.live_subscriptions(), 2);
 
     sub_srv.insert_momentum(&momentum_at(2));
     let ev = tokio::time::timeout(Duration::from_secs(2), fast_sub.recv())
         .await
-        .expect("worker must not be stalled by slow connection")
+        .expect("stalled by a slow connection")
         .unwrap();
     assert_eq!(ev.as_array().unwrap()[0]["height"], json!(2));
 
@@ -1213,7 +1132,7 @@ async fn test_slow_connection_does_not_stall_worker() {
     fast_client.close().await;
     rpc_srv.stop();
     let _ = serve_task.await;
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -1232,7 +1151,7 @@ async fn test_event_ordering_preserved_per_subscription() {
         .subscribe::<Value>("ledger", vec![json!("momentums")], 64)
         .await
         .unwrap();
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 1).await;
+    assert_eq!(sub_srv.live_subscriptions(), 1);
 
     for h in 1..=25u64 {
         sub_srv.insert_momentum(&momentum_at(h));
@@ -1249,7 +1168,7 @@ async fn test_event_ordering_preserved_per_subscription() {
     wait_live(&sub_srv, 0).await;
     client.close().await;
     rpc_srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -1285,7 +1204,7 @@ async fn test_unsubscribe_during_blocked_write_reclaims_slot() {
     });
 
     let sub_id = raw_subscribe(&mut client_w, &mut client_r, 1, r#"["momentums"]"#).await;
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 1).await;
+    assert_eq!(sub_srv.live_subscriptions(), 1);
 
     block.store(true, Ordering::Release);
     sub_srv.insert_momentum(&momentum_at(1));
@@ -1303,7 +1222,7 @@ async fn test_unsubscribe_during_blocked_write_reclaims_slot() {
     release.notify_waiters();
     rpc_srv.stop();
     let _ = serve_task.await;
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -1339,7 +1258,7 @@ async fn test_disconnect_during_blocked_write_reclaims_slot() {
     });
 
     let _sub_id = raw_subscribe(&mut client_w, &mut client_r, 1, r#"["momentums"]"#).await;
-    wait_installed(&sub_srv, SubscriptionType::Momentums, 1).await;
+    assert_eq!(sub_srv.live_subscriptions(), 1);
 
     block.store(true, Ordering::Release);
     sub_srv.insert_momentum(&momentum_at(1));
@@ -1353,7 +1272,7 @@ async fn test_disconnect_during_blocked_write_reclaims_slot() {
     release.notify_waiters();
     rpc_srv.stop();
     let _ = serve_task.await;
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -1397,7 +1316,7 @@ async fn test_disconnect_during_blocked_subscribe_reply_reclaims_slot() {
     client_w.write_all(b"\n").await.unwrap();
     client_w.flush().await.unwrap();
 
-    // Wait until the subscribe handler has reserved/installed and entered the blocked write.
+    // Wait until the subscribe handler has returned and its answer is stuck.
     wait_live(&sub_srv, 1).await;
 
     // Client disconnects while subscribe reply write is still blocked.
@@ -1408,6 +1327,6 @@ async fn test_disconnect_during_blocked_subscribe_reply_reclaims_slot() {
     release.notify_waiters();
     rpc_srv.stop();
     let _ = serve_task.await;
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }

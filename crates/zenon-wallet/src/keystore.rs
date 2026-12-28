@@ -30,9 +30,7 @@ pub const MAX_SEARCH_INDEX: u32 = 128;
 /// Valid bit sizes are 128, 160, 192, 224, and 256 (matching `go-bip39.NewEntropy`).
 pub fn new_entropy(bit_size: usize) -> Result<Vec<u8>, WalletError> {
     if !(128..=256).contains(&bit_size) || !bit_size.is_multiple_of(32) {
-        return Err(WalletError::Bip39(format!(
-            "invalid entropy bit size {bit_size}: must be a multiple of 32 in 128..=256"
-        )));
+        return Err(WalletError::InvalidBip39Entropy);
     }
     Ok(get_entropy_csprng(bit_size / 8))
 }
@@ -79,6 +77,10 @@ impl KeyStore {
     /// Constructs a [`KeyStore`] from raw BIP-39 entropy bytes and sets `base_address` from
     /// account index 0, matching Go `keyStoreFromEntropy`.
     pub fn from_entropy(mut entropy: Vec<u8>) -> Result<Self, WalletError> {
+        if !is_valid_entropy_len(entropy.len()) {
+            entropy.zeroize();
+            return Err(WalletError::InvalidEntropyLength);
+        }
         let mnemonic_obj = match entropy_to_mnemonic(&entropy) {
             Ok(m) => m,
             Err(err) => {
@@ -125,11 +127,20 @@ impl KeyStore {
         self.zeroize();
     }
 
+    /// The seed, unless the store is locked: the derivation takes an empty seed as well, and
+    /// everybody can derive the keys of that one.
+    fn unlocked_seed(&self) -> Result<&[u8], WalletError> {
+        if self.entropy.is_empty() || self.seed.is_empty() {
+            return Err(WalletError::KeyStoreLocked);
+        }
+        Ok(&self.seed)
+    }
+
     /// Derives the [`KeyPair`] for explicit derivation path `ipath` and returns `(ipath, key)`.
     ///
     /// Mirrors Go `KeyStore.DeriveForFullPath`.
     pub fn derive_for_full_path(&self, ipath: &str) -> Result<(String, KeyPair), WalletError> {
-        let key = derive_for_path(ipath, &self.seed)?;
+        let key = derive_for_path(ipath, self.unlocked_seed()?)?;
         Ok((ipath.to_string(), key))
     }
 
@@ -138,12 +149,13 @@ impl KeyStore {
     ///
     /// Mirrors Go `KeyStore.DeriveForIndexPath`.
     pub fn derive_for_index_path(&self, index: u32) -> Result<(String, KeyPair), WalletError> {
-        self.derive_for_full_path(&format_account_path(index))
+        let key = derive_with_index(index, self.unlocked_seed()?)?;
+        Ok((format_account_path(index), key))
     }
 
     /// Convenience shorthand returning just the [`KeyPair`] for account `index`.
     pub fn derive_for_index(&self, index: u32) -> Result<KeyPair, WalletError> {
-        derive_with_index(index, &self.seed)
+        self.derive_for_index_path(index).map(|(_, key)| key)
     }
 
     /// Searches account indices `0..MAX_SEARCH_INDEX` (`0..128`) for `address`, returning
@@ -164,18 +176,20 @@ impl KeyStore {
     /// Argon2id (`t=1, m=65536 KiB, p=4, out=32`) with a fresh 16-byte CSPRNG salt and
     /// AES-256-GCM with a fresh 12-byte CSPRNG nonce and AAD `"zenon"`.
     ///
-    /// Returns [`WalletError::KeyStoreNoEntropy`] if the store holds no valid BIP-39 entropy.
+    /// Returns [`WalletError::KeyStoreLocked`] if the store holds no valid BIP-39 entropy.
     /// The returned [`KeyFile`] has an empty `path`; the caller sets it before calling `write()`.
     pub fn encrypt(&self, password: &str) -> Result<KeyFile, WalletError> {
-        if !is_valid_entropy_len(self.entropy.len()) {
-            return Err(WalletError::KeyStoreNoEntropy);
-        }
-        let salt = get_entropy_csprng(ARGON2_SALT_LEN);
-        let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
+        self.encrypt_at(password, timestamp)
+    }
+
+    /// [`KeyStore::encrypt`] with another time than the present one in the file.
+    pub fn encrypt_at(&self, password: &str, timestamp: i64) -> Result<KeyFile, WalletError> {
+        let salt = get_entropy_csprng(ARGON2_SALT_LEN);
+        let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
         self.encrypt_with_params(password, &salt, &nonce, timestamp)
     }
 
@@ -189,9 +203,9 @@ impl KeyStore {
         timestamp: i64,
     ) -> Result<KeyFile, WalletError> {
         if !is_valid_entropy_len(self.entropy.len()) {
-            return Err(WalletError::KeyStoreNoEntropy);
+            return Err(WalletError::KeyStoreLocked);
         }
-        let derived_key = PasswordHash::derive(password, salt)?;
+        let derived_key = PasswordHash::derive(password.as_bytes(), salt)?;
         let cipher_data = aes_gcm_encrypt_with_nonce(&derived_key.password, &self.entropy, nonce)?;
 
         Ok(KeyFile {

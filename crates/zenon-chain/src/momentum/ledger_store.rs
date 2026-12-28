@@ -209,12 +209,10 @@ impl<S: Send + Sync> Genesis for MomentumStore<S> {
 }
 
 impl<S: KvRead> MomentumStore<S> {
-    /// Returns the frontier momentum [`HashHeight`], or [`HashHeight::ZERO`] if empty.
+    /// Returns the frontier momentum [`HashHeight`], or [`HashHeight::ZERO`] if empty, without
+    /// reading that momentum (`MomentumStore.Identifier`).
     pub fn identifier(&self) -> Result<HashHeight, ChainError> {
-        match self.get_frontier_momentum()? {
-            Some(frontier) => Ok(frontier.identifier()),
-            None => Ok(HashHeight::ZERO),
-        }
+        self.get_frontier_identifier()
     }
 }
 
@@ -231,8 +229,9 @@ impl<S: KvWrite> MomentumStore<S> {
     }
 
     /// Applies one confirmed account-block `patch` to its account subset, updates the cached ZNN
-    /// balance, indexes the block + descendants, updates confirmation heights, and maintains
-    /// send/receive mailboxes and embedded FIFO sequencers.
+    /// balance, indexes the descendants and the block, updates confirmation heights, and maintains
+    /// send/receive mailboxes and embedded FIFO sequencers
+    /// (`MomentumStore.ApplyAccountBlockCommit`).
     pub fn add_account_block_transaction(
         &mut self,
         header: AccountHeader,
@@ -263,13 +262,9 @@ impl<S: KvWrite> MomentumStore<S> {
             )));
         };
 
-        let mut blocks = Vec::with_capacity(1 + block.descendant_blocks.len());
-        blocks.push(&block);
-        for d in &block.descendant_blocks {
-            blocks.push(d);
-        }
-
-        for b in blocks {
+        // The block itself comes last: below the height of the contract-receive rules one of its
+        // descendants can claim to receive the same block, and then the last entry stays.
+        for b in block.descendant_blocks.iter().chain([&block]) {
             self.add_account_block_header(b.header())?;
             self.set_block_confirmation_height(b.hash, identifier.height + 1)?;
 
@@ -281,12 +276,12 @@ impl<S: KvWrite> MomentumStore<S> {
                     oth_store.sequencer_push_back(b.header())?;
                 }
             } else if b.block_type != BLOCK_TYPE_GENESIS_RECEIVE {
-                let Some(from_block) = self.get_account_block_by_hash(b.from_block_hash)? else {
+                let Some(from) = self.get_account_block_header_by_hash(b.from_block_hash)? else {
                     return Err(ChainError::Other(
                         "Impossible. Can't find from-block in store".into(),
                     ));
                 };
-                self.account_mailbox_mut(from_block.address)
+                self.account_mailbox_mut(from.address)
                     .mark_block_that_receives(b.from_block_hash, b.header())?;
 
                 self.account_mailbox_mut(b.address)
@@ -309,10 +304,14 @@ mod tests {
     use zenon_common::storage::{KvError, KvIter};
     use zenon_common::types::{HashProto, ImplementedSpork, PILLAR_CONTRACT, SPORK_CONTRACT};
     use zenon_nom::{
-        AccountBlock, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+        AccountBlock, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+        BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
     };
 
+    use zenon_store::FRONTIER_IDENTIFIER_KEY;
+
     use super::*;
+    use crate::acknowledgement_recency::AcknowledgementRequirement;
 
     struct FailingPutKv {
         inner: MemKv,
@@ -387,6 +386,57 @@ mod tests {
             .unwrap();
     }
 
+    /// Below the height of the contract-receive rules a send in a contract receive can claim the
+    /// address and height of another block, which can claim another address itself. Who receives it
+    /// is then noted for the address in its header, as go-zenon-v1 does with the same blocks.
+    #[test]
+    fn a_receive_is_noted_for_the_address_in_the_header_of_the_send() {
+        let mut ms = MomentumStore::new(None, MemKv::new());
+        let user = Address([0x11; 20]);
+        let send = AccountHeader::new(PILLAR_CONTRACT, HashHeight::new(Hash::new(b"the send"), 5));
+        let other = AccountBlock {
+            address: SPORK_CONTRACT,
+            block_type: BLOCK_TYPE_CONTRACT_SEND,
+            height: 5,
+            hash: Hash::new(b"the block at its height"),
+            to_address: user,
+            ..Default::default()
+        };
+        ms.add_account_block_header(send).unwrap();
+        ms.account_store_mut(PILLAR_CONTRACT)
+            .set_frontier(other.identifier(), &other.serialize().unwrap())
+            .unwrap();
+        let mut receive = AccountBlock {
+            address: user,
+            block_type: BLOCK_TYPE_USER_RECEIVE,
+            height: 1,
+            from_block_hash: send.hash_height.hash,
+            ..Default::default()
+        };
+        receive.hash = receive.compute_hash();
+        let mut account = AccountStore::new(user, MemKv::new());
+        account
+            .set_frontier(receive.identifier(), &receive.serialize().unwrap())
+            .unwrap();
+        let mut patch = Patch::new();
+        for entry in account.kv().iter_prefix(&[]).unwrap() {
+            let (key, value) = entry.unwrap();
+            patch.put(&key, &value);
+        }
+        ms.add_account_block_transaction(receive.header(), Some(&patch))
+            .unwrap();
+
+        let hash = send.hash_height.hash;
+        let noted = |address| {
+            ms.account_mailbox(address)
+                .get_block_which_receives(hash)
+                .unwrap()
+        };
+        assert_eq!(noted(PILLAR_CONTRACT), Some(receive.header()));
+        assert_eq!(noted(SPORK_CONTRACT), None);
+        assert_eq!(ms.get_block_which_receives(hash).unwrap(), Some(receive));
+    }
+
     #[test]
     fn get_account_block_rejects_header_with_another_hash() {
         let mut ms = MomentumStore::new(None, MemKv::new());
@@ -404,11 +454,7 @@ mod tests {
 
         let mut other = block.header();
         other.hash_height.hash = Hash::new(b"another block at the same height");
-        let err = ms.get_account_block(other).unwrap_err();
-        assert!(err.to_string().contains(&block.hash.to_string()));
-        assert!(err
-            .to_string()
-            .contains(&other.hash_height.hash.to_string()));
+        assert_eq!(ms.get_account_block(other).unwrap(), None);
 
         let mut missing = block.header();
         missing.hash_height.height = 2;
@@ -439,8 +485,10 @@ mod tests {
         assert!(store.add_account_block_transaction(header, None).is_err());
     }
 
+    /// The identifier has an entry of its own, so it takes no look at the momentum
+    /// (`MomentumStore.Identifier`).
     #[test]
-    fn identifier_malformed_frontier_momentum_returns_field_error() {
+    fn a_malformed_frontier_momentum_names_the_field_and_keeps_its_identifier() {
         let mut store = MomentumStore::new(None, MemKv::new());
         let mut h1 = [0u8; 32];
         h1[0] = 1;
@@ -468,26 +516,30 @@ mod tests {
             .set_frontier(HashHeight::new(Hash(h1), 1), &bad_data)
             .unwrap();
 
-        let err = store.identifier().unwrap_err();
+        let err = store.get_frontier_momentum().unwrap_err();
         assert!(
             err.to_string().contains("invalid previous hash"),
             "got: {err}"
         );
+        assert_eq!(store.identifier().unwrap(), HashHeight::new(Hash(h1), 1));
     }
 
     #[test]
-    fn identifier_corrupt_frontier_entry_returns_height_error() {
+    fn a_corrupt_frontier_entry_names_its_height_and_keeps_its_identifier() {
         let mut ms = MomentumStore::new(None, MemKv::new());
         let mut h1 = [0u8; 32];
         h1[0] = 1;
         ms.set_frontier(HashHeight::new(Hash(h1), 1), &[0xff, 0xfe, 0xfd])
             .unwrap();
-        let err = ms.identifier().unwrap_err();
+        let err = ms.get_frontier_momentum().unwrap_err();
         assert!(
             err.to_string()
                 .contains("momentum store: frontier momentum entry at height 1"),
             "got: {err}"
         );
+        assert_eq!(ms.identifier().unwrap(), HashHeight::new(Hash(h1), 1));
+        ms.kv_mut().put(FRONTIER_IDENTIFIER_KEY, b"broken").unwrap();
+        assert!(ms.identifier().is_err());
     }
 
     #[test]
@@ -739,6 +791,101 @@ mod tests {
         ms.set_frontier(m2.identifier(), &m2.serialize().unwrap())
             .unwrap();
         assert!(ms.is_spork_active(&ImplementedSpork { spork_id }).unwrap());
+    }
+
+    /// It is asked for every momentum until libp2p is active, so it may neither list the sporks
+    /// nor decode the momentum: both are unreadable here.
+    #[test]
+    fn is_spork_active_reads_the_height_and_its_own_record_only() {
+        let spork = |id, activated, enforcement_height| Spork {
+            id,
+            name: "spork".into(),
+            description: "".into(),
+            activated,
+            enforcement_height,
+        };
+        let id = |name: &[u8]| Hash::new(name);
+        let mut ms = MomentumStore::new(None, MemKv::new());
+        ms.set_frontier(HashHeight::new(id(b"momentum"), 5), b"not a momentum")
+            .unwrap();
+        {
+            let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
+            for spork in [
+                spork(id(b"past"), true, 4),
+                spork(id(b"now"), true, 5),
+                spork(id(b"next"), true, 6),
+                spork(id(b"created"), false, 0),
+            ] {
+                spork.save(&mut storage).unwrap();
+            }
+            let broken = spork(id(b"broken"), true, 1).key();
+            storage.put(&broken, b"not a spork").unwrap();
+        }
+        let active = |name| {
+            ms.is_spork_active(&ImplementedSpork { spork_id: id(name) })
+                .map_err(|_| ())
+        };
+        assert_eq!(active(b"past"), Ok(true));
+        assert_eq!(active(b"now"), Ok(true));
+        assert_eq!(active(b"next"), Ok(false));
+        assert_eq!(active(b"created"), Ok(false));
+        assert_eq!(active(b"unknown"), Ok(false));
+        assert_eq!(active(b"broken"), Err(()));
+        assert!(ms.get_all_defined_sporks().is_err());
+        assert!(ms.get_frontier_momentum().is_err());
+    }
+
+    /// The recency rule is asked for every momentum. Before Dynamic Plasma it may not list the
+    /// sporks, and nothing may at genesis: they are unreadable here.
+    #[test]
+    fn sporks_are_only_listed_once_they_matter() {
+        let params = ProtocolParams::default();
+        let dynamic_plasma = params.spork_ids.dynamic_plasma.spork_id;
+        let store = |height, readable: bool| {
+            let mut ms = MomentumStore::new(None, MemKv::new());
+            let frontier = NomMomentum {
+                height,
+                ..Default::default()
+            };
+            ms.set_frontier(frontier.identifier(), &frontier.serialize().unwrap())
+                .unwrap();
+            let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
+            let mut spork = Spork {
+                id: dynamic_plasma,
+                name: "spork".into(),
+                description: "".into(),
+                activated: true,
+                enforcement_height: 5,
+            };
+            spork.save(&mut storage).unwrap();
+            spork.id = Hash::new(b"later");
+            spork.enforcement_height = 7;
+            spork.save(&mut storage).unwrap();
+            if !readable {
+                spork.id = Hash::new(b"broken");
+                storage.put(&spork.key(), b"not a spork").unwrap();
+            }
+            drop(storage);
+            ms
+        };
+        let requirement = |height, readable| {
+            AcknowledgementRequirement::new(Some(store(height, readable)), None, &params)
+                .map(|rule| rule.map(|rule| rule.enforced_sporks().to_vec()))
+        };
+        assert_eq!(requirement(1, false).unwrap(), None);
+        assert_eq!(requirement(4, false).unwrap(), None);
+        // What can't be read is reported as it is (go-zenon-v1 `NewAcknowledgementRequirement`).
+        let err = requirement(5, false).unwrap_err();
+        assert!(matches!(err, ChainError::Definition(_)), "got {err:?}");
+        let enforced = vec![(dynamic_plasma, 5)];
+        assert_eq!(requirement(6, true).unwrap(), Some(enforced));
+
+        let enforced = |height, readable| store(height, readable).get_enforced_sporks();
+        assert!(enforced(1, false).unwrap().is_empty());
+        assert!(enforced(4, true).unwrap().is_empty());
+        assert!(enforced(4, false).is_err());
+        assert_eq!(enforced(6, true).unwrap().len(), 1);
+        assert_eq!(enforced(7, true).unwrap().len(), 2);
     }
 
     #[test]

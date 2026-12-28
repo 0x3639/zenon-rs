@@ -762,26 +762,19 @@ fn oracle_cache_extractor_cases() {
             "case {}: extracted PatchHash mismatch",
             tc.name
         );
-        // Two rows differ in this file private to the node, and read back as the same amounts.
-        match tc.name.as_str() {
-            // Rust also records the deleted chain plasma as zero; go-zenon-v1 had no earlier
-            // amount cached and writes no row.
-            "deletes_emit_present_empty_value_not_tombstone" => {
-                let mut with_zero = Patch::new();
-                for (i, (key, value)) in want.iter().enumerate() {
-                    if i == 1 {
-                        let mut chain_plasma = want.iter().next().unwrap().0.to_vec();
-                        chain_plasma[1] = 0x01;
-                        with_zero.put(&chain_plasma, &[]);
-                    }
-                    with_zero.put(key, value.unwrap());
+        if tc.name == "deletes_emit_present_empty_value_not_tombstone" {
+            // Rust also records the deleted chain plasma as zero; go-zenon-v1 had no earlier amount
+            // cached and writes no row. Both read back as the same amount.
+            let mut with_zero = Patch::new();
+            for (i, (key, value)) in want.iter().enumerate() {
+                if i == 1 {
+                    let mut chain_plasma = want.iter().next().unwrap().0.to_vec();
+                    chain_plasma[1] = 0x01;
+                    with_zero.put(&chain_plasma, &[]);
                 }
-                want = with_zero;
+                with_zero.put(key, value.unwrap());
             }
-            // Rust does not look at the patch of a momentum without account blocks: such a
-            // momentum changes neither plasma nor sporks.
-            "empty_account_blocks_early_return" => want = Patch::new(),
-            _ => {}
+            want = with_zero;
         }
         assert_eq!(
             encode_hex(&with_minimal_amounts(&out_patch).dump()),

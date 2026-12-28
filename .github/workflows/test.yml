@@ -103,6 +103,10 @@ jobs:
           else
             cargo check --locked --workspace --all-targets
           fi
+      - name: Lint the execution differential's Rust node
+        # A workspace of its own that uses the crates of this one, so the steps above and below leave
+        # it out. It needs no go-zenon-v1 checkout.
+        run: tools/go-oracle/execdiff/rsnode.sh clippy --all-targets -- -D warnings
       - name: Verify crates/** carry no fault-injection hooks & the overlay fault catalog
         # Phase 8 (docs/ARCHITECTURE_UPGRADE_PLAN.md §8.2): the 48 Bend node faults live only in
         # test/bend/node_faults.py as transient source-overlay mutations; `--check` verifies the
@@ -206,6 +210,13 @@ jobs:
             run_pkg_without_bend_tests zenon-pillar
             run_pkg_without_bend_tests zenon-node
           fi
+      - name: Run the wildcard listener tests where the system keeps IPv4 off `[::]`
+        # As Windows and FreeBSD do by default. Go listens for IPv4 there too, but for libp2p at `/ip6/::` it never does.
+        run: |
+          set -euo pipefail
+          sudo sysctl -w net.ipv6.bindv6only=1
+          cargo test --locked -p zenon-p2p --lib -- wildcard_tcp_listener wildcard_udp_listener a_listener_at_any_ipv6_address | tee /dev/stderr | grep "ok. 3 passed"
+          cargo test --locked -p zenon-node --lib -- test_listener_takes_the_addresses | tee /dev/stderr | grep "ok. 1 passed"
       - name: Verify source-overlay mutation harness (mutate_check.py)
         run: python3 scripts/mutate_check.py --self-test
 
@@ -223,8 +234,7 @@ jobs:
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit
-      - name: Run cargo audit
-        continue-on-error: true
+      - name: Run cargo audit (exceptions are in .cargo/audit.toml)
         run: cargo audit
 
   version_script_test:

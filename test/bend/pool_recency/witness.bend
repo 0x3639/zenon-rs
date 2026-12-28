@@ -83,7 +83,7 @@ def batch_below_stable() -> M.PoolBatch:
   M.PoolBatch{2n, 3n, [M.PoolBlock{4n, 1n, 10n, 10n, 10n, 2n, 1n, 1n}]}
 
 def contract_receive_batch() -> M.PoolBatch:
-  M.PoolBatch{7n, 0n, [M.PoolBlock{1n, 11n, 0n, 0n, 0n, 7n, 1n, 1n}, M.PoolBlock{2n, 12n, 0n, 0n, 0n, 7n, 1n, 1n}]}
+  M.PoolBatch{7n, 0n, [M.PoolBlock{1n, 11n, 0n, 0n, 0n, 7n, 1n, 0n}, M.PoolBlock{2n, 12n, 0n, 0n, 0n, 7n, 1n, 2n}]}
 
 def pool_contract_receive() -> M.AcctPool:
   M.AcctPool{0n, 100n, [contract_receive_batch()]}
@@ -93,7 +93,7 @@ def batch_a() -> M.PoolBatch:
   M.PoolBatch{10n, 0n, [M.PoolBlock{1n, 101n, 10n, 10n, 10n, 10n, 1n, 1n}]}
 
 def batch_a_diff_sig() -> M.PoolBatch:
-  M.PoolBatch{10n, 0n, [M.PoolBlock{1n, 101n, 10n, 10n, 10n, 10n, 1n, 2n}]}
+  M.PoolBatch{10n, 0n, [M.PoolBlock{1n, 101n, 10n, 10n, 10n, 10n, 1n, 3n}]}
 
 def batch_b() -> M.PoolBatch:
   M.PoolBatch{11n, 1n, [M.PoolBlock{2n, 102n, 10n, 10n, 10n, 11n, 1n, 1n}]}
@@ -140,6 +140,36 @@ def opt_blk_sig_tag(+m: Maybe<&2, M.PoolBlock>) -> Nat:
       0n
     case Some{M.PoolBlock{_, _, _, _, _, _, _, st}}:
       st
+
+# An embedded contract's receive [send(1), receive(2)]: its `sig_tag` is even and is
+# the ChangesHash of the receive, 0n for none; `tp` is the plasma it says it used.
+def contract_batch(+tp: Nat, +changes_hash: Nat) -> M.PoolBatch:
+  M.PoolBatch{31n, 0n, [M.PoolBlock{1n, 301n, 0n, 0n, 10n, 31n, 1n, 0n}, M.PoolBlock{2n, 302n, tp, tp, 0n, 31n, 1n, changes_hash}]}
+
+def contract_tip() -> M.PoolBatch:
+  M.PoolBatch{32n, 2n, [M.PoolBlock{3n, 303n, 0n, 0n, 0n, 32n, 1n, 6n}]}
+
+def pool_contract(+tp: Nat, +changes_hash: Nat) -> M.AcctPool:
+  M.AcctPool{0n, 100n, [contract_tip(), contract_batch(tp, changes_hash)]}
+
+# Another receive on the same previous block. No plasma on both sides is a tie, and
+# its hash is the smaller one, so by price alone it wins.
+def contract_rival() -> M.PoolBatch:
+  M.PoolBatch{33n, 0n, [M.PoolBlock{1n, 201n, 0n, 0n, 5n, 33n, 1n, 4n}]}
+
+# The plasma and the number of batches of what is pending.
+def opt_blk_plasma(+m: Maybe<&2, M.PoolBlock>) -> Nat:
+  match m:
+    case None{}:
+      0n
+    case Some{M.PoolBlock{_, _, tp, _, _, _, _, _}}:
+      tp
+
+def plasma_at(+p: M.AcctPool, +h: Nat) -> Nat:
+  opt_blk_plasma(M.Batches.find_by_height(M.AcctPool.batches_of(p), h))
+
+def batch_count(+p: M.AcctPool) -> Nat:
+  M.Batches.len(M.AcctPool.batches_of(p))
 
 def pool_two_batches() -> M.AcctPool:
   M.AcctPool{0n, 100n, [
@@ -194,7 +224,7 @@ def sys_empty_funded() -> M.PoolSystem:
 def ibd_updates() -> +List<M.MomUpdate>:
   [M.MomUpdate{1n, 1n, 101n, 90n, batch_a()}]
 
-# Witnesses (23 total — one per pool_recency mutant in mutants.py)
+# Witnesses (30 total — one per pool_recency mutant in mutants.py)
 # ----------------------------------------------------------------
 
 # LAW 1: higher_priority(a, a) is strictly False (equal hash never replaces itself).
@@ -240,14 +270,14 @@ def force_add_drops_later_pending() -> Bool:
   +ok_comm = Nat.is_eq(M.PoolSystem.uncommitted_count_of(s_comm), 2n)
   Bool.and(ok_same, Bool.and(ok_diff, ok_comm))
 
-# LAW 10b (B1): on base(1), batch [d2(2), H3(3)], tip(4), BOTH non-forced and forced
-# re-add of a copy of pending descendant d2 MUST succeed as a no-op leaving cnt == 4, batches == 3.
+# LAW 10b (B1): on base(1), batch [d2(2), H3(3)], tip(4), a copy of the pending descendant d2
+# is refused if it is not forced and a no-op if it is, both leaving cnt == 4, batches == 3.
 def insert_ignores_pending_descendant_dup() -> Bool:
   +o_nonf = M.AcctPool.insert(pool_with_desc(), batch_d2_copy(), False{})
   +o_forc = M.AcctPool.insert(pool_with_desc(), batch_d2_copy(), True{})
   +p_nonf = M.PoolStepOut.pool(o_nonf)
   +p_forc = M.PoolStepOut.pool(o_forc)
-  +ok_nonf = Bool.and(M.PoolStepOut.is_ok(o_nonf), Bool.and(Nat.is_eq(M.AcctPool.block_count(p_nonf), 4n), Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p_nonf)), 3n)))
+  +ok_nonf = Bool.and(Bool.not(M.PoolStepOut.is_ok(o_nonf)), Bool.and(Nat.is_eq(M.AcctPool.block_count(p_nonf), 4n), Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p_nonf)), 3n)))
   +ok_forc = Bool.and(M.PoolStepOut.is_ok(o_forc), Bool.and(Nat.is_eq(M.AcctPool.block_count(p_forc), 4n), Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p_forc)), 3n)))
   Bool.and(ok_nonf, ok_forc)
 
@@ -258,6 +288,41 @@ def dup_check_compares_head_bytes_only() -> Bool:
   +p = M.PoolStepOut.pool(o)
   +sig_at_2 = opt_blk_sig_tag(M.Batches.find_by_height(M.AcctPool.batches_of(p), 2n))
   Bool.and(M.PoolStepOut.is_ok(o), Bool.and(Nat.is_eq(sig_at_2, 9n), Bool.and(Nat.is_eq(M.AcctPool.block_count(p), 4n), Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p)), 3n))))
+
+# LAW 3: a contract's batch with a ChangesHash stays, whatever another one's price is.
+def better_price_replaces_immutable_batch() -> Bool:
+  +o = M.AcctPool.insert(pool_contract(0n, 2n), contract_rival(), False{})
+  Bool.and(Bool.not(M.PoolStepOut.is_ok(o)), Nat.is_eq(batch_count(M.PoolStepOut.pool(o)), 2n))
+
+# LAW 3: without a ChangesHash the price decides as for a user's block.
+def immutable_ignores_changes_hash() -> Bool:
+  +o = M.AcctPool.insert(pool_contract(0n, 0n), contract_rival(), False{})
+  Bool.and(M.PoolStepOut.is_ok(o), Nat.is_eq(batch_count(M.PoolStepOut.pool(o)), 1n))
+
+# LAW 3: the `sig_tag` of a user's block is a signature, so a smaller hash replaces it.
+def immutable_ignores_embedded() -> Bool:
+  M.PoolStepOut.is_ok(M.AcctPool.insert(M.AcctPool{0n, 100n, [batch_b1()]}, batch_b2(), False{}))
+
+# LAW 10b: the pending batch A(h1) once more is refused, and so is a pending contract's.
+def repeat_is_accepted() -> Bool:
+  +o_user = M.AcctPool.insert(pool_abc(), batch_a(), False{})
+  +o_contract = M.AcctPool.insert(pool_contract(0n, 2n), contract_batch(0n, 2n), False{})
+  Bool.and(Bool.not(M.PoolStepOut.is_ok(o_user)), Bool.not(M.PoolStepOut.is_ok(o_contract)))
+
+# LAW 10b: a contract receive without plasma takes the place of the copy that says 5.
+def plasma_correction_refused() -> Bool:
+  +o = M.AcctPool.insert(pool_contract(5n, 2n), contract_batch(0n, 2n), False{})
+  Bool.and(M.PoolStepOut.is_ok(o), Nat.is_eq(plasma_at(M.PoolStepOut.pool(o), 2n), 0n))
+
+# LAW 10b: the other way round the copy that says 5 is refused.
+def any_copy_replaces_contract_receive() -> Bool:
+  +o = M.AcctPool.insert(pool_contract(0n, 2n), contract_batch(5n, 2n), False{})
+  Bool.and(Bool.not(M.PoolStepOut.is_ok(o)), Nat.is_eq(plasma_at(M.PoolStepOut.pool(o), 2n), 0n))
+
+# LAW 10b: what is pending above the corrected receive stays.
+def plasma_correction_drops_later_pending() -> Bool:
+  +o = M.AcctPool.insert(pool_contract(5n, 2n), contract_batch(0n, 2n), False{})
+  Nat.is_eq(batch_count(M.PoolStepOut.pool(o)), 2n)
 
 # LAW 11: rebase advancing stable_h to 1 drops confirmed batch 1 and retains exact valid suffix batch 2.
 def rebase_drops_valid_suffix() -> Bool:
@@ -338,6 +403,13 @@ def main() -> IO(Unit):
     IO.print("force-add-drops-later-pending " ++ Bool.show(force_add_drops_later_pending()))
     IO.print("insert-ignores-pending-descendant-dup " ++ Bool.show(insert_ignores_pending_descendant_dup()))
     IO.print("dup-check-compares-head-bytes-only " ++ Bool.show(dup_check_compares_head_bytes_only()))
+    IO.print("better-price-replaces-immutable-batch " ++ Bool.show(better_price_replaces_immutable_batch()))
+    IO.print("immutable-ignores-changes-hash " ++ Bool.show(immutable_ignores_changes_hash()))
+    IO.print("immutable-ignores-embedded " ++ Bool.show(immutable_ignores_embedded()))
+    IO.print("repeat-is-accepted " ++ Bool.show(repeat_is_accepted()))
+    IO.print("plasma-correction-refused " ++ Bool.show(plasma_correction_refused()))
+    IO.print("any-copy-replaces-contract-receive " ++ Bool.show(any_copy_replaces_contract_receive()))
+    IO.print("plasma-correction-drops-later-pending " ++ Bool.show(plasma_correction_drops_later_pending()))
     IO.print("rebase-drops-valid-suffix " ++ Bool.show(rebase_drops_valid_suffix()))
     IO.print("rebase-keeps-ack-above-frontier " ++ Bool.show(rebase_keeps_ack_above_frontier()))
     IO.print("ack-enforces-at-height-1 " ++ Bool.show(ack_enforces_at_height_1()))

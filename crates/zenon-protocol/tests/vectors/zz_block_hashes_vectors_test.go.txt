@@ -1,0 +1,97 @@
+package protocol_test
+
+// Generator for the zenon-rs file crates/zenon-protocol/tests/vectors/block_hashes.txt.
+//
+// It asks chains of 1, 10 and 600 momentums for hashes, from a height on
+// (CollectBlockHashesFromNumber) and back from a hash (CollectBlockHashesBackward). A line is
+//
+//	number|hash <frontier> <number, or height of the hash with 0 for an unknown one> <amount> <heights>
+//
+// with the heights in the order of the message, as first..last, or - for none.
+//
+// Regenerate: copy this file (without the .txt suffix) into internal/protocol/ of a
+// go-zenon-v1 checkout and run
+//   BLOCK_HASHES_VECTORS_OUT=/abs/path/block_hashes.txt \
+//     go test ./internal/protocol -run TestGenerateBlockHashesVectors -count=1
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/protocol"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+func TestGenerateBlockHashesVectors(t *testing.T) {
+	path := os.Getenv("BLOCK_HASHES_VECTORS_OUT")
+	if path == "" {
+		t.Skip("BLOCK_HASHES_VECTORS_OUT is not set")
+	}
+	var out strings.Builder
+	env := newProtoTestEnvWith(t, nil, protoTestEnvOptions{extraGenesis: withGenesisDynamicPlasma(t)})
+	defer env.close()
+	const max = math.MaxUint64
+	for _, frontier := range []uint64{1, 10, 600} {
+		for env.mp.Height() < frontier {
+			produceDPMomentumFromPool(t, env, pow.DefaultPlasmaVariables())
+		}
+		ms, release := env.mp.GetFrontierMomentumStore()
+		heights := map[types.Hash]uint64{}
+		for h := uint64(1); h <= frontier; h++ {
+			m, err := ms.HeaderByHeight(h)
+			if err != nil || m == nil {
+				t.Fatalf("height %d: %v %v", h, m, err)
+			}
+			heights[m.Hash] = h
+		}
+		write := func(kind string, number, amount uint64, hashes []types.Hash, err error) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := "-"
+			if len(hashes) > 0 {
+				first, last := heights[hashes[0]], heights[hashes[len(hashes)-1]]
+				got = fmt.Sprintf("%d..%d", first, last)
+				for i, hash := range hashes {
+					want := first + uint64(i)
+					if first > last {
+						want = first - uint64(i)
+					}
+					if heights[hash] != want {
+						t.Fatalf("%s %d %d: not one after the other", kind, number, amount)
+					}
+				}
+			}
+			fmt.Fprintf(&out, "%s %d %d %d %s\n", kind, frontier, number, amount, got)
+		}
+		amounts := []uint64{0, 1, 2, 3, 5, 511, 512, 513, 600, max - 1, max}
+		for _, number := range []uint64{0, 1, 2, 5, 8, 10, 11, 88, 89, 90, 599, 600, 601, 605, max - 2, max - 1, max} {
+			for _, amount := range amounts {
+				hashes, err := protocol.CollectBlockHashesFromNumber(ms, number, amount)
+				write("number", number, amount, hashes, err)
+			}
+		}
+		for _, height := range []uint64{0, 1, 2, 5, 10, 511, 512, 513, 600} {
+			if height > frontier {
+				continue
+			}
+			hash := types.Hash{0xff}
+			if height > 0 {
+				m, _ := ms.HeaderByHeight(height)
+				hash = m.Hash
+			}
+			for _, amount := range amounts {
+				hashes, err := protocol.CollectBlockHashesBackward(ms, hash, amount)
+				write("hash", height, amount, hashes, err)
+			}
+		}
+		release()
+	}
+	if err := os.WriteFile(path, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

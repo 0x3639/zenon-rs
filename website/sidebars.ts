@@ -15,6 +15,7 @@ const sidebars: SidebarsConfig = {
         'getting-started/installation',
         'getting-started/running-a-node',
         'getting-started/pillar-validator',
+        'getting-started/local-devnet',
       ],
     },
     {
@@ -36,6 +37,7 @@ const sidebars: SidebarsConfig = {
         'reference/json-rpc-api',
         'reference/embedded-contracts',
         'reference/cli-and-config',
+        'reference/plasma-setvars',
       ],
     },
     {

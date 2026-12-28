@@ -7,46 +7,46 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
-use crate::rpc::transport::ws::WebSocketUpgrade;
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
+use zenon_common::sync::Mutex;
 
-use crate::rpc::server::http::serve_http;
+use crate::rpc::server::http::{serve_http, RpcHttpHandler};
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::server::Server;
-use crate::rpc::server::service::{check_max_args, decode_arg, RpcService, ServiceBuilder};
-use crate::rpc::server::websocket::{handle_websocket_upgrade, WsOriginValidator};
+use crate::rpc::server::service::{
+    decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder,
+};
 
 struct Phase6EchoService;
 
 impl RpcService for Phase6EchoService {
     fn register(&self, builder: &mut ServiceBuilder) {
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(json!(s))
         });
-        builder.method("pair", |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method("pair", |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let a: String = decode_arg(&args, 0)?;
-            let b: Vec<String> = decode_arg(&args, 1)?;
+            let b: i64 = decode_arg(&args, 1)?;
             Ok(json!({ "a": a, "b": b }))
         });
-        builder.subscription("events", |ctx, args| {
-            check_max_args(&args, 1)?;
-            let filter: String = decode_arg(&args, 0)?;
+        builder.subscription("events", 2, |ctx, args| {
+            let filter: String = decode_arg(&args, 1)?;
             let notifier = ctx.notifier().ok_or_else(|| {
                 crate::rpc::server::RpcCallError::default_code("notifications not supported")
             })?;
-            let sub = notifier.create_subscription();
             let _ = filter;
-            Ok(sub)
+            notifier.create_subscription()
         });
     }
 }
@@ -136,7 +136,6 @@ async fn test_http_batch_stops_when_client_is_gone() {
     let batch_body = step_batch_body(5);
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
     {
-        use tokio::io::AsyncWriteExt as _;
         let raw = format!(
             "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{batch_body}",
             batch_body.len()
@@ -196,53 +195,147 @@ async fn test_http_batch_stops_when_client_is_gone() {
     server_task.abort();
 }
 
+/// `hold.call` runs until it is let go, whether or not its context ends.
+struct HoldSvc {
+    started: mpsc::UnboundedSender<RpcContext>,
+    release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl RpcService for HoldSvc {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        let (started, release) = (self.started.clone(), Arc::clone(&self.release));
+        builder.method("call", move |ctx, _params| {
+            started.send(ctx).expect("the test waits");
+            release.lock().recv().expect("the test lets it go");
+            Ok("done")
+        });
+    }
+}
+
+const HOLD_CALL: &str = r#"{"jsonrpc":"2.0","id":1,"method":"hold.call"}"#;
+
+/// A server with [`HoldSvc`], the calls that start on it, and what lets one go.
+#[allow(clippy::type_complexity)]
+fn hold_server() -> (
+    Arc<Server>,
+    mpsc::UnboundedReceiver<RpcContext>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let srv = Server::new();
+    let (started, calls) = mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let release_by = Arc::new(Mutex::new(released));
+    let service = HoldSvc {
+        started,
+        release: release_by,
+    };
+    srv.register_name("hold", &service).unwrap();
+    (srv, calls, release)
+}
+
+async fn send_hold_call(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{HOLD_CALL}",
+        HOLD_CALL.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    client
+}
+
+async fn wait_for_end(ctx: &RpcContext) {
+    tokio::time::timeout(Duration::from_secs(5), ctx.cancel.cancelled())
+        .await
+        .expect("the context of the call ends");
+}
+
+#[tokio::test]
+async fn test_a_half_closed_http_client_gets_the_result_of_its_call() {
+    let (srv, mut calls, release) = hold_server();
+    let (addr, server_task) = spawn_handler(RpcHttpHandler(srv)).await;
+    let mut client = send_hold_call(addr).await;
+    let ctx = calls.recv().await.unwrap();
+    client.shutdown().await.unwrap();
+    wait_for_end(&ctx).await;
+    ctx.check_reader().expect("the client still reads");
+    release.send(()).unwrap();
+    let (status, _, body) = read_raw_response(&mut client, Duration::from_secs(5)).await;
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["result"], json!("done"));
+    server_task.abort();
+}
+
+/// A server that is forced to stop drops the requests it still serves.
+#[tokio::test]
+async fn test_nobody_reads_the_reply_to_a_dropped_http_request() {
+    let (srv, mut calls, release) = hold_server();
+    let req = Request::builder()
+        .method(Method::POST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(HOLD_CALL))
+        .unwrap();
+    let served = tokio::spawn(async move { serve_http(&srv, req).await });
+    let ctx = calls.recv().await.unwrap();
+    ctx.check().expect("the call is served");
+    ctx.check_reader().expect("somebody waits for the reply");
+    served.abort();
+    assert!(served.await.unwrap_err().is_cancelled());
+    ctx.check().unwrap_err();
+    ctx.check_reader().unwrap_err();
+    release.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn test_http_call_keeps_its_slot_after_a_reset() {
+    // go-zenon-v1 `serveHTTP` gives the slot back when the handler returns. A client that resets
+    // its connection must not get another call past the limit while this one still runs.
+    let (srv, mut calls, release) = hold_server();
+    srv.set_max_concurrent_http_requests(1);
+    let (addr, server_task) = spawn_handler(RpcHttpHandler(Arc::clone(&srv))).await;
+
+    let client = send_hold_call(addr).await;
+    let ctx = calls.recv().await.unwrap();
+    client.set_zero_linger().unwrap();
+    drop(client);
+    wait_for_end(&ctx).await;
+    ctx.check_reader().expect_err("nobody can read the reply");
+
+    // What the server does about the reset, it does at once.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(srv.http_requests_in_flight(), 1, "the call still runs");
+    let modules = br#"{"jsonrpc":"2.0","id":2,"method":"rpc.modules"}"#;
+    let url = format!("http://{addr}/");
+    let refused = http_post(&url, &[], modules, None).await.unwrap();
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    release.send(()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while srv.http_requests_in_flight() != 0 {
+        assert!(tokio::time::Instant::now() < deadline, "the slot is lost");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let served = http_post(&url, &[], modules, None).await.unwrap();
+    assert_eq!(served.status, StatusCode::OK);
+    server_task.abort();
+}
+
 #[tokio::test]
 async fn test_websocket_batch_stops_when_peer_is_gone() {
     let srv = Server::new();
     let svc = BatchCancelSvc::new();
     srv.register_name("batch", &svc).unwrap();
 
-    let served_done = Arc::new(Notify::new());
-    let served_done_ws = Arc::clone(&served_done);
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
+    let app = WsApp::new(&srv);
+    let served_done = app.ended();
+    let (addr, server_task) = spawn_handler(app).await;
 
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(
-            move |ws: WebSocketUpgrade, headers: crate::rpc::transport::http::HeaderMap| {
-                let s = Arc::clone(&srv_ws);
-                let v = validator.clone();
-                let done = Arc::clone(&served_done_ws);
-                async move {
-                    if !v.check_headers(&headers) {
-                        return crate::rpc::transport::http::Response::builder()
-                            .status(StatusCode::FORBIDDEN)
-                            .body(Body::empty())
-                            .unwrap();
-                    }
-                    ws.on_upgrade(move |socket| async move {
-                        let codec =
-                            crate::rpc::server::WebsocketCodec::new(socket, "test-ws".to_owned());
-                        s.serve_codec(codec, crate::rpc::server::CodecOption(0))
-                            .await;
-                        done.notify_waiters();
-                    })
-                }
-            },
-        ),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
-
-    let ws_url = format!("ws://{addr}/ws");
+    let ws_url = format!("ws://{addr}");
     let mut ws_stream = ws_connect(&ws_url).await;
     ws_stream
-        .send(crate::rpc::transport::ws::Message::Text(step_batch_body(5)))
+        .send(crate::rpc::transport::ws::Message::Text(
+            step_batch_body(5).into_bytes(),
+        ))
         .await
         .unwrap();
 
@@ -469,7 +562,7 @@ async fn test_explicit_null_positional_arg_substitutes_default() {
     let body = to_bytes(resp.into_body(), 1024).await.unwrap();
     let parsed: Value = serde_json::from_slice(&body).unwrap();
     assert!(parsed.get("error").is_none(), "unexpected error: {parsed}");
-    assert_eq!(parsed["result"], json!({ "a": "dev1", "b": [] }));
+    assert_eq!(parsed["result"], json!({ "a": "dev1", "b": 0 }));
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +586,7 @@ async fn test_subscription_arg_error_messages_count_subscription_name() {
     assert!(
         err_missing
             .to_string()
-            .contains("missing value for required argument 1"),
+            .contains("too few arguments, want at least 2"),
         "expected 'argument 1' in error, got: {err_missing}"
     );
 
@@ -588,7 +681,4 @@ async fn test_http_rejects_malformed_content_type_parameters() {
         .unwrap();
     let resp_ok = serve_http(&srv, req_ok).await;
     assert_eq!(resp_ok.status(), StatusCode::OK);
-
-    // Verify WS upgrade helper still compiles/works
-    let _ = handle_websocket_upgrade;
 }

@@ -1,4 +1,4 @@
-//! Unified 3-way VM execution error ([`ExecError`]), auto-receive mismatch diagnostics,
+//! Unified VM execution error ([`ExecError`]), auto-receive mismatch diagnostics,
 //! and outer [`VmExecError`] types (`docs/DEAL_WITH_ERR_LEDGER.md` §2.1, B1 + C2).
 //!
 //! Re-exports [`VmError`] (all 70+ protocol sentinel errors from `zenon_abi::constants`)
@@ -23,20 +23,23 @@ pub use zenon_abi::constants::VmError;
 use crate::verifier::VerifierError;
 
 define_error! {
-    /// Exact 3-way VM execution error preserving Go `Supervisor` `recover()` and
+    /// VM execution error preserving Go `Supervisor` `recover()` and
     /// `sidechain_rejection.go:128` consensus parity (`docs/DEAL_WITH_ERR_LEDGER.md` §2.1).
     ///
     /// **Strict dispatch invariant:**
     /// 1. [`ExecError::Revert`] — deterministic contract/validation rejection -> rolls back
     ///    `FlatOverlay` to `saved_cp` and emits status-2 `ContractReceive` / refund.
-    /// 2. [`ExecError::VmRunPanic`] — deterministic VM abort (ABI/proto/RLP/key decode error,
-    ///    `NotFound`/`Closed` on mandatory state, `SubBalance` underflow, unexpected numeric
-    ///    overflow, `ChainTicker` overflow, or defense-in-depth panic caught at the 7 `Supervisor`
-    ///    boundaries) -> discards the whole `FlatOverlay`, produces NO block, and is excluded from
-    ///    `rejected_candidates` & peer quarantine.
+    /// 2. [`ExecError::VmRunPanic`] — deterministic VM abort (ABI/key decode error in a contract,
+    ///    `SubBalance` underflow, unexpected numeric overflow, `ChainTicker` overflow, or
+    ///    defense-in-depth panic caught at the 7 `Supervisor` boundaries) -> discards the whole
+    ///    `FlatOverlay`, produces NO block, and is never remembered in `rejected_candidates`. The
+    ///    peer that delivered a user block which causes it is quarantined.
     /// 3. [`ExecError::FatalStore`] — **ONLY** [`StoreError::Io`] or [`StoreError::Corrupt`]
     ///    (never peer-triggerable; aborts batch immediately). Intentionally has no `From<StoreError>`
     ///    impl so callers must classify via [`ExecError::from_dwe_store`] / [`ExecError::from_dwe_kv`].
+    /// 4. [`ExecError::Internal`] — any other failure of this node to read its own state: a missing
+    ///    snapshot, a closed store, chain state that does not decode. Aborts like `VmRunPanic`, and
+    ///    says nothing about the block or the peer (go-zenon-v1 `vmerr.InternalError`).
     #[derive(Debug)]
     pub enum ExecError {
         /// Expected deterministic contract/validation rejection (status = 2 / refund).
@@ -50,6 +53,8 @@ define_error! {
         /// Local storage I/O error, CRC-32C mismatch, or corrupt B+Tree page (`Io | Corrupt` ONLY).
         #[source]
         FatalStore(err: StoreError) => "{err}",
+        /// This node could not read its own state. Reads like [`VerifierError::Internal`].
+        Internal(msg: String) => "internal error while verifying - {msg}",
     }
 }
 
@@ -79,38 +84,44 @@ impl ExecError {
         Self::VmRunPanic(msg.into())
     }
 
+    /// Reports that this node could not read its own state (`ExecError::Internal`).
+    #[inline]
+    #[must_use]
+    pub fn internal(err: impl fmt::Display) -> Self {
+        Self::Internal(err.to_string())
+    }
+
     /// Classifies a [`StoreError`] from a former `DealWithErr` site:
     /// - `StoreError::Io | StoreError::Corrupt` -> [`ExecError::FatalStore`]
     /// - All other variants (`NotFound`, `Closed`, `StaleSnapshot`, `InvalidArgument`, etc.) ->
-    ///   [`ExecError::VmRunPanic`]
+    ///   [`ExecError::Internal`]
     #[inline]
     #[must_use]
     pub fn from_dwe_store(err: StoreError) -> Self {
         if err.is_fatal_io_or_corrupt() {
             Self::FatalStore(err)
         } else {
-            Self::VmRunPanic(err.to_string())
+            Self::internal(err)
         }
     }
 
     /// Classifies a [`KvError`] from a former `DealWithErr` site:
     /// - `KvError::Io | KvError::Corrupt` -> [`ExecError::FatalStore`]
-    /// - All other variants (`NotFound`, `Closed`, `Other`) -> [`ExecError::VmRunPanic`]
+    /// - All other variants (`NotFound`, `Closed`, `Other`) -> [`ExecError::Internal`]
     #[inline]
     #[must_use]
     pub fn from_dwe_kv(err: KvError) -> Self {
         match err {
             KvError::Io(msg) => Self::FatalStore(StoreError::Io(io::Error::other(msg))),
             KvError::Corrupt(msg) => Self::FatalStore(StoreError::Corrupt(msg)),
-            other => Self::VmRunPanic(other.to_string()),
+            other => Self::internal(other),
         }
     }
 
     /// Classifies a [`DefinitionError`] from a former `DealWithErr` site (where Go panicked on
     /// ANY non-nil error):
-    /// - `DefinitionError::Kv(Io | Corrupt)` -> [`ExecError::FatalStore`]
-    /// - All other variants (`Vm`, `Abi`, `Type`, `Kv(NotFound|Closed|Other)`, `InvalidKey`, etc.)
-    ///   -> [`ExecError::VmRunPanic`]
+    /// - `DefinitionError::Kv` -> as [`ExecError::from_dwe_kv`]
+    /// - All other variants (`Vm`, `Abi`, `Type`, `InvalidKey`, etc.) -> [`ExecError::VmRunPanic`]
     #[inline]
     #[must_use]
     pub fn from_dwe_def(err: DefinitionError) -> Self {
@@ -123,8 +134,8 @@ impl ExecError {
     /// Classifies a [`DefinitionError`] from a revertible contract lookup site (where Go returned
     /// `if err != nil { return err }` rather than `DealWithErr`):
     /// - `DefinitionError::Vm(vm_err)` (e.g., `VmError::DataNonExistent`) -> [`ExecError::Revert`]
-    /// - `DefinitionError::Kv(Io | Corrupt)` -> [`ExecError::FatalStore`]
-    /// - All other variants (ABI/key/type decode or non-fatal KV) -> [`ExecError::VmRunPanic`]
+    /// - `DefinitionError::Kv` -> as [`ExecError::from_dwe_kv`]
+    /// - All other variants (ABI/key/type decode) -> [`ExecError::VmRunPanic`]
     #[inline]
     #[must_use]
     pub fn from_revert_def(err: DefinitionError) -> Self {
@@ -135,33 +146,39 @@ impl ExecError {
         }
     }
 
-    /// Classifies a [`ChainError`] from a former `DealWithErr` site, preserving `FatalStore` ONLY
-    /// when the underlying cause is a fatal storage I/O or corruption error.
+    /// Classifies a [`ChainError`] from a former `DealWithErr` site: `FatalStore` ONLY when the
+    /// underlying cause is a fatal storage I/O or corruption error, otherwise
+    /// [`ExecError::Internal`]. That includes chain state that does not decode, such as the spork
+    /// list, which every user block needs.
     #[must_use]
     pub fn from_dwe_chain(err: ChainError) -> Self {
         match err {
             ChainError::Store(s) => Self::from_dwe_store(s),
             ChainError::Kv(kv) => Self::from_dwe_kv(kv),
-            ChainError::Definition(def) => Self::from_dwe_def(def),
+            ChainError::Definition(DefinitionError::Kv(kv)) => Self::from_dwe_kv(kv),
             ChainError::Shared(ref inner) => {
                 if let Some(fatal) = clone_fatal_store_from_chain(inner) {
                     Self::FatalStore(fatal)
                 } else {
-                    Self::VmRunPanic(err.to_string())
+                    Self::internal(err)
                 }
             }
-            other => Self::VmRunPanic(other.to_string()),
+            other => Self::internal(other),
         }
     }
 
-    /// Classifies a [`ConsensusError`] from a former `DealWithErr` site.
+    /// Classifies a [`ConsensusError`] from a former `DealWithErr` site. Only a number out of
+    /// bounds is an [`ExecError::VmRunPanic`]; anything else is state this node lacks.
     #[must_use]
     pub fn from_dwe_consensus(err: ConsensusError) -> Self {
         match err {
             ConsensusError::Store(s) => Self::from_dwe_store(s),
             ConsensusError::Kv(kv) => Self::from_dwe_kv(kv),
             ConsensusError::Chain(c) => Self::from_dwe_chain(c),
-            other => Self::VmRunPanic(other.to_string()),
+            err @ (ConsensusError::ElectionTickOverflow(_)
+            | ConsensusError::WeightOverflow
+            | ConsensusError::Ticker(_)) => Self::VmRunPanic(err.to_string()),
+            other => Self::internal(other),
         }
     }
 
@@ -176,7 +193,7 @@ impl ExecError {
     /// Returns `true` if this error matches the protocol sentinel `target`:
     /// - `ExecError::Revert(e)` matches `*e == target`
     /// - `ExecError::VmRunPanic(_)` matches `target == VmError::VmRunPanic`
-    /// - `ExecError::FatalStore(_)` never matches a protocol sentinel
+    /// - `ExecError::FatalStore(_)` and `ExecError::Internal(_)` never match a protocol sentinel
     #[inline]
     #[must_use]
     pub fn is_vm_error(&self, target: VmError) -> bool {
@@ -184,7 +201,7 @@ impl ExecError {
             Self::Revert(e) => *e == target,
             Self::RevertMsg(_) => false,
             Self::VmRunPanic(_) => target == VmError::VmRunPanic,
-            Self::FatalStore(_) => false,
+            Self::FatalStore(_) | Self::Internal(_) => false,
         }
     }
 
@@ -208,6 +225,14 @@ impl ExecError {
     #[must_use]
     pub const fn is_fatal_store(&self) -> bool {
         matches!(self, Self::FatalStore(_))
+    }
+
+    /// Returns `true` if this node could not read its own state (`ExecError::FatalStore` or
+    /// `ExecError::Internal`).
+    #[inline]
+    #[must_use]
+    pub const fn is_local_fault(&self) -> bool {
+        matches!(self, Self::FatalStore(_) | Self::Internal(_))
     }
 
     /// Returns the underlying [`VmError`] if this is [`ExecError::Revert`].
@@ -445,6 +470,25 @@ impl VmExecError {
         Self::Exec(ExecError::vm_panic(msg))
     }
 
+    /// Constructs a [`VmExecError`] wrapping [`ExecError::Internal`].
+    #[inline]
+    #[must_use]
+    pub fn internal(err: impl fmt::Display) -> Self {
+        Self::Exec(ExecError::internal(err))
+    }
+
+    /// The verifier's view of a failed plasma calculation (go-zenon-v1 `mapPowBasePlasmaErr`): a
+    /// send no contract answers is refused without a verdict, any other failure is internal.
+    #[must_use]
+    pub fn into_verifier_error(self) -> VerifierError {
+        match self {
+            Self::Verifier(err) => err,
+            Self::Exec(ExecError::Internal(msg)) => VerifierError::Internal(msg),
+            err if err.is_revert() => VerifierError::Other(err.to_string()),
+            err => VerifierError::internal(err),
+        }
+    }
+
     /// Returns `true` if this error is (or unwraps to) the protocol sentinel `target`.
     ///
     /// Matches Go's `errors.Is(err, constants.Err...)`:
@@ -488,14 +532,11 @@ impl VmExecError {
         matches!(self, Self::Exec(ExecError::FatalStore(_)))
     }
 
-    /// Returns `true` if this error is a verifier validation verdict (`verifier.IsValidationError`).
+    /// Returns `true` if the VM stopped because this node could not read its own state.
     #[inline]
     #[must_use]
-    pub fn is_validation_error(&self) -> bool {
-        match self {
-            Self::Verifier(v) => v.is_validation_error(),
-            _ => false,
-        }
+    pub const fn is_local_fault(&self) -> bool {
+        matches!(self, Self::Exec(err) if err.is_local_fault())
     }
 
     /// Returns `true` if this error wraps `ErrVerifierInternal`.
@@ -561,6 +602,23 @@ mod tests {
 
     use super::*;
 
+    /// A failure of this node to read its own state: neither a verdict on a block nor the VM's.
+    fn assert_internal(err: &ExecError) {
+        assert!(!err.is_vm_run_panic(), "blamed on the VM: {err:?}");
+        assert!(!err.is_revert(), "blamed on the block: {err:?}");
+        assert!(
+            !err.is_fatal_store(),
+            "{err:?} is neither I/O nor corruption"
+        );
+        assert!(err.is_local_fault(), "got {err:?}");
+        assert!(!err.is_vm_error(VmError::VmRunPanic), "got {err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("internal error while verifying - "),
+            "got {err}"
+        );
+    }
+
     #[test]
     fn exec_error_three_way_classification_contract() {
         // 1a. Revert (protocol sentinel)
@@ -579,6 +637,7 @@ mod tests {
         assert!(!rev_msg.is_vm_run_panic());
         assert!(!rev_msg.is_fatal_store());
         assert!(!rev_msg.is_vm_error(VmError::VmRunPanic));
+        assert!(!rev_msg.is_local_fault());
         assert_eq!(rev_msg.as_vm_error(), None);
         assert_eq!(rev_msg.to_string(), "network type not supported");
 
@@ -586,7 +645,7 @@ mod tests {
         let panic_err = ExecError::vm_panic("negative balance after sub");
         assert!(panic_err.is_vm_run_panic());
         assert!(!panic_err.is_revert());
-        assert!(!panic_err.is_fatal_store());
+        assert!(!panic_err.is_local_fault());
         assert!(panic_err.is_vm_error(VmError::VmRunPanic));
         assert!(!panic_err.is_vm_error(VmError::InsufficientBalance));
         assert!(panic_err.to_string().contains("negative balance after sub"));
@@ -594,6 +653,7 @@ mod tests {
         // 3. FatalStore ONLY from StoreError::Io | Corrupt or KvError::Io | Corrupt
         let fatal_io = ExecError::from_dwe_store(StoreError::Io(io::Error::other("disk fail")));
         assert!(fatal_io.is_fatal_store());
+        assert!(fatal_io.is_local_fault());
         assert!(!fatal_io.is_vm_error(VmError::VmRunPanic));
         assert!(fatal_io.source().is_some());
 
@@ -612,18 +672,15 @@ mod tests {
             StoreError::UnknownActiveSpork(Hash::ZERO),
         ] {
             let e = ExecError::from_dwe_store(non_fatal_store);
-            assert!(
-                e.is_vm_run_panic(),
-                "non-fatal StoreError must map to VmRunPanic, got {e:?}"
-            );
+            assert_internal(&e);
         }
 
         // KvError split
         assert!(ExecError::from_dwe_kv(KvError::Io("eio".into())).is_fatal_store());
         assert!(ExecError::from_dwe_kv(KvError::Corrupt("crc".into())).is_fatal_store());
-        assert!(ExecError::from_dwe_kv(KvError::NotFound).is_vm_run_panic());
-        assert!(ExecError::from_dwe_kv(KvError::Closed).is_vm_run_panic());
-        assert!(ExecError::from_dwe_kv(KvError::Other("misc".into())).is_vm_run_panic());
+        assert_internal(&ExecError::from_dwe_kv(KvError::NotFound));
+        assert_internal(&ExecError::from_dwe_kv(KvError::Closed));
+        assert_internal(&ExecError::from_dwe_kv(KvError::Other("misc".into())));
 
         // DefinitionError: from_dwe_def vs from_revert_def
         assert!(
@@ -651,12 +708,19 @@ mod tests {
             ChainError::Shared(Arc::new(ChainError::Kv(KvError::Corrupt("corrupt".into()))));
         assert!(ExecError::from_dwe_chain(shared_fatal).is_fatal_store());
         let shared_non_fatal = ChainError::Shared(Arc::new(ChainError::Other("missing".into())));
-        assert!(ExecError::from_dwe_chain(shared_non_fatal).is_vm_run_panic());
+        assert_internal(&ExecError::from_dwe_chain(shared_non_fatal));
+        // A stored spork this node can't decode.
+        assert_internal(&ExecError::from_dwe_chain(ChainError::Definition(
+            DefinitionError::InvalidKey("bad".into()),
+        )));
 
         assert!(
             ExecError::from_dwe_consensus(ConsensusError::ElectionTickOverflow(99))
                 .is_vm_run_panic()
         );
+        assert_internal(&ExecError::from_dwe_consensus(
+            ConsensusError::NoMomentumStore,
+        ));
         assert!(
             ExecError::from_dwe_consensus(ConsensusError::Kv(KvError::Io("eio".into())))
                 .is_fatal_store()

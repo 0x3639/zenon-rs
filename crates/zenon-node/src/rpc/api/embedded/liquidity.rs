@@ -5,9 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::definition::{
     get_liquidity_info_with_params, get_liquidity_stake_list_by_address,
-    get_security_info_variable_with_params, get_time_challenge_info_variable,
-    sort_liquidity_stake_by_expiration_time, LiquidityInfo, LiquidityStakeEntry, RewardDeposit,
-    SecurityInfoVariable,
+    get_security_info_variable_with_params, sort_liquidity_stake_by_expiration_time, LiquidityInfo,
+    LiquidityStakeEntry, RewardDeposit, SecurityInfoVariable,
 };
 use zenon_common::math::WireInt;
 
@@ -16,15 +15,17 @@ use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, LIQUIDITY_CONTRACT};
 
-use crate::rpc::api::embedded::bridge::TimeChallengesList;
 use crate::rpc::api::embedded::shared::{
-    get_frontier_reward_by_page, get_uncollected_reward, RewardHistoryList,
+    get_frontier_reward_by_page, get_time_challenges, get_uncollected_reward, RewardHistoryList,
+    TimeChallengesList,
 };
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{
     get_frontier_context, get_range, ChainFrontier, ToWire, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +77,8 @@ impl<'de> Deserialize<'de> for LiquidityStakeList {
 pub struct LiquidityApi {
     chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl LiquidityApi {
@@ -83,7 +86,13 @@ impl LiquidityApi {
         Self {
             chain: z.chain(),
             params: z.params(),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     pub fn get_liquidity_info(&self) -> Result<LiquidityInfo, RpcCallError> {
@@ -104,9 +113,7 @@ impl LiquidityApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<LiquidityStakeList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, LIQUIDITY_CONTRACT)?;
         let (mut list, total, total_weighted) =
             get_liquidity_stake_list_by_address(&*ctx.storage(), address)
@@ -137,10 +144,9 @@ impl LiquidityApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<RewardHistoryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         get_frontier_reward_by_page(
+            &self.call,
             &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
             LIQUIDITY_CONTRACT,
             address,
@@ -151,75 +157,62 @@ impl LiquidityApi {
 
     pub fn get_time_challenges_info(&self) -> Result<TimeChallengesList, RpcCallError> {
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, LIQUIDITY_CONTRACT)?;
-        let storage = ctx.storage();
-        let methods = [
-            "NominateGuardians",
-            "SetTokenTuple",
-            "ChangeAdministrator",
-            "SetAdditionalReward",
-        ];
-        let mut ans = Vec::new();
-        for m in methods {
-            if let Some(tc) = get_time_challenge_info_variable(&*storage, m)
-                .map_err(RpcCallError::from_display)?
-            {
-                ans.push(tc);
-            }
-        }
-        Ok(TimeChallengesList {
-            count: ans.len(),
-            list: ans,
-        })
+        get_time_challenges(
+            &*ctx.storage(),
+            &[
+                "NominateGuardians",
+                "SetTokenTuple",
+                "ChangeAdministrator",
+                "SetAdditionalReward",
+            ],
+        )
     }
 }
 
 impl RpcService for LiquidityApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getLiquidityInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_liquidity_info()?)?)
+        builder.method("getLiquidityInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
+            api.get_liquidity_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getSecurityInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_security_info()?)?)
+        builder.method("getSecurityInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
+            api.get_security_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getLiquidityStakeEntriesByAddress", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getLiquidityStakeEntriesByAddress", move |_ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_liquidity_stake_entries_by_address(addr, page_index, page_size)?,
-            )?)
+            api.get_liquidity_stake_entries_by_address(addr, page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getUncollectedReward", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getUncollectedReward", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
+            api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getFrontierRewardByPage", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getFrontierRewardByPage", move |ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(api.get_frontier_reward_by_page(
-                addr, page_index, page_size,
-            )?)?)
+            let api = api.clone().with_context(ctx);
+            api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getTimeChallengesInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_time_challenges_info()?)?)
+        builder.method("getTimeChallengesInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
+            api.get_time_challenges_info()
         });
     }
 }

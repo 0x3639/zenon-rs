@@ -2,8 +2,8 @@
 //!
 //! ## Cutover Schedule (`ARCHITECTURE_UPGRADE_PLAN.md` §2 & Phase 8)
 //! - **Phase 6–7:** Built, hardened (bounded Yamux queues, canonical PeerId derivation, progressive
-//!   `/znn/eth/1` allocation, `max_peers`/`max_inbound_per_ip`/bounded Kademlia caps), and verified
-//!   in-process against `rust-libp2p`.
+//!   `/znn/eth/1` allocation, `max_peers`/per-network connection limits/bounded Kademlia caps),
+//!   and verified in-process against `rust-libp2p`.
 //! - **Phase 8:** `SwitcherServer` cut over to P2P-A as the sole post-`Libp2pSpork` backend
 //!   ([`backend::ModernBackend`], the Zenon-level `p2p/libp2p/server.go` port running on
 //!   [`ModernServer`]); `libp2p` + `libp2p-stream` were evicted from the workspace after live
@@ -13,8 +13,14 @@
 //! - `chacha20poly1305`: RFC 8439 ChaCha20-Poly1305 AEAD (verified against RFC 8439 + vendored 325-case Wycheproof suite)
 //! - `multistream`: Multistream-select 1.0 (`/multistream/1.0.0`, `na` fallback)
 //! - `noise`: `Noise_XX_25519_ChaChaPoly_SHA256` (Secp256k1 & Ed25519 canonical PeerIds)
-//! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + lossless `WindowUpdate` flow control + `256` stream cap + bounded queues)
-//! - `protocols`: `/ipfs/id/1.0.0`, `/ipfs/ping/1.0.0`, `/znn/kad/1.0.0`, `/znn/eth/1`
+//! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + lossless `WindowUpdate` flow control + `256` streams of our own + bounded queues)
+//! - `protocols`: `/ipfs/id/1.0.0`, `/ipfs/id/push/1.0.0`, `/ipfs/ping/1.0.0`, `/znn/kad/1.0.0`,
+//!   `/znn/eth/1`
+//! - `conn_limiter`, `stream_limiter`: how many connections and streams remotes may have
+//! - `limits`: how those limits grow with the memory of the machine
+//! - `protocol_book`: which protocols each peer is known to speak
+//! - `addr_book`: which addresses each peer is known to have
+//! - `observed`: which addresses we have, as others see it
 //! - `multiaddr`: binary/text multiaddrs and base58btc PeerId text form
 //! - `backend`: Zenon-level server (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`)
 //! - [`ModernServer`] & [`ModernPeerSession`]: TCP listener/dialer, identify-on-connect,
@@ -22,56 +28,114 @@
 
 #![forbid(unsafe_code)]
 
+mod addr_book;
 pub mod backend;
+mod black_hole;
 pub mod chacha20poly1305;
+mod cid;
+mod conn_limiter;
+mod dial_backoff;
+mod dialer;
+mod limits;
 pub mod multiaddr;
 pub mod multistream;
+mod net_limits;
 pub mod noise;
+mod observed;
+pub mod protocol_book;
 pub mod protocols;
+mod stream_limiter;
+mod tcp;
 pub mod yamux;
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use zenon_common::cancel::CancellationToken;
+use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
-use self::multistream::{dialer_select, listener_select, MultistreamError};
+use self::addr_book::AddrBook;
+use self::black_hole::BlackHole;
+use self::conn_limiter::{ConnLimiter, ConnPermit};
+use self::dial_backoff::DialBackoff;
+use self::dialer::{Dialed, SharedDial, Target, Upgraded};
+use self::multiaddr::Multiaddr;
+use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
+use self::net_limits::PushLimiter;
 use self::noise::{
-    handshake_initiator, handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey,
-    NoiseError, NOISE_PROTOCOL_ID,
+    handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey, NoiseError,
+    NOISE_PROTOCOL_ID,
 };
+use self::observed::{external_addrs, is_unspecified, observed_addr, Observation};
+use self::protocol_book::{KnownProtocols, ProtocolBook};
 use self::protocols::{
-    encode_tcp_multiaddr, request_find_node, request_identify, request_ping, serve_identify,
-    serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream, ProtocolError,
-    ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID,
-    PING_PROTOCOL_ID, ZENON_IDENTIFY_PROTOCOL_VERSION, ZENON_P2P_A_AGENT_VERSION,
+    decode_tcp_multiaddr, encode_tcp_multiaddr, kad_distance, random_kad_key, read_identify,
+    request_find_node, request_identify, request_ping, serve_identify, serve_kad, serve_ping,
+    IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream, ProtocolError, ETH_PROTOCOL_ID,
+    IDENTIFY_PROTOCOL_ID, IDENTIFY_PUSH_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_CONN_NOT_CONNECTED,
+    KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID,
+    ZENON_P2P_A_AGENT_VERSION,
 };
+use self::stream_limiter::{StreamLimiter, StreamPermit};
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
 
-/// Default transport handshake timeout (Multistream + Noise XX + Yamux).
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::discover::node::normalize_ip;
 
-/// Bound on the identify-on-connect exchange.
-const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default transport handshake timeout (Multistream + Noise XX + Yamux), go-libp2p's for both
+/// directions (`swarm.defaultDialTimeout`, `upgrader.defaultAcceptTimeout`).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Bound on one Kademlia `FIND_NODE` request (dial + stream + response).
+/// Bound on one Identify exchange, asked for or pushed (go-libp2p `identify.DefaultTimeout`).
+const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bound on one Kademlia `FIND_NODE` request on an open connection (`dhtReadMessageTimeout`).
 const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Kademlia lookup parallelism (`alpha`).
-pub const KAD_ALPHA: usize = 3;
+/// After how long without an answer a DHT server is asked whether it is still one. go-libp2p-kad-dht
+/// takes the time in which its refreshes should ask everybody once:
+/// `log(1/16) / log(1 - 10/16)` times 10 minutes.
+const KAD_SILENCE: Duration = Duration::from_secs(28 * 60 + 16);
 
-/// Maximum concurrent sessions kept per remote peer (simultaneous-dial tolerance); the oldest
-/// session is closed cleanly when a newer one would exceed the cap.
-pub const MAX_SESSIONS_PER_PEER: usize = 2;
+/// With no more DHT servers than that in the routing table, connected ones that it does not have get
+/// another chance, and a new one is asked for others soon (go-libp2p-kad-dht
+/// `minRTRefreshThreshold`).
+const KAD_FEW_PEERS: usize = 10;
+
+/// How many peers may be asked at once whether they are DHT servers (go-libp2p-kad-dht
+/// `LookupCheckConcurrency`).
+const KAD_CHECKS: usize = 256;
+
+/// How many peers a Kademlia lookup asks at once (`alpha`, go-libp2p-kad-dht `DefaultConcurrency`).
+pub const KAD_ALPHA: usize = 10;
+
+/// A Kademlia lookup is over when so many peers that are the closest to the key have answered (`beta`,
+/// go-libp2p-kad-dht `DefaultResiliency`).
+const KAD_BETA: usize = 3;
+
+/// How long a Kademlia lookup may last, whoever it is waiting for (go-libp2p-kad-dht
+/// `RefreshQueryTimeout`).
+const KAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Sessions one peer may have at once, with the connections that are to become one (go-libp2p's
+/// `PeerBaseLimit.Conns`). One more is refused, so that a new connection never costs the peer a
+/// stream it is using.
+pub const MAX_SESSIONS_PER_PEER: usize = 8;
+
+/// Why a stream is reset, as go-libp2p tells the remote (`network.StreamErrorCode`).
+const STREAM_NEGOTIATION_FAILED: u32 = 0x1001;
+const STREAM_LIMIT_EXCEEDED: u32 = 0x1002;
+const STREAM_RATE_LIMITED: u32 = 0x1003;
 
 /// Maximum advertised listen addresses accepted from one Identify payload.
 const MAX_IDENTIFY_LISTEN_ADDRS: usize = 16;
@@ -87,6 +151,17 @@ pub enum ModernError {
     Timeout,
     /// The local `max_peers` cap refused a new peer session.
     MaxPeers,
+    /// None of the peer's addresses can be dialed.
+    NoAddress,
+    /// The address has failed lately, and it is too early to dial it again.
+    DialBackoff,
+    /// There is no connection with the peer.
+    NotConnected,
+    /// Too many connections, or too many new ones, with the peer, its address or its network.
+    TooManyConnections,
+    /// The remote seems to have dialed us at the same moment, from the port we dialed: TCP then
+    /// makes one connection of the two, on which both sides start the handshake.
+    SimultaneousOpen,
     /// The server was stopped.
     Stopped,
 }
@@ -101,6 +176,13 @@ impl fmt::Display for ModernError {
             Self::Protocol(e) => write!(f, "modern p2p protocol error: {e}"),
             Self::Timeout => f.write_str("modern p2p handshake timeout"),
             Self::MaxPeers => f.write_str("modern p2p max peers reached"),
+            Self::NoAddress => f.write_str("modern p2p no dialable address"),
+            Self::DialBackoff => f.write_str("modern p2p dial backoff"),
+            Self::NotConnected => f.write_str("modern p2p not connected"),
+            Self::TooManyConnections => {
+                f.write_str("modern p2p too many connections with this peer or address")
+            }
+            Self::SimultaneousOpen => f.write_str("modern p2p handshake collided or broke off"),
             Self::Stopped => f.write_str("modern p2p server stopped"),
         }
     }
@@ -138,28 +220,66 @@ impl From<ProtocolError> for ModernError {
     }
 }
 
+/// How long the remote may keep us busy with a stream it has opened. `/znn/eth/1` has no limit
+/// here: once it is negotiated its owner times every frame.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamLimits {
+    /// Agreeing on a protocol (go-libp2p `basichost.DefaultNegotiationTimeout`).
+    pub negotiation: Duration,
+    /// Reading an Identify push (go-libp2p `identify.DefaultTimeout`).
+    pub push: Duration,
+    /// Each ping (go-libp2p `ping.pingTimeout`).
+    pub ping: Duration,
+    /// All pings on one stream (go-libp2p `ping.pingDuration`).
+    pub ping_total: Duration,
+    /// Answering a Kademlia request and getting the next (go-libp2p-kad-dht
+    /// `dhtStreamIdleTimeout`).
+    pub kad_idle: Duration,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            negotiation: Duration::from_secs(10),
+            push: IDENTIFY_TIMEOUT,
+            ping: Duration::from_secs(10),
+            ping_total: Duration::from_secs(30),
+            kad_idle: Duration::from_secs(60),
+        }
+    }
+}
+
 /// Configuration for [`ModernServer`].
 #[derive(Clone, Debug)]
 pub struct ModernConfig {
-    pub protocol_version: String,
     pub agent_version: String,
     pub enable_kad: bool,
+    /// Tells peers through Identify that the owner of this server resolves simultaneous dials by
+    /// node id. Set it only if that is true: a peer with the rule relies on it.
+    pub tie_break: bool,
     pub handshake_timeout: Duration,
+    pub stream_limits: StreamLimits,
+    /// The memory for libp2p, in MiB, that the limits on connections and streams are sized for.
+    pub limit_memory_mib: usize,
     /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
-    /// Maximum concurrent inbound TCP connections accepted from a single remote IP.
-    pub max_inbound_per_ip: usize,
+    /// The peers in the configuration of the node, each once, and where it says that they are. What
+    /// anybody else says about them does not put off a dial there, but it is subject to the same limits
+    /// on connections as all others.
+    pub configured_peers: Vec<(ModernPeerId, Vec<Vec<u8>>)>,
 }
 
 impl Default for ModernConfig {
     fn default() -> Self {
         Self {
-            protocol_version: ZENON_IDENTIFY_PROTOCOL_VERSION.to_owned(),
             agent_version: ZENON_P2P_A_AGENT_VERSION.to_owned(),
             enable_kad: true,
+            tie_break: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            stream_limits: StreamLimits::default(),
+            limit_memory_mib: limits::memory_mib(),
             max_peers: 64,
-            max_inbound_per_ip: 8,
+            configured_peers: Vec::new(),
         }
     }
 }
@@ -177,18 +297,12 @@ pub enum ModernEvent {
     },
     /// The peer's last live session ended.
     Disconnected { peer_id: ModernPeerId },
-    /// The remote answered the identify-on-connect `/ipfs/id/1.0.0` request.
-    Identified {
-        peer_id: ModernPeerId,
-        info: IdentifyInfo,
-    },
 }
 
 /// An incoming `/znn/eth/1` stream accepted by [`ModernServer`].
 pub struct IncomingEthStream {
-    pub remote_peer_id: ModernPeerId,
-    pub remote_addr: SocketAddr,
-    pub local_addr: SocketAddr,
+    /// The connection the stream runs on.
+    pub session: Arc<ModernPeerSession>,
     pub stream: ModernEthStream<YamuxStream>,
 }
 
@@ -200,9 +314,47 @@ pub struct ModernPeerSession {
     local_addr: SocketAddr,
     inbound: bool,
     yamux: Arc<YamuxSession>,
+    /// Cancelled once the identify-on-connect exchange is over, whatever its outcome.
+    identified: CancellationToken,
+    /// Our address as the remote sees it. Locked after the peer table.
+    observed: Mutex<Option<Multiaddr>>,
+}
+
+impl fmt::Debug for ModernPeerSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModernPeerSession")
+            .field("remote_peer_id", &self.remote_peer_id)
+            .field("remote_addr", &self.remote_addr)
+            .field("inbound", &self.inbound)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ModernPeerSession {
+    fn new(
+        (remote_peer_id, remote_public_key): (ModernPeerId, ModernPublicKey),
+        remote_addr: SocketAddr,
+        local_addr: SocketAddr,
+        inbound: bool,
+        yamux: Arc<YamuxSession>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            remote_peer_id,
+            remote_public_key,
+            remote_addr,
+            local_addr,
+            inbound,
+            yamux,
+            identified: CancellationToken::new(),
+            observed: Mutex::with_rank(None, lock_rank::L6),
+        })
+    }
+
+    /// Resolves once the identify-on-connect exchange is over (`IDService.IdentifyWait`).
+    pub async fn identified(&self) {
+        self.identified.cancelled().await;
+    }
+
     /// Returns the authenticated remote peer's [`ModernPeerId`].
     #[inline]
     #[must_use]
@@ -252,17 +404,31 @@ impl ModernPeerSession {
         self.yamux.is_closed()
     }
 
-    /// Opens a new Yamux substream and negotiates `protocol` via multistream-select 1.0.
+    /// Opens a new Yamux substream and negotiates `protocol` via multistream-select 1.0. The stream
+    /// is reset if that fails or the caller, who has to bound it, stops waiting.
     pub async fn open_protocol_stream(&self, protocol: &str) -> Result<YamuxStream, ModernError> {
+        let mut stream = self.propose(protocol, STREAM_NEGOTIATION_FAILED).await?;
+        stream.unfinished = None;
+        Ok(stream)
+    }
+
+    /// Opens a stream for one request. Until the caller calls it finished, dropping it resets it:
+    /// with `refused` as long as there is no agreement on `protocol`, and without a code then.
+    async fn propose(&self, protocol: &str, refused: u32) -> Result<YamuxStream, ModernError> {
         let mut stream = self.yamux.open_stream().await?;
+        stream.unfinished = Some(refused);
         let _ = dialer_select(&mut stream, &[protocol]).await?;
+        stream.unfinished = Some(0);
         Ok(stream)
     }
 
     /// Requests `/ipfs/id/1.0.0` Identify metadata from the remote peer.
     pub async fn identify(&self) -> Result<IdentifyInfo, ModernError> {
-        let mut stream = self.open_protocol_stream(IDENTIFY_PROTOCOL_ID).await?;
-        Ok(request_identify(&mut stream).await?)
+        // go-libp2p has no error code for this one.
+        let mut stream = self.propose(IDENTIFY_PROTOCOL_ID, 0).await?;
+        let info = request_identify(&mut stream).await?;
+        stream.unfinished = None;
+        Ok(info)
     }
 
     /// Runs a 32-byte `/ipfs/ping/1.0.0` round-trip and returns measured RTT.
@@ -273,8 +439,11 @@ impl ModernPeerSession {
 
     /// Sends a `/znn/kad/1.0.0` `FIND_NODE` query for `target_key`.
     pub async fn find_node(&self, target_key: &[u8]) -> Result<Vec<KadPeer>, ModernError> {
-        let mut stream = self.open_protocol_stream(KAD_PROTOCOL_ID).await?;
-        Ok(request_find_node(&mut stream, target_key).await?)
+        let refused = STREAM_NEGOTIATION_FAILED;
+        let mut stream = self.propose(KAD_PROTOCOL_ID, refused).await?;
+        let found = request_find_node(&mut stream, target_key).await?;
+        stream.unfinished = None;
+        Ok(found)
     }
 
     /// Opens a `/znn/eth/1` Zenon message stream.
@@ -312,13 +481,36 @@ struct ServerShared {
     listen_addr: SocketAddr,
     config: ModernConfig,
     kad_table: RwLock<KadRoutingTable>,
-    /// Live sessions per authenticated peer (newest last, at most [`MAX_SESSIONS_PER_PEER`]).
+    /// What the checks of all peers that say they are DHT servers share.
+    kad_checks: Arc<Semaphore>,
+    /// Told of each new DHT server in the routing table while there are few.
+    kad_newcomer: Notify,
+    /// Sessions per authenticated peer (newest last, at most [`MAX_SESSIONS_PER_PEER`]). Each one
+    /// stays until its own [`ServerShared::remove_session`], also while it is closing.
     peers: Mutex<HashMap<ModernPeerId, Vec<Arc<ModernPeerSession>>, RandomState>>,
-    inbound_by_ip: Mutex<HashMap<IpAddr, usize, RandomState>>,
+    /// What connected peers speak. Locked after `peers`.
+    protocols: Mutex<ProtocolBook>,
+    /// Where peers can be reached. Locked after `peers`.
+    addr_book: Mutex<AddrBook>,
+    /// Bumped after every change to `protocols`.
+    protocols_changed: watch::Sender<()>,
+    conn_limiter: Arc<ConnLimiter>,
+    stream_limiter: Arc<StreamLimiter>,
+    /// [`ModernConfig::configured_peers`]. Each name has a slot of its own there.
+    configured: HashMap<ModernPeerId, Vec<(Target, Arc<Semaphore>)>, RandomState>,
+    /// What dials to all other addresses share.
+    dial_slots: Semaphore,
+    /// What all other names share while they are looked up.
+    name_slots: Arc<Semaphore>,
+    /// The dials to peers that somebody waits for.
+    dials: Mutex<HashMap<ModernPeerId, SharedDial, RandomState>>,
+    dial_backoff: Mutex<DialBackoff>,
+    black_hole: BlackHole,
+    push_limiter: PushLimiter,
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
     interface_ips: RwLock<BTreeSet<IpAddr>>,
-    /// Extra advertised addresses (confirmed observed / NAT-mapped), set by the backend.
+    /// Extra advertised addresses (NAT-mapped), set by the backend.
     extra_advertised: RwLock<Vec<Vec<u8>>>,
     eth_tx: mpsc::Sender<IncomingEthStream>,
     events_tx: Option<mpsc::UnboundedSender<ModernEvent>>,
@@ -327,15 +519,70 @@ struct ServerShared {
 
 impl ServerShared {
     fn supported_protocols(&self) -> Vec<&'static str> {
+        let mut protocols = vec![
+            IDENTIFY_PROTOCOL_ID,
+            IDENTIFY_PUSH_PROTOCOL_ID,
+            PING_PROTOCOL_ID,
+        ];
         if self.config.enable_kad {
-            vec![
-                IDENTIFY_PROTOCOL_ID,
-                PING_PROTOCOL_ID,
-                KAD_PROTOCOL_ID,
-                ETH_PROTOCOL_ID,
-            ]
+            protocols.push(KAD_PROTOCOL_ID);
+        }
+        protocols.push(ETH_PROTOCOL_ID);
+        if self.config.tie_break {
+            protocols.push(TIE_BREAK_PROTOCOL_ID);
+        }
+        protocols
+    }
+
+    fn update_protocols(&self, peer_id: &ModernPeerId, change: impl FnOnce(&mut KnownProtocols)) {
+        self.protocols.lock().update(peer_id, change);
+        self.protocols_changed.send_replace(());
+    }
+
+    /// Takes in what the remote says about itself, on request or by a push
+    /// (`idService.consumeMessage`).
+    fn apply_identify(self: &Arc<Self>, session: &ModernPeerSession, mut info: IdentifyInfo) {
+        // The advertised key must match the authenticated Noise identity.
+        let Ok(pk) = info.decode_public_key() else {
+            return;
+        };
+        if pk.to_peer_id() != session.remote_peer_id {
+            return;
+        }
+        let speaks = |id: &str| info.protocols.iter().any(|p| p == id);
+        let known = KnownProtocols {
+            eth: speaks(ETH_PROTOCOL_ID),
+            tie_break: speaks(TIE_BREAK_PROTOCOL_ID),
+            kad: speaks(KAD_PROTOCOL_ID),
+        };
+        self.update_protocols(&session.remote_peer_id, |entry| *entry = known);
+
+        let from = session.remote_addr.ip();
+        info.listen_addrs
+            .retain(|raw| addr_book::is_useful(raw, from));
+        info.listen_addrs.truncate(MAX_IDENTIFY_LISTEN_ADDRS);
+        {
+            // Under the lock, so that a peer that leaves now is not taken for connected.
+            let peers = self.peers.lock();
+            let connected = peers.contains_key(&session.remote_peer_id);
+            self.addr_book.lock().identified(
+                &session.remote_peer_id,
+                &info.listen_addrs,
+                connected,
+                Instant::now(),
+            );
+        }
+        // Of our own connections only those from where we listen say anything about it.
+        if self.listens_at(session.local_addr) {
+            if let Some(addr) = observed_addr(&info.observed_addr, session.local_addr) {
+                *session.observed.lock() = Some(addr);
+            }
+        }
+        // `handlePeerChangeEvent`
+        if known.kad {
+            self.check_new_kad_peer(&session.remote_peer_id);
         } else {
-            vec![IDENTIFY_PROTOCOL_ID, PING_PROTOCOL_ID, ETH_PROTOCOL_ID]
+            self.kad_table.write().remove(&session.remote_peer_id);
         }
     }
 
@@ -345,28 +592,133 @@ impl ServerShared {
         }
     }
 
+    /// Asks a connected peer that says it is a DHT server for itself, if the routing table has use for
+    /// it. It gets in when it answers (`peerFound`).
+    fn check_new_kad_peer(self: &Arc<Self>, peer_id: &ModernPeerId) {
+        let now = Instant::now();
+        let is_server = self.config.enable_kad && self.protocols.lock().get(peer_id, now).kad;
+        if !is_server || !self.kad_table.read().has_use_for(peer_id, now) {
+            return;
+        }
+        // go-libp2p-kad-dht too passes over the peer when there is no place for the check.
+        let Ok(permit) = Arc::clone(&self.kad_checks).try_acquire_owned() else {
+            return;
+        };
+        // Who has left by now is not dialed: where it says it is may be anywhere.
+        let Some(session) = self.session(peer_id) else {
+            return;
+        };
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let peer_id = session.remote_peer_id();
+            let answer = session.find_node(peer_id.as_bytes());
+            let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;
+            if matches!(answer, Ok(Ok(found)) if shared.is_kad_answer(&found)) {
+                shared.kad_peer_answered(peer_id);
+            }
+        });
+    }
+
+    /// Whether `found`, which a peer has answered when asked for itself, is what a DHT server answers.
+    /// One that knows nobody, not even itself, will only do as long as we know few (`lookupCheck`).
+    fn is_kad_answer(&self, found: &[KadPeer]) -> bool {
+        !found.is_empty() || self.kad_table.read().met() < KAD_K_VALUE
+    }
+
+    /// Takes in a peer that has answered as a DHT server does (`validPeerFound`).
+    fn kad_peer_answered(&self, peer_id: &ModernPeerId) {
+        let mut table = self.kad_table.write();
+        let new = table.answered(peer_id, Instant::now());
+        if new && table.met() <= KAD_FEW_PEERS {
+            self.kad_newcomer.notify_one();
+        }
+    }
+
+    /// The session with `peer_id` on which most is going on.
+    fn session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
+        let sessions = self.sessions(peer_id).into_iter();
+        sessions.max_by_key(|s| s.yamux.active_streams())
+    }
+
+    /// Whether our listener, if it takes connections at any address, takes those to `ip`.
+    fn listens_for_family_of(&self, ip: IpAddr) -> bool {
+        ip.is_ipv4() == self.listen_addr.is_ipv4()
+    }
+
+    /// Whether our listener takes connections at `addr`, which is one of our addresses.
+    fn listens_at(&self, addr: SocketAddr) -> bool {
+        let own = self.listen_addr;
+        let at_ip = if own.ip().is_unspecified() {
+            self.listens_for_family_of(addr.ip())
+        } else {
+            addr.ip() == own.ip()
+        };
+        at_ip && addr.port() == own.port()
+    }
+
+    /// The addresses worth dialing, once each (`Swarm.filterKnownUndialables`): no unspecified
+    /// ones, no IPv6 link-local ones, which lack their zone, and none we listen on ourselves. An
+    /// IPv4-mapped one is left out too: Go dials it as `tcp6` and finds no suitable address.
+    fn dialable_addrs(&self, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+        let own = self.listen_addr;
+        let ours = |a: &SocketAddr| {
+            let ip = a.ip();
+            let any = own.ip().is_unspecified()
+                && self.listens_for_family_of(ip)
+                && (ip.is_loopback() || self.interface_ips.read().contains(&ip));
+            a.port() == own.port() && (any || ip == own.ip())
+        };
+        let link_local =
+            |a: &SocketAddr| matches!(a.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local());
+        let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        for a in addrs {
+            let mapped = a.ip() != normalize_ip(a.ip());
+            if !a.ip().is_unspecified() && !mapped && !link_local(a) && !ours(a) && !out.contains(a)
+            {
+                out.push(*a);
+            }
+        }
+        out
+    }
+
+    /// Our addresses as the remotes of our connections see them.
+    fn external_addrs(&self) -> Vec<Multiaddr> {
+        let peers = self.peers.lock();
+        external_addrs(peers.values().flatten().filter_map(|session| {
+            Some(Observation {
+                local: session.local_addr,
+                remote: session.remote_addr.ip(),
+                observed: session.observed.lock().clone()?,
+            })
+        }))
+    }
+
     /// Addresses advertised in Identify `listenAddrs` (and returned by
     /// [`ModernServer::advertised_addrs`]).
     fn advertised_addrs(&self) -> Vec<Vec<u8>> {
         let mut out: Vec<Vec<u8>> = Vec::new();
         let port = self.listen_addr.port();
         if self.listen_addr.ip().is_unspecified() {
-            let want_v4 = self.listen_addr.is_ipv4();
             for ip in self.interface_ips.read().iter() {
-                let matches_family = match ip {
-                    IpAddr::V4(_) => true,
-                    IpAddr::V6(_) => !want_v4,
-                };
-                if matches_family {
+                if self.listens_for_family_of(*ip) {
                     out.push(encode_tcp_multiaddr(SocketAddr::new(*ip, port)));
                 }
             }
         } else {
             out.push(encode_tcp_multiaddr(self.listen_addr));
         }
-        for extra in self.extra_advertised.read().iter() {
-            if !out.contains(extra) {
-                out.push(extra.clone());
+        // A router has an IPv4 address, which is of no use if we listen for IPv6 only.
+        let mut extra = self.extra_advertised.read().clone();
+        extra.retain(|raw| {
+            let addr = decode_tcp_multiaddr(raw);
+            addr.is_none_or(|addr| self.listens_for_family_of(addr.ip()))
+        });
+        let external = self.external_addrs().into_iter();
+        extra.extend(external.filter(|a| !is_unspecified(a)).map(|a| a.to_vec()));
+        for addr in extra {
+            if !out.contains(&addr) {
+                out.push(addr);
             }
         }
         if out.is_empty() {
@@ -377,7 +729,8 @@ impl ServerShared {
 
     fn local_identify_info(&self, observed_addr: SocketAddr) -> IdentifyInfo {
         IdentifyInfo {
-            protocol_version: self.config.protocol_version.clone(),
+            // go-zenon-v1 leaves go-libp2p's `ProtocolVersion` option unset.
+            protocol_version: String::new(),
             agent_version: self.config.agent_version.clone(),
             public_key_pb: self.identity.public_key().encode_protobuf(),
             listen_addrs: self.advertised_addrs(),
@@ -394,11 +747,50 @@ impl ServerShared {
         self.peers.lock().len()
     }
 
-    /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers, emitting
-    /// `Connected` while `peers` is held (so event order strictly matches table-transition order
-    /// even when closing an evicted session stalls), and closing evicted sessions outside the lock.
+    /// Those of `addrs` that are worth dialing, which are remembered for the peer. There are none when
+    /// the peer would find no place.
+    fn addrs_to_dial(
+        &self,
+        addrs: &[SocketAddr],
+        peer_id: Option<&ModernPeerId>,
+    ) -> Result<Vec<SocketAddr>, ModernError> {
+        if self.cancel.is_cancelled() {
+            return Err(ModernError::Stopped);
+        }
+        if let Some(peer_id) = peer_id {
+            let peers = self.peers.lock();
+            if !peers.contains_key(peer_id) && peers.len() >= self.config.max_peers {
+                return Err(ModernError::MaxPeers);
+            }
+        }
+        let addrs = self.black_hole.filter(addrs);
+        let addrs = self.dialable_addrs(&addrs);
+        if let Some(peer_id) = peer_id {
+            let raw: Vec<Vec<u8>> = addrs.iter().copied().map(encode_tcp_multiaddr).collect();
+            self.heard_of(peer_id, &raw);
+        }
+        Ok(addrs)
+    }
+
+    /// Admits a connection that we have dialed under `max_peers`, closing it cleanly if that refuses
+    /// it, and spawns the inbound substream router plus the identify-on-connect exchange.
+    async fn adopt_dialed(
+        self: &Arc<Self>,
+        won: Upgraded,
+    ) -> Result<Arc<ModernPeerSession>, ModernError> {
+        let (nr, nw) = won.stream.into_split();
+        let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
+        let session = ModernPeerSession::new(won.remote, won.addr, won.local_addr, false, yamux);
+        self.admit_session(&session).await?;
+        spawn_session_tasks(self, &session, won.permit);
+        Ok(session)
+    }
+
+    /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers, and emits
+    /// `Connected` while `peers` is held, so that event order strictly matches table-transition
+    /// order. A refused session is closed.
     async fn admit_session(&self, session: &Arc<ModernPeerSession>) -> Result<(), ModernError> {
-        let admitted: Result<Vec<Arc<ModernPeerSession>>, ModernError> = {
+        let admitted = {
             let mut peers = self.peers.lock();
             let known = peers.contains_key(&session.remote_peer_id);
             if self.cancel.is_cancelled() {
@@ -407,13 +799,12 @@ impl ServerShared {
                 Err(ModernError::MaxPeers)
             } else {
                 let list = peers.entry(session.remote_peer_id.clone()).or_default();
-                list.retain(|s| !s.is_closed());
                 let first = list.is_empty();
+                let now = Instant::now();
+                self.protocols
+                    .lock()
+                    .connected(&session.remote_peer_id, now);
                 list.push(Arc::clone(session));
-                let mut evicted = Vec::new();
-                while list.len() > MAX_SESSIONS_PER_PEER {
-                    evicted.push(list.remove(0));
-                }
                 self.emit(ModernEvent::Connected {
                     peer_id: session.remote_peer_id.clone(),
                     remote_addr: session.remote_addr,
@@ -421,44 +812,41 @@ impl ServerShared {
                     inbound: session.inbound,
                     first,
                 });
-                Ok(evicted)
+                Ok(())
             }
         };
-        let evicted = match admitted {
-            Ok(list) => list,
-            Err(err) => {
-                session.close().await;
-                return Err(err);
-            }
-        };
+        if admitted.is_err() {
+            session.close().await;
+            return admitted;
+        }
+        self.dial_backoff.lock().clear(&session.remote_peer_id);
         if !session.local_addr.ip().is_unspecified() {
             self.interface_ips.write().insert(session.local_addr.ip());
         }
-        for old in evicted {
-            old.close().await;
-        }
-        Ok(())
+        admitted
     }
 
-    /// Removes `session` from the peer table, emitting `Disconnected` while `peers` is still held
-    /// when it was the peer's last live session so `Disconnected` can never overtake a concurrent
-    /// `Connected` for the same peer.
+    /// Removes `session`, which has ended, and no other one from the peer table (`Swarm.removeConn`),
+    /// emitting `Disconnected` while `peers` is still held when it was the peer's last session so
+    /// `Disconnected` can never overtake a concurrent `Connected` for the same peer.
     fn remove_session(&self, session: &Arc<ModernPeerSession>) {
         let mut peers = self.peers.lock();
         let last = match peers.get_mut(&session.remote_peer_id) {
             Some(list) => {
-                let before = list.len();
-                list.retain(|s| !Arc::ptr_eq(s, session) && !s.is_closed());
-                if list.is_empty() {
-                    peers.remove(&session.remote_peer_id);
-                    before > 0
-                } else {
-                    false
-                }
+                list.retain(|s| !Arc::ptr_eq(s, session));
+                list.is_empty()
             }
             None => false,
         };
         if last {
+            peers.remove(&session.remote_peer_id);
+            let now = Instant::now();
+            self.protocols
+                .lock()
+                .disconnected(&session.remote_peer_id, now);
+            self.addr_book
+                .lock()
+                .disconnected(&session.remote_peer_id, now);
             self.emit(ModernEvent::Disconnected {
                 peer_id: session.remote_peer_id.clone(),
             });
@@ -466,11 +854,60 @@ impl ServerShared {
         drop(peers);
     }
 
-    fn newest_session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
-        self.peers
-            .lock()
-            .get(peer_id)
-            .and_then(|list| list.iter().rev().find(|s| !s.is_closed()).cloned())
+    /// Remembers for a while where `peer_id` may be reached.
+    fn heard_of(&self, peer_id: &ModernPeerId, addrs: &[Vec<u8>]) {
+        let mut book = self.addr_book.lock();
+        book.heard_of(peer_id, addrs, Instant::now());
+    }
+
+    /// The answer to a `FIND_NODE` of `asker`: the `limit` DHT servers we have met closest to `key`
+    /// but the asker, and before them the peer whose id is `key`, whoever that is. Those we know no
+    /// address of are left out then (go-libp2p-kad-dht `handleFindPeer`).
+    fn find_node(&self, asker: &ModernPeerId, key: &[u8], limit: usize) -> Vec<KadPeer> {
+        let closest = self.kad_table.read().closest_peers(key, limit + 1);
+        let others = closest.into_iter();
+        let others = others.filter(|id| id != asker && *id != self.local_peer_id);
+        let mut found: Vec<ModernPeerId> = others.take(limit).collect();
+        if let Ok(target) = ModernPeerId::from_bytes(key.to_vec()) {
+            if found.first() != Some(&target) {
+                found.insert(0, target);
+            }
+        }
+        let mut found = self.known(found);
+        if let Some(target) = found.first_mut() {
+            if target.peer_id == self.local_peer_id {
+                target.addrs = self.advertised_addrs();
+            }
+        }
+        found.retain(|peer| !peer.addrs.is_empty());
+        found
+    }
+
+    /// Where these peers are, as far as we know, and whether they are connected.
+    fn known(&self, peer_ids: Vec<ModernPeerId>) -> Vec<KadPeer> {
+        let peers = self.peers.lock();
+        let book = self.addr_book.lock();
+        let now = Instant::now();
+        let known = peer_ids.into_iter().map(|peer_id| {
+            let sessions = peers.get(&peer_id).map(Vec::as_slice).unwrap_or_default();
+            KadPeer {
+                addrs: book.addrs(&peer_id, now),
+                connection: if sessions.iter().any(|s| !s.is_closed()) {
+                    KAD_CONN_CONNECTED
+                } else {
+                    KAD_CONN_NOT_CONNECTED
+                },
+                peer_id,
+            }
+        });
+        known.collect()
+    }
+
+    /// The open sessions with `peer_id`, newest last.
+    fn sessions(&self, peer_id: &ModernPeerId) -> Vec<Arc<ModernPeerSession>> {
+        let peers = self.peers.lock();
+        let list = peers.get(peer_id).map(Vec::as_slice).unwrap_or_default();
+        list.iter().filter(|s| !s.is_closed()).cloned().collect()
     }
 }
 
@@ -479,7 +916,8 @@ impl ServerShared {
 pub struct ModernServer {
     shared: Arc<ServerShared>,
     eth_rx: tokio::sync::Mutex<mpsc::Receiver<IncomingEthStream>>,
-    accept_task: tokio::task::JoinHandle<()>,
+    /// Has the listener. `None` once it has ended.
+    accept_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ModernServer {
@@ -489,7 +927,7 @@ impl ModernServer {
         identity: ModernIdentity,
         config: ModernConfig,
     ) -> Result<Self, ModernError> {
-        let listener = TcpListener::bind(listen_addr).await?;
+        let listener = tcp::listen(listen_addr)?;
         let actual_addr = listener.local_addr()?;
         Ok(Self::start(listener, actual_addr, identity, config, None))
     }
@@ -501,7 +939,7 @@ impl ModernServer {
         identity: ModernIdentity,
         config: ModernConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ModernEvent>), ModernError> {
-        let listener = TcpListener::bind(listen_addr).await?;
+        let listener = tcp::listen(listen_addr)?;
         let actual_addr = listener.local_addr()?;
         let (tx, rx) = mpsc::unbounded_channel();
         Ok((
@@ -513,26 +951,46 @@ impl ModernServer {
     /// Starts serving on an arbitrary [`InboundListener`] (tests inject accept errors).
     pub fn start<L: InboundListener>(
         listener: L,
-        listen_addr: SocketAddr,
+        mut listen_addr: SocketAddr,
         identity: ModernIdentity,
         config: ModernConfig,
         events_tx: Option<mpsc::UnboundedSender<ModernEvent>>,
     ) -> Self {
+        listen_addr.set_ip(normalize_ip(listen_addr.ip()));
         let local_peer_id = identity.peer_id();
         let (eth_tx, eth_rx) = mpsc::channel(256);
         let cancel = CancellationToken::new();
+        let configured = config.configured_peers.iter().map(|(peer, addrs)| {
+            let targets = addrs.iter().filter_map(|raw| Target::of(peer, raw));
+            let targets = targets.map(|target| (target, Arc::new(Semaphore::new(1))));
+            (peer.clone(), Vec::from_iter(targets))
+        });
+        let configured = configured.filter(|(_, targets)| !targets.is_empty());
 
         let shared = Arc::new(ServerShared {
+            configured: configured.collect(),
             identity,
-            local_peer_id,
-            listen_addr,
-            config,
-            kad_table: RwLock::with_rank(KadRoutingTable::new(), lock_rank::L5),
-            peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
-            inbound_by_ip: Mutex::with_rank(
-                HashMap::with_hasher(RandomState::new()),
+            kad_table: RwLock::with_rank(
+                KadRoutingTable::new(local_peer_id.clone()),
                 lock_rank::L5,
             ),
+            kad_checks: Arc::new(Semaphore::new(KAD_CHECKS)),
+            kad_newcomer: Notify::new(),
+            local_peer_id,
+            listen_addr,
+            conn_limiter: ConnLimiter::new(config.limit_memory_mib),
+            stream_limiter: StreamLimiter::new(config.limit_memory_mib),
+            config,
+            peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
+            protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
+            addr_book: Mutex::with_rank(AddrBook::default(), lock_rank::L6),
+            protocols_changed: watch::Sender::new(()),
+            dial_slots: Semaphore::new(dialer::DIALS),
+            name_slots: Arc::new(Semaphore::new(dialer::NAMES)),
+            dials: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
+            dial_backoff: Mutex::with_rank(DialBackoff::default(), lock_rank::L6),
+            black_hole: BlackHole::new(),
+            push_limiter: PushLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
             extra_advertised: RwLock::with_rank(Vec::new(), lock_rank::L5),
             eth_tx,
@@ -548,7 +1006,7 @@ impl ModernServer {
         Self {
             shared,
             eth_rx: tokio::sync::Mutex::new(eth_rx),
-            accept_task,
+            accept_task: tokio::sync::Mutex::new(Some(accept_task)),
         }
     }
 
@@ -572,17 +1030,21 @@ impl ModernServer {
         self.shared.advertised_addrs()
     }
 
-    /// Replaces the extra advertised addresses (confirmed observed / NAT-mapped external addrs).
+    /// Replaces the extra advertised addresses (NAT-mapped external ones).
     pub fn set_extra_advertised_addrs(&self, addrs: Vec<Vec<u8>>) {
         *self.shared.extra_advertised.write() = addrs;
     }
 
-    /// Adds a known peer to this server's Kademlia routing table (served to `FIND_NODE` callers).
+    /// Remembers for a while that `peer_id` may be at `addrs`, for those who ask for it.
+    pub(crate) fn heard_of(&self, peer_id: &ModernPeerId, addrs: &[Vec<u8>]) {
+        self.shared.heard_of(peer_id, addrs);
+    }
+
+    /// Adds a DHT server from the configuration to the routing table (served to `FIND_NODE` callers).
+    /// It does not have to answer first, but leaves when it does not answer later on.
     pub fn add_kad_peer(&self, peer_id: ModernPeerId, addrs: Vec<Vec<u8>>) {
-        self.shared
-            .kad_table
-            .write()
-            .upsert(peer_id, addrs, KAD_CONN_CONNECTED);
+        self.shared.heard_of(&peer_id, &addrs);
+        self.shared.kad_table.write().insert(&peer_id);
     }
 
     /// Removes a peer from the Kademlia routing table (e.g. after every address failed).
@@ -594,34 +1056,133 @@ impl ModernServer {
     #[must_use]
     pub fn kad_peers(&self) -> Vec<KadPeer> {
         let table = self.shared.kad_table.read();
-        table.closest_peers(self.shared.local_peer_id.as_bytes(), usize::MAX)
+        let peers = table.closest_peers(self.shared.local_peer_id.as_bytes(), usize::MAX);
+        drop(table);
+        self.shared.known(peers)
     }
 
-    /// Returns up to `limit` routing-table entries closest to `key`.
+    /// Everybody whom we may have an address of: first the DHT servers in the routing table, from the
+    /// farthest to the closest, then the others, starting anywhere among them
+    /// (`RoutingTable().ListPeers()`, `Peerstore().PeersWithAddrs()`).
     #[must_use]
-    pub fn closest_kad_peers(&self, key: &[u8], limit: usize) -> Vec<KadPeer> {
-        self.shared.kad_table.read().closest_peers(key, limit)
+    pub fn known_peers(&self) -> Vec<ModernPeerId> {
+        let mut peers = self.shared.kad_table.read().by_bucket();
+        let met: HashSet<ModernPeerId, RandomState> = peers.iter().cloned().collect();
+        let book = self.shared.addr_book.lock();
+        let others = book.peers().filter(|id| !met.contains(id));
+        let mut others: Vec<ModernPeerId> = others.cloned().collect();
+        drop(book);
+        // Those who come first are dialed most.
+        let start = WyRand::from_entropy().next_u64() as usize % others.len().max(1);
+        others.rotate_left(start);
+        peers.append(&mut others);
+        peers
+    }
+
+    /// Returns the addresses at which `peer_id` may be reached (`Peerstore().Addrs`).
+    #[must_use]
+    pub fn peer_addrs(&self, peer_id: &ModernPeerId) -> Vec<Vec<u8>> {
+        let book = self.shared.addr_book.lock();
+        book.addrs(peer_id, Instant::now())
     }
 
     /// Returns `true` when at least one live session to `peer_id` exists.
     #[must_use]
     pub fn is_connected(&self, peer_id: &ModernPeerId) -> bool {
-        self.shared.newest_session(peer_id).is_some()
+        !self.shared.sessions(peer_id).is_empty()
     }
 
-    /// Returns the newest live session to `peer_id`.
+    /// Returns the session for a new stream to `peer_id`: the one with the most streams, or the
+    /// newest of those with as many (`Swarm.bestConnToPeer`).
     #[must_use]
     pub fn session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
-        self.shared.newest_session(peer_id)
+        self.shared.session(peer_id)
     }
 
-    /// Returns the number of distinct peers with a live session.
+    /// Opens a `/znn/eth/1` stream to `peer_id`, which has to be connected (`Host.NewStream`). A
+    /// peer that is known to speak the protocol is not asked first ([`LazyStream`]). The caller
+    /// bounds the wait.
+    pub async fn open_eth_stream(
+        &self,
+        peer_id: &ModernPeerId,
+    ) -> Result<(Arc<ModernPeerSession>, LazyStream<YamuxStream>), ModernError> {
+        let (session, mut stream) = loop {
+            let session = self.session(peer_id).ok_or(ModernError::NotConnected)?;
+            match session.yamux.open_stream().await {
+                Ok(stream) => break (session, stream),
+                Err(_) if session.is_closed() => {}
+                Err(err) => return Err(err.into()),
+            }
+        };
+        stream.unfinished = Some(STREAM_NEGOTIATION_FAILED);
+        session.identified().await;
+        let known = self.known_protocols(peer_id).eth;
+        if !known {
+            let _ = dialer_select(&mut stream, &[ETH_PROTOCOL_ID]).await?;
+            self.record_eth_peer(peer_id);
+        }
+        stream.unfinished = None;
+        let stream = if known {
+            LazyStream::proposing(stream, ETH_PROTOCOL_ID)
+        } else {
+            LazyStream::agreed(stream)
+        };
+        Ok((session, stream))
+    }
+
+    /// Returns every live session to `peer_id` (`Network.ConnsToPeer`).
+    #[must_use]
+    pub fn sessions(&self, peer_id: &ModernPeerId) -> Vec<Arc<ModernPeerSession>> {
+        self.shared.sessions(peer_id)
+    }
+
+    /// What is known about the protocols `peer_id` speaks.
+    #[must_use]
+    pub fn known_protocols(&self, peer_id: &ModernPeerId) -> KnownProtocols {
+        self.shared.protocols.lock().get(peer_id, Instant::now())
+    }
+
+    /// Records that connected peer `peer_id` accepted a `/znn/eth/1` stream, which proves that it
+    /// serves the protocol whatever its Identify said.
+    fn record_eth_peer(&self, peer_id: &ModernPeerId) {
+        self.shared.update_protocols(peer_id, |p| p.eth = true);
+    }
+
+    /// Waits until it is known whether `peer_id` resolves simultaneous dials by node id: for the
+    /// Identify exchange on `sessions` and, when that named no Zenon protocol, for the push a peer
+    /// sends that was still starting (`waitIdentifyConns`). Returns at once when no session is
+    /// open, but sessions that close later do not end the wait, as in go-zenon-v1. The caller
+    /// bounds it.
+    pub async fn wait_tie_break_known(
+        &self,
+        peer_id: &ModernPeerId,
+        sessions: &[Arc<ModernPeerSession>],
+    ) {
+        // Subscribe first, so that no push is missed between the two waits.
+        let mut changes = self.shared.protocols_changed.subscribe();
+        let mut any_open = false;
+        for session in sessions.iter().filter(|s| !s.is_closed()) {
+            any_open = true;
+            if self.known_protocols(peer_id).tie_break {
+                return;
+            }
+            session.identified().await;
+        }
+        let is_zenon = |known: KnownProtocols| known.eth || known.tie_break;
+        while any_open && !is_zenon(self.known_protocols(peer_id)) {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Returns the number of distinct peers with a session, even if it is closing.
     #[must_use]
     pub fn peer_count(&self) -> usize {
         self.shared.distinct_peer_count()
     }
 
-    /// Returns the distinct peers with a live session.
+    /// Returns the distinct peers with a session, even if it is closing.
     #[must_use]
     pub fn connected_peers(&self) -> Vec<ModernPeerId> {
         self.shared.peers.lock().keys().cloned().collect()
@@ -666,192 +1227,285 @@ impl ModernServer {
         self.eth_rx.lock().await.recv().await
     }
 
-    /// Dials a remote libp2p / P2P-A peer over TCP, completing Multistream -> Noise XX ->
-    /// Multistream -> Yamux v0, admitting the session under `max_peers` (closing the new session
-    /// cleanly when the cap refuses it and closing any session it displaces), and spawning the
-    /// inbound substream router plus the identify-on-connect exchange.
+    /// [`ModernServer::dial_any`] with one address and the time one address may take.
     pub async fn dial(
         &self,
         addr: SocketAddr,
         expected_peer_id: Option<&ModernPeerId>,
     ) -> Result<Arc<ModernPeerSession>, ModernError> {
-        if self.shared.cancel.is_cancelled() {
-            return Err(ModernError::Stopped);
-        }
-        if let Some(pid) = expected_peer_id {
-            let known = self.shared.peers.lock().contains_key(pid);
-            if !known && self.shared.distinct_peer_count() >= self.shared.config.max_peers {
-                return Err(ModernError::MaxPeers);
-            }
-        }
-        let timeout = self.shared.config.handshake_timeout;
-        let fut = async {
-            let mut tcp = TcpStream::connect(addr).await?;
-            let _ = tcp.set_nodelay(true);
-            let local_addr = tcp.local_addr()?;
-            let _ = dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
-            let hs = handshake_initiator(tcp, &self.shared.identity, expected_peer_id).await?;
-            let mut noise_stream = hs.stream;
-            let _ = dialer_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
-            let (nr, nw) = noise_stream.into_split();
-            let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
-            Ok::<_, ModernError>((hs.remote_peer_id, hs.remote_public_key, yamux, local_addr))
-        };
-
-        let (remote_peer_id, remote_public_key, yamux, local_addr) =
-            tokio::time::timeout(timeout, fut)
-                .await
-                .map_err(|_| ModernError::Timeout)??;
-
-        let session = Arc::new(ModernPeerSession {
-            remote_peer_id,
-            remote_public_key,
-            remote_addr: addr,
-            local_addr,
-            inbound: false,
-            yamux,
-        });
-        self.shared.admit_session(&session).await?;
-        spawn_session_tasks(&self.shared, &session);
-        Ok(session)
+        let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
+        self.dial_any(&[addr], expected_peer_id, deadline).await
     }
 
-    /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key` (`alpha` = [`KAD_ALPHA`],
-    /// `k` = [`KAD_K_VALUE`]) starting from the local routing table, dialing peers as needed.
-    /// Every discovered peer with addresses is added to the routing table; returns the `k`
-    /// closest peers found.
+    /// Opens a connection of its own, whether there is one or not, to a remote libp2p / P2P-A peer over
+    /// TCP at any of `addrs`, completing Multistream -> Noise XX -> Multistream -> Yamux v0 by
+    /// `deadline`.
+    pub async fn dial_any(
+        &self,
+        addrs: &[SocketAddr],
+        expected_peer_id: Option<&ModernPeerId>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<ModernPeerSession>, ModernError> {
+        if let Some(peer_id) = expected_peer_id {
+            self.wanted(peer_id);
+        }
+        // Only the handshakes are given up at the deadline: a session in the peer table has to
+        // get its tasks.
+        let dial = dialer::dial_first(&self.shared, addrs, expected_peer_id);
+        let won = tokio::time::timeout_at(deadline, dial).await;
+        let won = won.map_err(|_| ModernError::Timeout)??;
+        self.shared.adopt_dialed(won).await
+    }
+
+    /// Dials to `peer_id` that have failed do not keep us from dialing it again now.
+    pub(crate) fn wanted(&self, peer_id: &ModernPeerId) {
+        self.shared.dial_backoff.lock().clear(peer_id);
+    }
+
+    /// Returns a connection to `peer_id`. If there is none, dials the peer at `given` and at every other
+    /// address that we know of it, except those that have failed lately (`Swarm.DialPeer`,
+    /// `Swarm.addrsForDial`). All who want to reach a peer at the same time share one dial.
+    pub(crate) async fn connect(
+        &self,
+        peer_id: &ModernPeerId,
+        given: &[Vec<u8>],
+        deadline: tokio::time::Instant,
+    ) -> Dialed {
+        if let Some(session) = self.session(peer_id) {
+            return Ok(session);
+        }
+        let configured = self.shared.configured.get(peer_id).into_iter().flatten();
+        let mut targets: Vec<Target> = configured.map(|(target, _)| target.clone()).collect();
+        let heard_of = self.peer_addrs(peer_id);
+        let others = given.iter().chain(&heard_of);
+        targets.extend(others.filter_map(|raw| Target::of(peer_id, raw)));
+        if targets.is_empty() {
+            return Err(ModernError::NoAddress.into());
+        }
+        let mut outcome = dialer::dial_together(&self.shared, peer_id, targets);
+        // The dial ends with the server by itself. An outcome that is there goes before the deadline.
+        let outcome = outcome.wait_for(Option::is_some);
+        let Ok(dialed) = tokio::time::timeout_at(deadline, outcome).await else {
+            return Err(ModernError::Timeout.into());
+        };
+        let dialed = dialed.ok().and_then(|dialed| dialed.clone());
+        dialed.unwrap_or_else(|| Err(ModernError::Stopped.into()))
+    }
+
+    /// Looks after the routing table: what we know of the peers in it stays good, and when only a few
+    /// are left, connected DHT servers that it does not have get another chance (`fixLowPeers`).
+    pub(crate) fn tend_kad_table(&self, now: Instant) {
+        if self.shared.kad_table.read().met() <= KAD_FEW_PEERS {
+            for peer in self.connected_peers() {
+                self.shared.check_new_kad_peer(&peer);
+            }
+        }
+        let table = self.shared.kad_table.read();
+        self.shared.addr_book.lock().keep(table.peers(), now);
+    }
+
+    /// Waits for a new DHT server in the routing table while there are few (`fixRTIfNeeded`).
+    pub(crate) async fn kad_newcomer(&self) {
+        self.shared.kad_newcomer.notified().await;
+    }
+
+    /// Notes that the routing table has been refreshed, and says whether to do so again at once.
+    pub(crate) fn kad_refreshed(&self, now: Instant) -> bool {
+        self.shared.kad_table.write().refreshed(now)
+    }
+
+    /// Asks the DHT servers that have been silent for long, or have never answered, for themselves, all
+    /// at once. Those that do not answer leave the routing table (`pingAndEvictPeers`).
+    pub(crate) async fn check_kad_peers(&self, now: Instant) {
+        let silent = self.shared.kad_table.read().silent(KAD_SILENCE, now);
+        let checks = silent
+            .iter()
+            .map(|peer| Box::pin(self.check_kad_peer(peer)));
+        let mut checks: Vec<_> = checks.collect();
+        while next_of(&mut checks).await.is_some() {}
+    }
+
+    async fn check_kad_peer(&self, peer: &ModernPeerId) {
+        // The time includes that for a new connection (`peerPingTimeout`).
+        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);
+        let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;
+        if matches!(answer, Ok(Ok(found)) if self.shared.is_kad_answer(&found)) {
+            self.shared.kad_peer_answered(peer);
+        } else {
+            self.remove_kad_peer(peer);
+        }
+    }
+
+    /// Fills the routing table: looks for the peers closest to us, and for some at each other distance
+    /// from us for which there has been no lookup in a while (`RtRefreshManager.doRefresh`).
+    pub(crate) async fn refresh_kad_table(&self, now: Instant) {
+        self.kad_lookup(self.shared.local_peer_id.as_bytes()).await;
+        let table = &self.shared.kad_table;
+        let mut last = table.read().most_bits_to_look_for();
+        let (mut bits, mut gap) = (0, false);
+        while bits <= last {
+            let due = table.read().is_lookup_due(bits, now);
+            if due {
+                if let Some(key) = self.random_kad_key(bits).await {
+                    self.kad_lookup(&key).await;
+                }
+            }
+            // Closer peers than the first distance at which there is nobody are few, or made up.
+            if !gap && !table.read().has_peers_with(bits) {
+                gap = true;
+                last = last.min(2 * (bits + 1));
+            }
+            bits += 1;
+        }
+    }
+
+    /// A random key with just so many leading `bits` in common with ours, or none if the server stops.
+    /// With crafted ids strangers decide how many bits it is, and the search for many of them takes too
+    /// long for a thread of the runtime.
+    async fn random_kad_key(&self, bits: usize) -> Option<[u8; 34]> {
+        if self.shared.cancel.is_cancelled() {
+            return None;
+        }
+        let shared = Arc::clone(&self.shared);
+        let search =
+            move || random_kad_key(&shared.local_peer_id, bits, || shared.cancel.is_cancelled());
+        let search = tokio::task::spawn_blocking(search);
+        tokio::select! {
+            biased;
+            () = self.shared.cancel.cancelled() => None,
+            key = search => key.ok().flatten(),
+        }
+    }
+
+    /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key`, [`KAD_LOOKUP_TIMEOUT`] long at
+    /// most, and returns the `k` = [`KAD_K_VALUE`] closest peers. Who cannot be reached or does not
+    /// answer in it is none of them. The routing table takes in those that turn out to be DHT servers
+    /// when we ask them. What we are told about others is only good for dialing them.
     pub async fn kad_lookup(&self, target_key: &[u8]) -> Vec<KadPeer> {
         if !self.shared.config.enable_kad {
             return Vec::new();
         }
-        let distance = |pid: &ModernPeerId| kad_distance(pid.as_bytes(), target_key);
-        let mut known: HashMap<ModernPeerId, KadPeer, RandomState> =
-            HashMap::with_hasher(RandomState::new());
-        for p in self.closest_kad_peers(target_key, KAD_K_VALUE) {
-            known.insert(p.peer_id.clone(), p);
-        }
-        let mut queried: HashSet<ModernPeerId, RandomState> =
-            HashSet::with_hasher(RandomState::new());
-        queried.insert(self.shared.local_peer_id.clone());
-
-        loop {
-            if self.shared.cancel.is_cancelled() {
-                break;
-            }
-            let mut ranked: Vec<&KadPeer> = known.values().collect();
-            ranked.sort_by_key(|p| distance(&p.peer_id));
-            let batch: Vec<KadPeer> = ranked
-                .into_iter()
-                .take(KAD_K_VALUE)
-                .filter(|p| !queried.contains(&p.peer_id))
-                .take(KAD_ALPHA)
-                .cloned()
-                .collect();
-            if batch.is_empty() {
-                break;
-            }
-            for peer in &batch {
-                queried.insert(peer.peer_id.clone());
-            }
-            // Query up to `KAD_ALPHA` peers concurrently.
-            let mut it = batch.into_iter();
-            let (r1, r2, r3) = tokio::join!(
-                self.find_node_opt(it.next(), target_key),
-                self.find_node_opt(it.next(), target_key),
-                self.find_node_opt(it.next(), target_key),
-            );
-            let mut learned_any = false;
-            for res in [r1, r2, r3] {
-                let Some(Ok(found)) = res else {
-                    continue;
-                };
-                for kp in found {
-                    if kp.peer_id == self.shared.local_peer_id || kp.addrs.is_empty() {
-                        continue;
-                    }
-                    if !known.contains_key(&kp.peer_id) {
-                        learned_any = true;
-                    }
-                    self.shared.kad_table.write().upsert(
-                        kp.peer_id.clone(),
-                        kp.addrs.clone(),
-                        protocols::KAD_CONN_NOT_CONNECTED,
-                    );
-                    known.insert(kp.peer_id.clone(), kp);
-                }
-            }
-            if !learned_any
-                && known
-                    .values()
-                    .all(|p| queried.contains(&p.peer_id) || p.addrs.is_empty())
-            {
-                break;
+        let seeds = {
+            let table = self.shared.kad_table.read();
+            table.closest_peers(target_key, KAD_K_VALUE)
+        };
+        let nobody = seeds.is_empty();
+        let mut lookup = Lookup::new(target_key);
+        lookup.heard_of(seeds);
+        // The stop and the time limit have their turn before the next answers.
+        tokio::select! {
+            biased;
+            () = self.shared.cancel.cancelled() => {}
+            () = tokio::time::sleep(KAD_LOOKUP_TIMEOUT) => {}
+            () = self.run_lookup(&mut lookup) => if !nobody {
+                let mut table = self.shared.kad_table.write();
+                table.looked_up(target_key, Instant::now());
             }
         }
-        let mut out: Vec<KadPeer> = known.into_values().collect();
-        out.sort_by_key(|p| distance(&p.peer_id));
-        out.truncate(KAD_K_VALUE);
-        out
+        let closest = lookup.closest(KAD_K_VALUE).map(|(peer, _)| peer.clone());
+        self.shared.known(closest.collect())
     }
 
-    async fn find_node_opt(
-        &self,
-        peer: Option<KadPeer>,
-        target: &[u8],
-    ) -> Option<Result<Vec<KadPeer>, ModernError>> {
-        match peer {
-            Some(p) => Some(self.find_node_via(p, target).await),
-            None => None,
-        }
-    }
-
-    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing its first dialable
-    /// TCP address.
-    async fn find_node_via(
-        &self,
-        peer: KadPeer,
-        target: &[u8],
-    ) -> Result<Vec<KadPeer>, ModernError> {
-        {
-            let fut = async {
-                let session = match self.session(&peer.peer_id) {
-                    Some(s) => s,
-                    None => {
-                        let mut last_err = ModernError::Timeout;
-                        let mut dialed = None;
-                        for raw in peer.addrs.iter().take(protocols::MAX_KAD_ADDRS_PER_PEER) {
-                            let Some(sa) = protocols::decode_tcp_multiaddr(raw) else {
-                                continue;
-                            };
-                            match self.dial(sa, Some(&peer.peer_id)).await {
-                                Ok(s) => {
-                                    dialed = Some(s);
-                                    break;
-                                }
-                                Err(e) => last_err = e,
-                            }
-                        }
-                        match dialed {
-                            Some(s) => s,
-                            None => {
-                                self.remove_kad_peer(&peer.peer_id);
-                                return Err(last_err);
-                            }
-                        }
-                    }
-                };
-                session.find_node(target).await
+    /// Starts from the peers of the local routing table and goes on with those it is told of, dialing
+    /// them as needed, the closest first and [`KAD_ALPHA`] at once, until the closest [`KAD_BETA`] have
+    /// answered (`runQuery`). Then it asks those of the closest [`KAD_K_VALUE`] that have not answered,
+    /// all at once, whatever comes of it (`runLookupWithFollowup`).
+    async fn run_lookup(&self, lookup: &mut Lookup<'_>) {
+        let target = lookup.target;
+        let over = CancellationToken::new();
+        let mut asking = Vec::new();
+        // It is over as well when nobody is left.
+        while !lookup.is_over() {
+            for peer in lookup.next_to_ask(KAD_ALPHA - asking.len()) {
+                let over = &over;
+                asking.push(Box::pin(async move {
+                    let named = self.ask_in_lookup(&peer, target, over).await;
+                    (peer, named)
+                }));
+            }
+            let Some((peer, named)) = next_of(&mut asking).await else {
+                break;
             };
-            tokio::time::timeout(KAD_REQUEST_TIMEOUT, fut)
-                .await
-                .map_err(|_| ModernError::Timeout)?
+            match named {
+                Some(named) => {
+                    lookup.set(peer, LookupState::Queried);
+                    lookup.heard_of(named);
+                }
+                None => lookup.set(peer, LookupState::Unreachable),
+            }
         }
+        // Who has been sent the request may still answer, which is good for the routing table.
+        over.cancel();
+        while next_of(&mut asking).await.is_some() {}
+
+        let closest = lookup.closest(KAD_K_VALUE);
+        let left = closest.filter(|(_, state)| *state != LookupState::Queried);
+        let left = left
+            .map(|(peer, _)| Box::pin(self.request_find_node(peer, target, &self.shared.cancel)));
+        let mut left: Vec<_> = left.collect();
+        while next_of(&mut left).await.is_some() {}
     }
 
-    /// Stops accepting new connections and closes all active peer sessions.
+    /// Sends one `FIND_NODE` to `peer` and returns whom it names. If it answers it is a DHT server, and
+    /// if not, whatever the reason, it is none. Who has not been reached when the lookup is `over` may
+    /// be one (`queryPeer`).
+    async fn ask_in_lookup(
+        &self,
+        peer: &ModernPeerId,
+        target: &[u8],
+        over: &CancellationToken,
+    ) -> Option<Vec<ModernPeerId>> {
+        let found = match self.request_find_node(peer, target, over).await {
+            Ok(found) => found,
+            Err(err) if matches!(*err, ModernError::Stopped) => return None,
+            Err(_) => {
+                self.remove_kad_peer(peer);
+                return None;
+            }
+        };
+        self.shared.kad_peer_answered(peer);
+        let mut named = Vec::with_capacity(found.len());
+        for kp in found {
+            if kp.peer_id == self.shared.local_peer_id {
+                continue;
+            }
+            // A connected peer has said itself what is right (`maybeAddAddrs`).
+            if !self.is_connected(&kp.peer_id) {
+                self.shared.heard_of(&kp.peer_id, &kp.addrs);
+            }
+            named.push(kp.peer_id);
+        }
+        Some(named)
+    }
+
+    /// Sends one `FIND_NODE` to `peer`, which is dialed if need be, unless and until it is `over`.
+    async fn request_find_node(
+        &self,
+        peer: &ModernPeerId,
+        target: &[u8],
+        over: &CancellationToken,
+    ) -> Result<Vec<KadPeer>, Arc<ModernError>> {
+        let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
+        let session = tokio::select! {
+            biased;
+            () = over.cancelled() => return Err(ModernError::Stopped.into()),
+            session = self.connect(peer, &[], deadline) => session?,
+        };
+        let found = tokio::time::timeout(KAD_REQUEST_TIMEOUT, session.find_node(target));
+        let found = found.await.unwrap_or(Err(ModernError::Timeout));
+        found.map_err(Arc::new)
+    }
+
+    /// Closes the listener, so that its port is free again, and all active peer sessions.
     pub async fn stop(&self) {
         self.shared.cancel.cancel();
-        self.accept_task.abort();
+        let mut accept_task = self.accept_task.lock().await;
+        if let Some(task) = accept_task.as_mut() {
+            task.abort();
+            let _ = task.await;
+        }
+        *accept_task = None;
+        drop(accept_task);
         let active: Vec<Arc<ModernPeerSession>> = {
             let mut guard = self.shared.peers.lock();
             guard.drain().flat_map(|(_, s)| s).collect()
@@ -865,59 +1519,119 @@ impl ModernServer {
 impl Drop for ModernServer {
     fn drop(&mut self) {
         self.shared.cancel.cancel();
-        self.accept_task.abort();
+        if let Some(task) = self.accept_task.get_mut() {
+            task.abort();
+        }
     }
 }
 
-/// XOR distance between the SHA-256 images of two Kademlia keys.
-fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
-    use sha2::{Digest as _, Sha256};
-    let ha: [u8; 32] = Sha256::digest(a).into();
-    let hb: [u8; 32] = Sha256::digest(b).into();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = ha[i] ^ hb[i];
-    }
-    out
+/// How far a Kademlia lookup is with a peer (`qpeerset.PeerState`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupState {
+    Heard,
+    Waiting,
+    Queried,
+    Unreachable,
 }
 
-/// Spawns the per-session inbound substream router and the identify-on-connect exchange.
-fn spawn_session_tasks(shared: &Arc<ServerShared>, session: &Arc<ModernPeerSession>) {
+/// Everybody that a Kademlia lookup has heard of, by their distance to its target
+/// (`qpeerset.QueryPeerset`).
+struct Lookup<'a> {
+    target: &'a [u8],
+    peers: BTreeMap<([u8; 32], ModernPeerId), LookupState>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(target: &'a [u8]) -> Self {
+        Self {
+            target,
+            peers: BTreeMap::new(),
+        }
+    }
+
+    fn key(&self, peer: ModernPeerId) -> ([u8; 32], ModernPeerId) {
+        (kad_distance(peer.as_bytes(), self.target), peer)
+    }
+
+    /// Takes in those of `peers` that are new.
+    fn heard_of(&mut self, peers: Vec<ModernPeerId>) {
+        for peer in peers {
+            let key = self.key(peer);
+            self.peers.entry(key).or_insert(LookupState::Heard);
+        }
+    }
+
+    fn set(&mut self, peer: ModernPeerId, state: LookupState) {
+        let key = self.key(peer);
+        self.peers.insert(key, state);
+    }
+
+    /// The `n` closest peers that are not unreachable.
+    fn closest(&self, n: usize) -> impl Iterator<Item = (&ModernPeerId, LookupState)> {
+        let peers = self.peers.iter().map(|((_, peer), state)| (peer, *state));
+        peers
+            .filter(|(_, state)| *state != LookupState::Unreachable)
+            .take(n)
+    }
+
+    /// Whether the closest of them have all answered (`isLookupTermination`).
+    fn is_over(&self) -> bool {
+        self.closest(KAD_BETA)
+            .all(|(_, state)| state == LookupState::Queried)
+    }
+
+    /// The `n` closest peers that have not been asked, who are now.
+    fn next_to_ask(&mut self, n: usize) -> Vec<ModernPeerId> {
+        let peers = self.peers.iter_mut();
+        let heard = peers.filter(|(_, state)| **state == LookupState::Heard);
+        let next = heard.take(n).map(|((_, peer), state)| {
+            *state = LookupState::Waiting;
+            peer.clone()
+        });
+        next.collect()
+    }
+}
+
+/// Waits until one of `futures` is done, and takes it out. `None` if there are none. The others keep
+/// their order, so that each has its turn before those that are added later.
+async fn next_of<F: Future + Unpin>(futures: &mut Vec<F>) -> Option<F::Output> {
+    std::future::poll_fn(|cx| {
+        for i in 0..futures.len() {
+            if let Poll::Ready(output) = Pin::new(&mut futures[i]).poll(cx) {
+                futures.remove(i);
+                return Poll::Ready(Some(output));
+            }
+        }
+        if futures.is_empty() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Spawns the per-session inbound substream router and the identify-on-connect exchange. The
+/// connection keeps its `permit` until it is closed.
+fn spawn_session_tasks(
+    shared: &Arc<ServerShared>,
+    session: &Arc<ModernPeerSession>,
+    permit: ConnPermit,
+) {
     let router_shared = Arc::clone(shared);
     let router_session = Arc::clone(session);
     tokio::spawn(async move {
         run_inbound_stream_router(router_shared, router_session).await;
+        drop(permit);
     });
 
     let id_shared = Arc::clone(shared);
     let id_session = Arc::clone(session);
     tokio::spawn(async move {
         let res = tokio::time::timeout(IDENTIFY_TIMEOUT, id_session.identify()).await;
-        let Ok(Ok(mut info)) = res else {
-            return;
-        };
-        // The advertised key must match the authenticated Noise identity.
-        let Ok(pk) = info.decode_public_key() else {
-            return;
-        };
-        if pk.to_peer_id() != id_session.remote_peer_id {
-            return;
+        if let Ok(Ok(info)) = res {
+            id_shared.apply_identify(&id_session, info);
         }
-        info.listen_addrs.truncate(MAX_IDENTIFY_LISTEN_ADDRS);
-        if id_shared.config.enable_kad
-            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)
-            && !info.listen_addrs.is_empty()
-        {
-            id_shared.kad_table.write().upsert(
-                id_session.remote_peer_id.clone(),
-                info.listen_addrs.clone(),
-                KAD_CONN_CONNECTED,
-            );
-        }
-        id_shared.emit(ModernEvent::Identified {
-            peer_id: id_session.remote_peer_id.clone(),
-            info,
-        });
+        id_session.identified.cancel();
     });
 }
 
@@ -936,34 +1650,18 @@ async fn run_accept_loop<L: InboundListener>(mut listener: L, shared: Arc<Server
                 continue;
             }
         };
-        // Enforce global peer cap and per-IP inbound connection cap BEFORE spawning handshake.
-        let ip = remote_addr.ip();
-        let admitted = {
-            let peers_len = shared.distinct_peer_count();
-            let mut by_ip = shared.inbound_by_ip.lock();
-            let cur = by_ip.get(&ip).copied().unwrap_or(0);
-            if peers_len >= shared.config.max_peers || cur >= shared.config.max_inbound_per_ip {
-                false
-            } else {
-                by_ip.insert(ip, cur + 1);
-                true
-            }
-        };
-        if !admitted {
-            drop(tcp);
+        // Enforce the global peer cap and the connection limits BEFORE spawning the handshake.
+        if shared.distinct_peer_count() >= shared.config.max_peers {
             continue;
         }
-        let _ = tcp.set_nodelay(true);
+        let limiter = &shared.conn_limiter;
+        let Some(permit) = limiter.open(remote_addr.ip(), true, Instant::now()) else {
+            continue;
+        };
+        tcp::configure(&tcp);
         let conn_shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            let _ = handle_inbound_connection(tcp, remote_addr, Arc::clone(&conn_shared)).await;
-            let mut by_ip = conn_shared.inbound_by_ip.lock();
-            if let Some(count) = by_ip.get_mut(&ip) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    by_ip.remove(&ip);
-                }
-            }
+            let _ = handle_inbound_connection(tcp, remote_addr, conn_shared, permit).await;
         });
     }
 }
@@ -972,37 +1670,34 @@ async fn handle_inbound_connection(
     mut tcp: TcpStream,
     remote_addr: SocketAddr,
     shared: Arc<ServerShared>,
+    mut permit: ConnPermit,
 ) -> Result<(), ModernError> {
     let timeout = shared.config.handshake_timeout;
     let local_addr = tcp.local_addr()?;
     let fut = async {
         let _ = listener_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
         let hs = handshake_responder(tcp, &shared.identity).await?;
+        if !permit.set_peer(&hs.remote_peer_id) {
+            return Err(ModernError::TooManyConnections);
+        }
         let mut noise_stream = hs.stream;
         let _ = listener_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
         let (nr, nw) = noise_stream.into_split();
         let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Server));
-        Ok::<_, ModernError>((hs.remote_peer_id, hs.remote_public_key, yamux))
+        Ok::<_, ModernError>(((hs.remote_peer_id, hs.remote_public_key), yamux))
     };
 
-    let (remote_peer_id, remote_public_key, yamux) = tokio::time::timeout(timeout, fut)
+    let (remote, yamux) = tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| ModernError::Timeout)??;
 
-    let session = Arc::new(ModernPeerSession {
-        remote_peer_id,
-        remote_public_key,
-        remote_addr,
-        local_addr,
-        inbound: true,
-        yamux,
-    });
+    let session = ModernPeerSession::new(remote, remote_addr, local_addr, true, yamux);
 
     // `admit_session` closes the session itself when `max_peers` refuses it.
     shared.admit_session(&session).await?;
     // Note: the inbound ephemeral TCP port never enters `kad_table`; only Identify-advertised
     // listen addresses of Kademlia-capable peers (or explicit seeds) do.
-    spawn_session_tasks(&shared, &session);
+    spawn_session_tasks(&shared, &session, permit);
     Ok(())
 }
 
@@ -1012,38 +1707,17 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
         if shared.cancel.is_cancelled() {
             break;
         }
-        let s_shared = Arc::clone(&shared);
-        let s_session = Arc::clone(&session);
-        let s_supported = supported.clone();
-        tokio::spawn(async move {
-            let Ok(proto) = listener_select(&mut stream, &s_supported).await else {
-                return;
-            };
-            match proto.as_str() {
-                IDENTIFY_PROTOCOL_ID => {
-                    let info = s_shared.local_identify_info(s_session.remote_addr);
-                    let _ = serve_identify(&mut stream, &info).await;
-                }
-                PING_PROTOCOL_ID => {
-                    let _ = serve_ping(&mut stream).await;
-                }
-                KAD_PROTOCOL_ID => {
-                    let _ = serve_kad(&mut stream, |key, limit| {
-                        s_shared.kad_table.read().closest_peers(key, limit)
-                    })
-                    .await;
-                }
-                ETH_PROTOCOL_ID => {
-                    let _ = s_shared.eth_tx.try_send(IncomingEthStream {
-                        remote_peer_id: s_session.remote_peer_id.clone(),
-                        remote_addr: s_session.remote_addr,
-                        local_addr: s_session.local_addr,
-                        stream: ModernEthStream::new(stream),
-                    });
-                }
-                _ => {}
-            }
-        });
+        stream.permit = shared.stream_limiter.open(&session.remote_peer_id);
+        if stream.permit.is_none() {
+            stream.reset_with(STREAM_LIMIT_EXCEEDED);
+            continue;
+        }
+        tokio::spawn(serve_inbound_stream(
+            Arc::clone(&shared),
+            Arc::clone(&session),
+            supported.clone(),
+            stream,
+        ));
     }
     // `accept_stream()` returned `None` (remote half-closed or reset the transport, sent a
     // terminating `GoAway`, or the session was closed locally) or the server is stopping: close
@@ -1051,6 +1725,72 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
     // down instead of lingering, then drop it from the peer table.
     session.close().await;
     shared.remove_session(&session);
+}
+
+/// Serves one stream of the remote's within [`StreamLimits`]. As in go-libp2p a stream on which
+/// something goes wrong or takes too long is reset, except that one for pings, or for the answer to
+/// an Identify request, is closed in any case.
+async fn serve_inbound_stream(
+    shared: Arc<ServerShared>,
+    session: Arc<ModernPeerSession>,
+    supported: Vec<&'static str>,
+    mut stream: YamuxStream,
+) {
+    let limits = &shared.config.stream_limits;
+    let negotiation = listener_select(&mut stream, &supported);
+    let proto = match tokio::time::timeout(limits.negotiation, negotiation).await {
+        Ok(Ok(proto)) => proto,
+        // go-multistream closes this one itself.
+        Ok(Err(MultistreamError::InvalidHeader(_))) => return,
+        _ => return stream.reset_with(STREAM_NEGOTIATION_FAILED),
+    };
+    if !stream.count(|permit| permit.set_protocol(proto)) {
+        return stream.reset_with(STREAM_LIMIT_EXCEEDED);
+    }
+    match proto {
+        IDENTIFY_PROTOCOL_ID => {
+            if !stream.count(StreamPermit::set_identify) {
+                return stream.reset();
+            }
+            // No limit, as in go-libp2p. The answer fits the window of a new stream, so it can only
+            // wait for the connection, which has a limit.
+            let info = shared.local_identify_info(session.remote_addr);
+            let _ = serve_identify(&mut stream, &info).await;
+        }
+        IDENTIFY_PUSH_PROTOCOL_ID => {
+            let from = session.remote_addr.ip();
+            if !shared.push_limiter.allow(from, Instant::now()) {
+                return stream.reset_with(STREAM_RATE_LIMITED);
+            }
+            if !stream.count(StreamPermit::set_identify) {
+                return stream.reset();
+            }
+            match tokio::time::timeout(limits.push, read_identify(&mut stream)).await {
+                Ok(Ok(info)) => shared.apply_identify(&session, info),
+                _ => stream.reset(),
+            }
+        }
+        // Only a marker; nothing is ever said on it.
+        TIE_BREAK_PROTOCOL_ID => stream.reset(),
+        PING_PROTOCOL_ID => {
+            let _ = serve_ping(&mut stream, limits.ping, limits.ping_total).await;
+        }
+        KAD_PROTOCOL_ID => {
+            let served = serve_kad(&mut stream, limits.kad_idle, |key, limit| {
+                shared.find_node(&session.remote_peer_id, key, limit)
+            });
+            if served.await.is_err() {
+                stream.reset();
+            }
+        }
+        ETH_PROTOCOL_ID => {
+            let _ = shared.eth_tx.try_send(IncomingEthStream {
+                session,
+                stream: ModernEthStream::new(stream),
+            });
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

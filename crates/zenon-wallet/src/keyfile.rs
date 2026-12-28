@@ -1,24 +1,25 @@
 //! On-disk password-protected [`KeyFile`] JSON format, atomic 0600 writing, and decryption.
 //!
-//! 1:1 port of Go `wallet/keyfile.go` (including PR #258 atomic temp-file write + dir sync and
-//! Review #83 `hexutil.Bytes` & Go `encoding/json` case-folding / HTML escaping parity).
+//! Port of go-zenon-v1 `internal/wallet/keyfile.go` with Go's `encoding/json` case folding and HTML
+//! escaping.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zenon_common::encoding::hex::{decode_hex, encode_hex, encode_hex_prefixed};
+use zenon_common::encoding::hex::{decode_hex, encode_hex_prefixed};
+use zenon_common::go_fs::{
+    go_filepath_clean, go_filepath_dir, go_mkdir_all_0700, go_read_file, GoTempFile,
+};
 use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::Zeroize;
 
-use crate::crypto::{aes_gcm_decrypt, get_entropy_csprng, GCM_NONCE_SIZE};
+use crate::crypto::{aes_gcm_decrypt, GCM_NONCE_SIZE, GCM_TAG_SIZE};
 use crate::errors::WalletError;
 use crate::keystore::KeyStore;
-use crate::password::PasswordHash;
+use crate::password::{PasswordHash, ARGON2_SALT_LEN};
 
 /// Supported `KeyFile` schema version (`cryptoStoreVersion = 1`).
 pub const CRYPTO_STORE_VERSION: i64 = 1;
@@ -285,83 +286,22 @@ impl<'de> Deserialize<'de> for KeyFile {
     }
 }
 
-/// Parses and validates a [`KeyFile`] from raw JSON bytes, setting `path` to the
-/// authoritative scanned/caller path (ignoring any `"Path"` embedded in the JSON).
+/// Parses a [`KeyFile`] from raw JSON bytes, setting `path` to the authoritative caller path
+/// (ignoring any `"Path"` embedded in the JSON). The values are checked by [`KeyFile::decrypt`].
 pub fn parse_key_file(json_bytes: &[u8], path: impl Into<String>) -> Result<KeyFile, WalletError> {
     let mut kf: KeyFile = serde_json::from_slice(json_bytes)?;
     kf.path = path.into();
-
-    if kf.version != CRYPTO_STORE_VERSION {
-        return Err(WalletError::KeyFileInvalidVersion);
-    }
-    if kf.crypto.cipher_name != AES_MODE {
-        return Err(WalletError::KeyFileInvalidCipher);
-    }
-    if kf.crypto.kdf != ARGON_NAME {
-        return Err(WalletError::KeyFileInvalidKdf);
-    }
-    if kf.crypto.aes_nonce.len() != GCM_NONCE_SIZE {
-        return Err(WalletError::KeyFileInvalidNonce);
-    }
     Ok(kf)
 }
 
-/// Reads, JSON-decodes, and validates the key file at `path`, recording `path` on the
-/// returned [`KeyFile`] (ignoring any `"Path"` serialized inside the file).
-///
-/// Mirrors Go `wallet.ReadKeyFile`.
-pub fn read_key_file(path: impl AsRef<Path>) -> Result<KeyFile, WalletError> {
-    let path_ref = path.as_ref();
-    let bytes = fs::read(path_ref)?;
-    let path_str = path_ref.to_string_lossy().into_owned();
-    parse_key_file(&bytes, path_str)
-}
-
-/// RAII cleanup guard removing a staged temporary keyfile if writing or renaming fails.
-struct TempFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_file(&self.path);
-        }
+/// Reads and parses the keyfile at `path` like [`parse_key_file`] (go-zenon-v1
+/// `wallet.ReadKeyFile`). Errors of the file have Go's text.
+pub fn read_key_file(path: &str) -> Result<KeyFile, WalletError> {
+    if path.is_empty() {
+        return Err(WalletError::EmptyKeyFilePath);
     }
-}
-
-/// Creates a new `0600` temporary `.keyfile-<rand>.tmp` file in `dir` without following symlinks.
-fn create_temp_key_file(dir: &str) -> io::Result<(File, TempFileGuard)> {
-    let dir_path = Path::new(dir);
-    for _ in 0..64 {
-        let suffix = encode_hex(&get_entropy_csprng(6));
-        let candidate = dir_path.join(format!(".keyfile-{suffix}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => {
-                return Ok((
-                    file,
-                    TempFileGuard {
-                        path: candidate,
-                        active: true,
-                    },
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary key file",
-    ))
+    let path = go_filepath_clean(path);
+    parse_key_file(&go_read_file(Path::new(&path))?, path)
 }
 
 impl KeyFile {
@@ -381,53 +321,68 @@ impl KeyFile {
         ))
     }
 
-    /// Atomically writes the key file as 4-space-indented JSON to `self.path` with mode `0600`.
+    /// Atomically writes the key file with mode `0600` to `path`, or to `self.path` if `path` is
+    /// empty, and creates missing directories (go-zenon-v1 `KeyFile.Write`).
     ///
-    /// Mirrors Go `KeyFile.Write` (PR #258):
-    /// 1. Creates a temporary `.keyfile-<rand>.tmp` file (mode `0600`) in `key_file_dir(&self.path)`
-    ///    without lexically cleaning `..` across symlinks.
-    /// 2. Writes JSON, calls `sync_all()`, closes the handle, and atomically renames over
-    ///    `self.path` (replacing any symlink or broadly-readable existing file).
-    /// 3. Syncs the parent directory on Unix; if directory sync fails with a real error
-    ///    (anything other than `EINVAL`/`ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`), returns
-    ///    [`WalletError::KeyFileNotDurable`] wrapping the underlying `io::Error`.
-    pub fn write(&self) -> Result<(), WalletError> {
-        let json_str = self.to_json_pretty()?;
-        let dir = key_file_dir(&self.path);
+    /// The cleaned path becomes `self.path`. An existing file or symlink there is replaced. As in
+    /// Go, a directory that cannot be synced after the rename is not an error.
+    pub fn write(&mut self, path: &str) -> Result<(), WalletError> {
+        let path = if path.is_empty() { &self.path } else { path };
+        if path.is_empty() {
+            return Err(WalletError::EmptyKeyFilePath);
+        }
+        let clean_path = go_filepath_clean(path);
+        let dir = go_filepath_dir(&clean_path);
+        let dir = Path::new(&dir);
+        go_mkdir_all_0700(dir)?;
 
-        let (mut file, mut guard) = create_temp_key_file(&dir)?;
-        file.write_all(json_str.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
+        let to_write = Self {
+            path: clean_path.clone(),
+            ..self.clone()
+        };
+        let json_str = to_write.to_json_pretty()?;
+        let mut file = GoTempFile::create(dir, ".keyfile-*.tmp")?;
+        file.chmod(0o600)?;
+        file.write(json_str.as_bytes())?;
+        file.sync()?;
+        file.persist(Path::new(&clean_path))?;
+        self.path = clean_path;
+        Ok(())
+    }
 
-        fs::rename(&guard.path, &self.path)?;
-        guard.active = false;
-
-        if let Err(err) = sync_dir(&dir) {
-            return Err(WalletError::KeyFileNotDurable {
-                path: PathBuf::from(&self.path),
-                source: err,
-            });
+    /// Checks everything that can be checked without the password, so that a damaged file is
+    /// refused before the slow key derivation (go-zenon-v1 `KeyFile.ValidateHeader`).
+    pub fn validate_header(&self) -> Result<(), WalletError> {
+        if self.version != CRYPTO_STORE_VERSION {
+            return Err(WalletError::KeyFileInvalidVersion);
+        }
+        if self.crypto.cipher_name != AES_MODE {
+            return Err(WalletError::KeyFileInvalidCipher);
+        }
+        if self.crypto.kdf != ARGON_NAME {
+            return Err(WalletError::KeyFileInvalidKdf);
+        }
+        if self.crypto.aes_nonce.len() != GCM_NONCE_SIZE {
+            return Err(WalletError::KeyFileInvalidNonce);
+        }
+        if self.crypto.argon2_params.salt.len() != ARGON2_SALT_LEN {
+            return Err(WalletError::KeyFileInvalidSalt);
+        }
+        if self.crypto.cipher_data.len() < GCM_TAG_SIZE {
+            return Err(WalletError::KeyFileInvalidCipherData);
         }
         Ok(())
     }
 
-    /// Decrypts the key file using `password` and recovers its [`KeyStore`].
+    /// Decrypts the key file using `password` and recovers its [`KeyStore`] (go-zenon-v1
+    /// `KeyFile.Decrypt`).
     ///
-    /// Mirrors Go `KeyFile.Decrypt`:
-    /// 1. Validates `aes_nonce.len() == 12` **before** running Argon2id (`WalletError::KeyFileInvalidNonce`).
-    /// 2. Stretches `password` with Argon2id and the stored salt.
-    /// 3. Opens the AES-256-GCM ciphertext; authentication failure returns [`WalletError::WrongPassword`].
-    /// 4. Rebuilds [`KeyStore`] from recovered entropy.
-    /// 5. Rejects a non-zero cleartext `base_address` that mismatches the derived address
-    ///    ([`WalletError::KeyFileAddressMismatch`]), scrubbing the temporary store first.
-    ///    A zero `base_address` (`Address::ZERO`) is accepted.
-    pub fn decrypt(&self, password: &str) -> Result<KeyStore, WalletError> {
-        if self.crypto.aes_nonce.len() != GCM_NONCE_SIZE {
-            return Err(WalletError::KeyFileInvalidNonce);
-        }
+    /// A zero `base_address` is accepted; any other must be the address of the recovered key. The
+    /// password need not be UTF-8.
+    pub fn decrypt(&self, password: impl AsRef<[u8]>) -> Result<KeyStore, WalletError> {
+        self.validate_header()?;
 
-        let derived_key = PasswordHash::from_json(password, &self.crypto.argon2_params)?;
+        let derived_key = PasswordHash::from_json(password.as_ref(), &self.crypto.argon2_params)?;
         let mut entropy = aes_gcm_decrypt(
             &derived_key.password,
             &self.crypto.cipher_data,
@@ -446,89 +401,4 @@ impl KeyFile {
 
         Ok(ks)
     }
-
-    /// Reports whether `self` and `other` hold the same encrypted key under the same
-    /// parameters, matching Go `sameEncryptedKey` in `wallet/manager.go`.
-    pub(crate) fn same_encrypted_key(&self, other: &KeyFile) -> bool {
-        self.base_address == other.base_address
-            && self.version == other.version
-            && self.crypto.cipher_name == other.crypto.cipher_name
-            && self.crypto.kdf == other.crypto.kdf
-            && self.crypto.cipher_data == other.crypto.cipher_data
-            && self.crypto.aes_nonce == other.crypto.aes_nonce
-            && self.crypto.argon2_params.salt == other.crypto.argon2_params.salt
-    }
-}
-
-/// Returns the directory `path` lives in exactly as `path` spells it (without lexical cleaning),
-/// matching Go `keyFileDir` in `wallet/keyfile.go`.
-#[cfg(not(windows))]
-pub(crate) fn key_file_dir(path: &str) -> String {
-    match path.rfind('/') {
-        Some(idx) => path[..=idx].to_string(),
-        None => ".".to_string(),
-    }
-}
-
-/// Windows equivalent of Go `keyFileDir` (handling drive-relative paths like `C:wallet` -> `C:.`).
-#[cfg(windows)]
-pub(crate) fn key_file_dir(path: &str) -> String {
-    let vol_len = windows_volume_name_len(path);
-    let rest = &path[vol_len..];
-    match rest.rfind(['/', '\\']) {
-        Some(idx) => path[..vol_len + idx + 1].to_string(),
-        None => format!("{}.", &path[..vol_len]),
-    }
-}
-
-#[cfg(windows)]
-fn windows_volume_name_len(path: &str) -> usize {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return 2;
-    }
-    if bytes.len() >= 5 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
-        let rest = &path[2..];
-        if let Some(host_end) = rest.find(['\\', '/']) {
-            if host_end > 0 {
-                let after_host = &rest[host_end + 1..];
-                if let Some(share_end) = after_host.find(['\\', '/']) {
-                    if share_end > 0 {
-                        return 2 + host_end + 1 + share_end;
-                    }
-                } else if !after_host.is_empty() {
-                    return path.len();
-                }
-            }
-        }
-    }
-    0
-}
-
-/// Syncs `dir` so a rename into it survives a crash, matching Go `syncDir`.
-#[cfg(not(windows))]
-fn sync_dir(dir: &str) -> io::Result<()> {
-    let d = File::open(dir)?;
-    let res = d.sync_all();
-    drop(d);
-    match res {
-        Ok(()) => Ok(()),
-        Err(err) if dir_sync_unsupported(&err) => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(windows)]
-fn sync_dir(_dir: &str) -> io::Result<()> {
-    Ok(())
-}
-
-/// Reports whether an error from syncing a directory means the filesystem cannot sync
-/// directories at all (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`), matching Go
-/// `dirSyncUnsupported`.
-pub(crate) fn dir_sync_unsupported(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-    )
 }

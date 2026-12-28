@@ -127,9 +127,7 @@ pub fn is_valid_entropy_len(len: usize) -> bool {
 pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<Mnemonic, WalletError> {
     let len = entropy.len();
     if !is_valid_entropy_len(len) {
-        return Err(WalletError::Bip39(format!(
-            "invalid entropy length {len} bytes: must be 16, 20, 24, 28, or 32"
-        )));
+        return Err(WalletError::InvalidBip39Entropy);
     }
 
     let cs_bits = len / 4; // 4, 5, 6, 7, or 8 checksum bits
@@ -166,10 +164,7 @@ pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<Mnemonic, WalletError> {
 pub fn parse_mnemonic(phrase: &str) -> Result<(Mnemonic, Entropy), WalletError> {
     let words: Vec<&str> = phrase.split_whitespace().collect();
     if !matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
-        return Err(WalletError::Bip39(format!(
-            "invalid mnemonic word count {}: must be 12, 15, 18, 21, or 24",
-            words.len()
-        )));
+        return Err(WalletError::InvalidBip39WordCount);
     }
 
     let list = wordlist();
@@ -181,9 +176,7 @@ pub fn parse_mnemonic(phrase: &str) -> Result<(Mnemonic, Entropy), WalletError> 
         let Ok(idx) = list.binary_search(word) else {
             buf.zeroize();
             canonical.zeroize();
-            return Err(WalletError::Bip39(format!(
-                "word {word:?} not found in English BIP-39 wordlist"
-            )));
+            return Err(WalletError::UnknownBip39Word);
         };
         if word_i > 0 {
             canonical.push(' ');
@@ -210,7 +203,7 @@ pub fn parse_mnemonic(phrase: &str) -> Result<(Mnemonic, Entropy), WalletError> 
     if actual_cs != expected_cs {
         buf.zeroize();
         canonical.zeroize();
-        return Err(WalletError::Bip39("invalid mnemonic checksum".to_string()));
+        return Err(WalletError::InvalidBip39Checksum);
     }
 
     let entropy = buf[..ent_bytes].to_vec();

@@ -1,448 +1,443 @@
-//! Shared helpers for fetcher tests (port of helpers from `fetcher_test.go`).
+//! Shared fixture of the fetcher tests (`retryFetcherEnv`, `fetchRecorder` and
+//! `notifyHarness` of go-zenon-v1).
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::mpsc;
-use tokio::time::Instant;
-use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::types::{Hash, ZERO_HASH};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use zenon_common::sync::current_lock_rank;
+use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
 
-use super::{
-    Announce, BlockRequesterFn, BlockRetrievalFn, BlockVerifierFn, ChainInsertFn, Fetcher,
-    HashesHook, Hooks, ARRIVE_TIMEOUT, FETCH_TIMEOUT,
-};
+use super::{FetchState, Fetcher, FetcherConfig, ImportFn, RequestFuture};
+use crate::clock::SteppedClock;
+use crate::error::ProtocolError;
 
-pub(crate) fn new_test_momentum(height: u64, prev_hash: Hash) -> Momentum {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut m = Momentum {
-        version: 1,
-        chain_identifier: 69,
-        previous_hash: prev_hash,
-        height,
-        timestamp_unix: ts,
-        ..Default::default()
-    };
-    m.hash = m.compute_hash();
-    m
+type OnLookup = Arc<dyn Fn(Hash) + Send + Sync>;
+
+pub(super) fn hash(n: u64) -> Hash {
+    let mut h = [0x5e; 32];
+    h[24..].copy_from_slice(&n.to_be_bytes());
+    Hash(h)
 }
 
-pub(crate) fn detailed(momentum: Momentum) -> Arc<DetailedMomentum> {
-    Arc::new(DetailedMomentum::new(momentum, Vec::new()))
+pub(super) fn hashes(from: u64, count: usize) -> Vec<Hash> {
+    (from..from + count as u64).map(hash).collect()
 }
 
-pub(crate) fn noop_requester() -> BlockRequesterFn {
-    Arc::new(|_| Box::pin(async { Ok(()) }))
+pub(super) fn peer(n: u64) -> String {
+    format!("peer-{n}")
 }
 
-pub(crate) struct TestHarness {
-    pub(crate) f: Fetcher,
-    pub(crate) dropped_peers: mpsc::UnboundedReceiver<String>,
-    pub(crate) rejected_peers: mpsc::UnboundedReceiver<String>,
-    pub(crate) broadcasts: mpsc::UnboundedReceiver<Arc<DetailedMomentum>>,
-}
-
-impl TestHarness {
-    pub(crate) fn new(
-        get_block: BlockRetrievalFn,
-        verify_block: BlockVerifierFn,
-        insert_chain: ChainInsertFn,
-    ) -> Self {
-        Self::hooked(get_block, verify_block, insert_chain, None, None)
-    }
-
-    /// `TestHarness::new` with the fetcher's `fetching` and `expired` hooks
-    /// set before the loop starts, so a test can observe when hashes begin
-    /// fetching and when timed-out fetches are swept.
-    pub(crate) fn hooked(
-        get_block: BlockRetrievalFn,
-        verify_block: BlockVerifierFn,
-        insert_chain: ChainInsertFn,
-        fetching_hook: Option<HashesHook>,
-        expired_hook: Option<HashesHook>,
-    ) -> Self {
-        let (dropped_tx, dropped_rx) = mpsc::unbounded_channel();
-        let (rejected_tx, rejected_rx) = mpsc::unbounded_channel();
-        let (bcast_tx, bcast_rx) = mpsc::unbounded_channel();
-
-        let f = Fetcher::with_hooks(
-            get_block,
-            verify_block,
-            Arc::new(move |block, propagate| {
-                if propagate {
-                    let _ = bcast_tx.send(block);
-                }
-            }),
-            Arc::new(|| 1),
-            insert_chain,
-            Arc::new(move |id| {
-                let _ = dropped_tx.send(id.to_owned());
-            }),
-            Some(Arc::new(move |id, _err| {
-                let _ = rejected_tx.send(id.to_owned());
-            })),
-            Hooks {
-                fetching: fetching_hook,
-                expired: expired_hook,
-                imported: None,
-            },
-        );
-        f.start();
-
-        Self {
-            f,
-            dropped_peers: dropped_rx,
-            rejected_peers: rejected_rx,
-            broadcasts: bcast_rx,
-        }
-    }
-
-    pub(crate) async fn stop(&self) {
-        self.f.stop().await;
-    }
-}
-
-/// Returns a chain lookup that knows `parent` and nothing else.
-pub(crate) fn knows_only(parent: Momentum) -> BlockRetrievalFn {
-    let parent_hash = parent.hash;
-    let parent_block = detailed(parent);
-    Arc::new(move |hash| {
-        if hash == parent_hash {
-            Some(Arc::clone(&parent_block))
-        } else {
-            None
-        }
-    })
-}
-
-/// Returns `n` distinct momentums at height 2 on top of `parent`.
-pub(crate) fn siblings(parent: &Momentum, n: usize) -> Vec<Arc<DetailedMomentum>> {
-    (0..n)
-        .map(|i| {
-            let mut m = new_test_momentum(2, parent.hash);
-            m.timestamp_unix += i as u64;
-            m.hash = m.compute_hash();
-            detailed(m)
-        })
-        .collect()
-}
-
-/// Fails the test unless `signal` receives a value within the deadline.
-pub(crate) async fn wait_for(signal: &mut mpsc::UnboundedReceiver<()>, what: &str) {
-    tokio::time::timeout(Duration::from_secs(3), signal.recv())
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-        .unwrap_or_else(|| panic!("channel closed while waiting for {what}"));
-}
-
-/// Stops the fetcher and fails unless the momentums that failed the pre-check
-/// were discarded and nothing else: no peer dropped, no peer reported to the
-/// import-failure hook, nothing imported and nothing broadcast.
-pub(crate) async fn expect_discarded(h: &mut TestHarness, inserted: &AtomicI32) {
-    h.stop().await;
-    let mut dropped = Vec::new();
-    while let Ok(p) = h.dropped_peers.try_recv() {
-        dropped.push(p);
-    }
-    assert!(
-        dropped.is_empty(),
-        "{} peer drops for a momentum that failed the pre-check, the first of {:?}",
-        dropped.len(),
-        dropped[0],
-    );
-    let mut rejected = Vec::new();
-    while let Ok(p) = h.rejected_peers.try_recv() {
-        rejected.push(p);
-    }
-    assert!(
-        rejected.is_empty(),
-        "{} reports to the import-failure hook for a momentum that was never imported, the first of {:?}",
-        rejected.len(),
-        rejected[0],
-    );
-    let ins = inserted.load(Ordering::SeqCst);
-    assert_eq!(
-        ins, 0,
-        "insertChain was called {ins} times for a momentum that failed the pre-check",
-    );
-    let mut bcasts = 0usize;
-    while h.broadcasts.try_recv().is_ok() {
-        bcasts += 1;
-    }
-    assert_eq!(
-        bcasts, 0,
-        "{bcasts} broadcasts of a momentum that failed the pre-check",
-    );
-}
-
-/// Lets a test flip `get_block` from "unknown" to "known" for chosen hashes
-/// while the loop is running.
-pub(crate) struct ImportedSet {
-    blocks: Mutex<HashMap<Hash, Arc<DetailedMomentum>>>,
-}
-
-impl Default for ImportedSet {
-    fn default() -> Self {
-        Self {
-            blocks: Mutex::with_rank(HashMap::new(), lock_rank::L6),
-        }
-    }
-}
-
-impl ImportedSet {
-    pub(crate) fn with_initial(
-        blocks: impl IntoIterator<Item = Arc<DetailedMomentum>>,
-    ) -> Arc<Self> {
-        let mut map = HashMap::new();
-        for b in blocks {
-            map.insert(b.momentum.hash, b);
-        }
-        Arc::new(Self {
-            blocks: Mutex::with_rank(map, lock_rank::L6),
-        })
-    }
-
-    pub(crate) fn get(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        self.blocks.lock().get(&hash).cloned()
-    }
-
-    pub(crate) fn add(&self, blocks: &[Arc<DetailedMomentum>]) {
-        let mut guard = self.blocks.lock();
-        for b in blocks {
-            guard.insert(b.momentum.hash, Arc::clone(b));
-        }
-    }
-}
-
-/// Carries the fetcher's test hooks: each batch of hashes as it begins
-/// fetching, and each batch swept after timing out.
-pub(crate) struct AccountingEvents {
-    pub(crate) fetching: mpsc::UnboundedReceiver<Vec<Hash>>,
-    pub(crate) expired: mpsc::UnboundedReceiver<Vec<Hash>>,
-}
-
-/// Returns a harness whose chain knows only what the test marks imported, the
-/// hook events, and `n` distinct blocks to announce.
-pub(crate) fn new_accounting_harness(
-    n: usize,
-) -> (
-    TestHarness,
-    Arc<ImportedSet>,
-    AccountingEvents,
-    Vec<Arc<DetailedMomentum>>,
-) {
-    let imported = Arc::new(ImportedSet::default());
-    let (fetching_tx, fetching_rx) = mpsc::unbounded_channel();
-    let (expired_tx, expired_rx) = mpsc::unbounded_channel();
-    let imp_get = Arc::clone(&imported);
-    let h = TestHarness::hooked(
-        Arc::new(move |hash| imp_get.get(hash)),
-        Arc::new(|_| Ok(())),
-        Arc::new(|_| (0, None)),
-        Some(Arc::new(move |hashes: &[Hash]| {
-            let _ = fetching_tx.send(hashes.to_vec());
-        })),
-        Some(Arc::new(move |hashes: &[Hash]| {
-            let _ = expired_tx.send(hashes.to_vec());
-        })),
-    );
-    (
-        h,
-        imported,
-        AccountingEvents {
-            fetching: fetching_rx,
-            expired: expired_rx,
+pub(super) fn momentum(height: u64, previous_hash: Hash, hash: Hash) -> Arc<DetailedMomentum> {
+    Arc::new(DetailedMomentum::new(
+        Momentum {
+            height,
+            previous_hash,
+            hash,
+            ..Momentum::default()
         },
-        test_blocks(n),
-    )
+        Vec::new(),
+    ))
 }
 
-/// Returns `n` distinct chained blocks starting at height 2.
-pub(crate) fn test_blocks(n: usize) -> Vec<Arc<DetailedMomentum>> {
-    let mut blocks = Vec::with_capacity(n);
-    let mut prev = ZERO_HASH;
-    for i in 0..n {
-        let m = new_test_momentum((i + 2) as u64, prev);
-        prev = m.hash;
-        blocks.push(detailed(m));
-    }
-    blocks
+/// One request handed to the transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Call {
+    pub(super) peer: String,
+    pub(super) hashes: Vec<Hash>,
 }
 
-/// Sends every block's hash to the fetcher on behalf of `peer` with a request
-/// function that never delivers.
-pub(crate) async fn announce_all(h: &TestHarness, peer: &str, blocks: &[Arc<DetailedMomentum>]) {
-    let req = noop_requester();
-    for b in blocks {
-        h.f.notify(peer, b.momentum.hash, Instant::now(), Arc::clone(&req))
-            .await
-            .expect("notify failed");
+pub(super) fn call(peer: &str, hashes: &[Hash]) -> Call {
+    Call {
+        peer: peer.to_owned(),
+        hashes: hashes.to_vec(),
     }
 }
 
-/// Blocks until `n` hashes have been reported on `events`, or fails once the
-/// deadline passes.
-pub(crate) async fn wait_for_hashes(
-    events: &mut mpsc::UnboundedReceiver<Vec<Hash>>,
-    n: usize,
-    deadline: Duration,
-    what: &str,
-) {
-    let mut got = 0usize;
-    let res = tokio::time::timeout(deadline, async {
-        while got < n {
-            match events.recv().await {
-                Some(hashes) => got += hashes.len(),
-                None => panic!("channel closed after {got} of {n} hashes {what}"),
+type Outcomes = Arc<tokio::sync::Mutex<UnboundedReceiver<Result<(), ProtocolError>>>>;
+
+#[derive(Default)]
+struct RecorderState {
+    calls: Vec<Call>,
+    fail: HashSet<String>,
+    gates: HashMap<String, Outcomes>,
+    active: usize,
+    max_active: usize,
+}
+
+/// Stands in for the transport: records every request, can fail those to a peer
+/// and can hold them until the test releases them.
+pub(super) struct Recorder {
+    state: Mutex<RecorderState>,
+    entered_tx: UnboundedSender<Call>,
+    entered: tokio::sync::Mutex<UnboundedReceiver<Call>>,
+}
+
+impl Recorder {
+    fn new() -> Arc<Self> {
+        let (entered_tx, entered) = unbounded_channel();
+        Arc::new(Self {
+            state: Mutex::default(),
+            entered_tx,
+            entered: tokio::sync::Mutex::new(entered),
+        })
+    }
+
+    fn request(self: &Arc<Self>, peer: &str, hashes: Vec<Hash>) -> RequestFuture {
+        assert_eq!(current_lock_rank(), None, "request made under a lock");
+        let rec = Arc::clone(self);
+        let call = Call {
+            peer: peer.to_owned(),
+            hashes,
+        };
+        Box::pin(async move {
+            let (gate, fail) = {
+                let mut s = rec.state.lock().unwrap();
+                s.calls.push(call.clone());
+                s.active += 1;
+                s.max_active = s.max_active.max(s.active);
+                (
+                    s.gates.get(&call.peer).cloned(),
+                    s.fail.contains(&call.peer),
+                )
+            };
+            let mut result = if fail {
+                Err(ProtocolError::msg("peer gone"))
+            } else {
+                Ok(())
+            };
+            if let Some(gate) = gate {
+                let _ = rec.entered_tx.send(call);
+                if let Some(outcome) = gate.lock().await.recv().await {
+                    result = outcome;
+                }
             }
+            rec.state.lock().unwrap().active -= 1;
+            result
+        })
+    }
+
+    /// Holds requests to `peer` until an outcome is sent for each. Dropping the
+    /// sender lets them through.
+    pub(super) fn gate(&self, peer: &str) -> UnboundedSender<Result<(), ProtocolError>> {
+        let (tx, rx) = unbounded_channel();
+        self.state
+            .lock()
+            .unwrap()
+            .gates
+            .insert(peer.to_owned(), Arc::new(tokio::sync::Mutex::new(rx)));
+        tx
+    }
+
+    pub(super) fn fail_for(&self, peer: &str) {
+        self.state.lock().unwrap().fail.insert(peer.to_owned());
+    }
+
+    pub(super) fn heal(&self, peer: &str) {
+        self.state.lock().unwrap().fail.remove(peer);
+    }
+
+    /// Waits for the next held request.
+    pub(super) async fn entered(&self) -> Call {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            self.entered.lock().await.recv().await
+        })
+        .await
+        .expect("no gated request was made")
+        .expect("recorder gone")
+    }
+
+    pub(super) fn calls(&self) -> Vec<Call> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    pub(super) fn calls_to(&self, peer: &str) -> Vec<Vec<Hash>> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.peer == peer)
+            .map(|c| c.hashes)
+            .collect()
+    }
+
+    /// Returns and clears the requests recorded so far.
+    pub(super) fn take(&self) -> Vec<Call> {
+        std::mem::take(&mut self.state.lock().unwrap().calls)
+    }
+
+    #[track_caller]
+    pub(super) fn expect(&self, want: &[Call]) {
+        assert_eq!(self.take(), want);
+    }
+
+    pub(super) fn active(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
+
+    pub(super) fn max_active(&self) -> usize {
+        self.state.lock().unwrap().max_active
+    }
+}
+
+/// A fetcher over stub callbacks. The head is at height 10, the clock is stepped
+/// by the test, and nothing runs in the background until `f.start()`: the async
+/// helpers write the requests they cause before they return.
+pub(super) struct Env {
+    pub(super) f: Arc<Fetcher>,
+    pub(super) rec: Arc<Recorder>,
+    pub(super) clock: Arc<SteppedClock>,
+    pub(super) head: Hash,
+    pub(super) known: Arc<Mutex<HashSet<Hash>>>,
+    pub(super) synced: Arc<AtomicBool>,
+    pub(super) lookups: Arc<AtomicUsize>,
+    on_lookup: Arc<Mutex<Option<OnLookup>>>,
+    pub(super) imported: Arc<Mutex<Vec<Hash>>>,
+    pub(super) failures: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Env {
+    pub(super) fn new() -> Self {
+        Self::with_import(Arc::new(|_| Ok(())))
+    }
+
+    pub(super) fn with_import(import_block: ImportFn) -> Self {
+        let rec = Recorder::new();
+        let clock = SteppedClock::new();
+        let head = hash(u64::MAX);
+        let known: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let synced = Arc::new(AtomicBool::new(true));
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let on_lookup: Arc<Mutex<Option<OnLookup>>> = Arc::default();
+        let imported: Arc<Mutex<Vec<Hash>>> = Arc::default();
+        let failures: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+
+        let is_synced = Arc::clone(&synced);
+        let (c_known, c_lookups, c_hook) = (
+            Arc::clone(&known),
+            Arc::clone(&lookups),
+            Arc::clone(&on_lookup),
+        );
+        let c_rec = Arc::clone(&rec);
+        let c_failures = Arc::clone(&failures);
+        let c_imported = Arc::clone(&imported);
+        let f = Fetcher::new(FetcherConfig {
+            is_synced: Arc::new(move || is_synced.load(Ordering::SeqCst)),
+            current_head: Arc::new(move || (head, 10)),
+            has_momentum: Arc::new(move |h| {
+                assert_eq!(current_lock_rank(), None, "store read under a lock");
+                c_lookups.fetch_add(1, Ordering::SeqCst);
+                let hook = c_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(h);
+                }
+                let known = c_known.lock().unwrap();
+                known.contains(&h)
+            }),
+            request_blocks: Arc::new(move |peer, hashes| c_rec.request(peer, hashes)),
+            import_block,
+            import_failed: Arc::new(move |peer, err| {
+                assert_eq!(current_lock_rank(), None, "failure reported under a lock");
+                c_failures
+                    .lock()
+                    .unwrap()
+                    .push((peer.to_owned(), err.to_string()));
+            }),
+            on_imported: Arc::new(move |dm| {
+                assert_eq!(current_lock_rank(), None, "import reported under a lock");
+                c_imported.lock().unwrap().push(dm.momentum.hash);
+            }),
+            fatal: Arc::new(|what, err| panic!("fatal: {what}: {err}")),
+            now: clock.now_fn(),
+        });
+        Self {
+            f: Arc::new(f),
+            rec,
+            clock,
+            head,
+            known,
+            synced,
+            lookups,
+            on_lookup,
+            imported,
+            failures,
+        }
+    }
+
+    pub(super) async fn notify(&self, peer: &str, hashes: &[Hash]) -> usize {
+        let n = self.f.notify(peer, hashes);
+        self.f.inner.drain_sends().await;
+        n
+    }
+
+    pub(super) async fn unregister(&self, peer: &str) {
+        self.f.unregister_peer(peer);
+        self.f.inner.drain_sends().await;
+    }
+
+    /// One expiry sweep, as the loop's ticker would run it.
+    pub(super) async fn expire(&self) {
+        self.f.inner.prune_expired();
+        self.f.inner.drain_sends().await;
+    }
+
+    pub(super) async fn filter(
+        &self,
+        origin: &str,
+        blocks: &[Arc<DetailedMomentum>],
+        claimed: &[Hash],
+    ) -> (Vec<Arc<DetailedMomentum>>, Vec<Arc<DetailedMomentum>>) {
+        let claimed = claimed.iter().copied().collect();
+        let split = self.f.filter(origin, blocks.to_vec(), &claimed);
+        self.f.inner.drain_sends().await;
+        split
+    }
+
+    /// Feeds a reply through `filter` and `enqueue_requested` as the handler does
+    /// and requires every momentum to be requested and admitted.
+    pub(super) async fn deliver(&self, origin: &str, blocks: &[Arc<DetailedMomentum>]) {
+        let (requested, rest) = self.filter(origin, blocks, &[]).await;
+        assert_eq!((requested.len(), rest.len()), (blocks.len(), 0));
+        for dm in requested {
+            self.f.enqueue_requested(origin, dm).unwrap();
+        }
+    }
+
+    pub(super) fn mark_known(&self, h: Hash) {
+        self.known.lock().unwrap().insert(h);
+    }
+
+    pub(super) fn set_synced(&self, v: bool) {
+        self.synced.store(v, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` inside every store lookup.
+    pub(super) fn on_lookup(&self, hook: impl Fn(Hash) + Send + Sync + 'static) {
+        *self.on_lookup.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    pub(super) fn take_lookups(&self) -> usize {
+        self.lookups.swap(0, Ordering::SeqCst)
+    }
+
+    /// A child of the head.
+    pub(super) fn child(&self, h: Hash) -> Arc<DetailedMomentum> {
+        momentum(11, self.head, h)
+    }
+
+    /// `n` consecutive momentums on top of the head with `data_len` bytes of data.
+    pub(super) fn chain(
+        &self,
+        n: usize,
+        base: u64,
+        data_len: usize,
+    ) -> (Vec<Hash>, Vec<Arc<DetailedMomentum>>) {
+        let hs = hashes(base, n);
+        let mut previous_hash = self.head;
+        let dms = hs
+            .iter()
+            .zip(11..)
+            .map(|(&hash, height)| {
+                let dm = Arc::new(DetailedMomentum::new(
+                    Momentum {
+                        height,
+                        previous_hash,
+                        hash,
+                        data: vec![0; data_len],
+                        ..Momentum::default()
+                    },
+                    Vec::new(),
+                ));
+                previous_hash = hash;
+                dm
+            })
+            .collect();
+        (hs, dms)
+    }
+
+    #[track_caller]
+    pub(super) fn expect_announcers(&self, h: Hash, current: &str, alternates: &[&str]) {
+        let want = (
+            current.to_owned(),
+            alternates.iter().map(|&p| p.to_owned()).collect(),
+        );
+        assert_eq!(self.f.announcers(&h), Some(want));
+    }
+
+    /// Requires `tracked` hashes in all and exactly these allowance counters.
+    #[track_caller]
+    pub(super) fn expect_announces(&self, tracked: usize, by_peer: &[(&str, usize)]) {
+        let want = by_peer.iter().map(|&(p, n)| (p.to_owned(), n)).collect();
+        assert_eq!(self.f.announce_state(), (tracked, want));
+    }
+
+    pub(super) fn announced_by(&self, peer: &str) -> usize {
+        self.f.inner.state.lock().announced_by(peer)
+    }
+
+    pub(super) fn tracked(&self, h: &Hash) -> bool {
+        self.f.announcers(h).is_some()
+    }
+
+    #[track_caller]
+    pub(super) fn expect_fetch(&self, h: Hash, state: FetchState, attempt: u32) {
+        assert_eq!(self.f.fetch_state(&h), Some((state, attempt)));
+    }
+
+    pub(super) async fn await_in_flight(&self, h: Hash) {
+        eventually("request to be written", || {
+            matches!(self.f.fetch_state(&h), Some((FetchState::InFlight, _)))
+        })
+        .await;
+    }
+}
+
+pub(super) async fn eventually(what: &str, cond: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
-    .await;
-    assert!(
-        res.is_ok(),
-        "only {got} of {n} hashes {what} before the deadline"
-    );
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-/// Blocks until `n` hashes have been handed to a fetch request.
-pub(crate) async fn wait_for_fetching(events: &mut AccountingEvents, n: usize) {
-    wait_for_hashes(
-        &mut events.fetching,
-        n,
-        ARRIVE_TIMEOUT * 10,
-        "began fetching",
-    )
-    .await;
-}
+impl Fetcher {
+    /// The peer a hash is asked from and the alternates waiting behind it.
+    pub(crate) fn announcers(&self, h: &Hash) -> Option<(String, Vec<String>)> {
+        let s = self.inner.state.lock();
+        s.announces.get(h).map(|e| {
+            (
+                e.current().to_string(),
+                e.peers[e.next..].iter().map(ToString::to_string).collect(),
+            )
+        })
+    }
 
-/// Blocks until `n` fetches have timed out and been swept.
-pub(crate) async fn wait_for_expiry(events: &mut AccountingEvents, n: usize) {
-    wait_for_hashes(
-        &mut events.expired,
-        n,
-        FETCH_TIMEOUT + ARRIVE_TIMEOUT * 10,
-        "expired",
-    )
-    .await;
-}
+    /// The number of tracked hashes and every peer's allowance counter.
+    pub(crate) fn announce_state(&self) -> (usize, BTreeMap<String, usize>) {
+        let s = self.inner.state.lock();
+        let by_peer = s
+            .announces_by_peer
+            .iter()
+            .map(|(p, n)| (p.to_string(), *n))
+            .collect();
+        (s.announces.len(), by_peer)
+    }
 
-/// Announces `hash` on behalf of `"announcing-peer"` with a request function
-/// that never delivers, and waits until the fetcher has asked for it.
-pub(crate) async fn announce_and_await_fetch(
-    h: &TestHarness,
-    fetching: &mut mpsc::UnboundedReceiver<Vec<Hash>>,
-    hash: Hash,
-) {
-    h.f.notify("announcing-peer", hash, Instant::now(), noop_requester())
-        .await
-        .expect("notify failed");
-    wait_for_hashes(fetching, 1, ARRIVE_TIMEOUT * 10, "began fetching").await;
-}
+    pub(super) fn fetch_state(&self, h: &Hash) -> Option<(FetchState, u32)> {
+        let s = self.inner.state.lock();
+        s.announces.get(h).map(|e| (e.state, e.attempt))
+    }
 
-/// Compares, on a stopped fetcher, each peer's counter with the announced and
-/// fetching entries attributed to it, and fails on any negative or stale
-/// counter.
-pub(crate) fn check_accounting(f: &Fetcher) {
-    f.with_state(|s| {
-        let mut want: HashMap<String, i64> = HashMap::new();
-        for announces in s.announced.values() {
-            for a in announces {
-                *want.entry(a.origin.clone()).or_insert(0) += 1;
-            }
-        }
-        for a in s.fetching.values() {
-            *want.entry(a.origin.clone()).or_insert(0) += 1;
-        }
-        for (peer, &count) in &s.announces {
-            assert!(count > 0, "peer {peer:?}: counter {count} is not positive");
-            let w = want.get(peer).copied().unwrap_or(0);
-            assert_eq!(
-                count, w,
-                "peer {peer:?}: counter {count}, but {w} announced or fetching entries",
-            );
-        }
-        for (peer, &count) in &want {
-            assert!(
-                s.announces.contains_key(peer),
-                "peer {peer:?}: no counter, but {count} announced or fetching entries",
-            );
-        }
-    });
-}
+    /// Items waiting in `peer`'s send queue, stale ones included.
+    pub(super) fn pending_sends(&self, peer: &str) -> usize {
+        let s = self.inner.state.lock();
+        s.sends.get(peer).map_or(0, |p| p.items.len())
+    }
 
-/// Fails unless the fetcher holds exactly the `want` blocks, each in
-/// `announced` or `fetching`, and none of the `gone` blocks.
-pub(crate) fn expect_held(
-    f: &Fetcher,
-    want: &[Arc<DetailedMomentum>],
-    gone: &[Arc<DetailedMomentum>],
-) {
-    f.with_state(|s| {
-        let held = |hash: Hash| s.announced.contains_key(&hash) || s.fetching.contains_key(&hash);
-        for (i, b) in want.iter().enumerate() {
-            assert!(
-                held(b.momentum.hash),
-                "wanted block {i} is neither announced nor fetching"
-            );
-        }
-        for (i, b) in gone.iter().enumerate() {
-            assert!(
-                !held(b.momentum.hash),
-                "block {i} should be gone but is still announced or fetching"
-            );
-        }
-        let total = s.announced.len() + s.fetching.len();
-        assert_eq!(
-            total,
-            want.len(),
-            "{total} announced or fetching entries, want {}",
-            want.len()
-        );
-    });
-}
-
-/// Returns a fetcher whose loop is not running, for driving the admission path
-/// directly with hand-built state.
-pub(crate) fn new_idle_fetcher() -> Fetcher {
-    Fetcher::new(
-        Arc::new(|_| None),
-        Arc::new(|_| Ok(())),
-        Arc::new(|_, _| {}),
-        Arc::new(|| 1),
-        Arc::new(|_| (0, None)),
-        Arc::new(|_| {}),
-        None,
-    )
-}
-
-/// Puts `blocks.len()` fetches from `peer` into the fetcher, all with the
-/// given announce time, and charges the peer for them as the loop would.
-pub(crate) fn fill_fetching(
-    f: &Fetcher,
-    peer: &str,
-    blocks: &[Arc<DetailedMomentum>],
-    at: Instant,
-) {
-    let req = noop_requester();
-    f.with_state(|s| {
-        for b in blocks {
-            s.fetching.insert(
-                b.momentum.hash,
-                Announce {
-                    hash: b.momentum.hash,
-                    time: at,
-                    origin: peer.to_owned(),
-                    fetch: Arc::clone(&req),
-                },
-            );
-        }
-        s.announces.insert(peer.to_owned(), blocks.len() as i64);
-        s.oldest_fetch = Some(at);
-    });
+    pub(crate) fn queued_len(&self) -> usize {
+        self.inner.state.lock().queued.len()
+    }
 }

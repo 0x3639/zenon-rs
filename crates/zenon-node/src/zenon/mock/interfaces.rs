@@ -22,8 +22,8 @@ pub trait MockZenon: Zenon {
     fn insert_momentums_to(&self, target_height: u64);
 
     /// Submits a send block targeting an embedded contract and returns a late-resolving
-    /// [`Expecter`] that reports the contract's returned error after a subsequent
-    /// [`MockZenon::insert_new_momentum`].
+    /// [`Expecter`] that reports the contract's returned error after two further calls of
+    /// [`MockZenon::insert_new_momentum`]: one confirms the call, the next slot receives it.
     fn call_contract(&self, template: AccountBlock) -> Expecter;
 
     /// Generates and inserts a `UserSend` block, asserting `expected_error` and

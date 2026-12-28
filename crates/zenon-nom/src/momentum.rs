@@ -217,6 +217,32 @@ pub fn deserialize_momentum(data: &[u8]) -> Result<Momentum, NomError> {
     de_proto_momentum(Some(&pb))
 }
 
+/// What identifies a stored momentum, decoded without its content.
+///
+/// A momentum hash covers the content, so this is a type of its own rather than a [`Momentum`]
+/// with empty content: it can be neither hashed nor re-serialized by mistake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MomentumHeader {
+    pub hash: Hash,
+    pub previous_hash: Hash,
+    pub height: u64,
+    pub timestamp_unix: u64,
+}
+
+/// Decodes the [`MomentumHeader`] of a serialized [`Momentum`] in time independent of how many
+/// account headers a decode of its content would allocate (go-zenon-v1
+/// `DeserializeMomentumHeaderProto`).
+pub fn deserialize_momentum_header(data: &[u8]) -> Result<MomentumHeader, NomError> {
+    let pb = MomentumProto::decode_without_content(data, MAX_DESCENDANT_DEPTH)?;
+    let m = de_proto_momentum(Some(&pb))?;
+    Ok(MomentumHeader {
+        hash: m.hash,
+        previous_hash: m.previous_hash,
+        height: m.height,
+        timestamp_unix: m.timestamp_unix,
+    })
+}
+
 impl Serialize for Momentum {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("Momentum", 13)?;
@@ -287,6 +313,10 @@ impl<'de> Deserialize<'de> for Momentum {
 pub struct MomentumTransaction {
     pub momentum: Momentum,
     pub changes: Option<Patch>,
+    /// The account-blocks of a momentum that this node did not make (`MomentumTransaction.Detailed`).
+    /// They can't always be read back from the store: a send in a contract receive can take the
+    /// height of another block while the rules for contract receives don't hold.
+    pub account_blocks: Option<Vec<AccountBlock>>,
 }
 
 impl MomentumTransaction {
@@ -294,7 +324,13 @@ impl MomentumTransaction {
         Self {
             momentum,
             changes: Some(changes),
+            account_blocks: None,
         }
+    }
+
+    pub fn with_account_blocks(mut self, account_blocks: Vec<AccountBlock>) -> Self {
+        self.account_blocks = Some(account_blocks);
+        self
     }
 
     #[inline]

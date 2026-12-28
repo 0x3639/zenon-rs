@@ -1,0 +1,695 @@
+[
+  {
+    "name": "gossip_momentum_blocks_get_into_the_pool",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "if let Err(err) = overlay.add(insert, tx) {",
+    "replace": "let pooled = self.chain.force_add_account_block_transaction(insert, tx.clone());\n            if let Err(err) = pooled.and_then(|()| overlay.add(insert, tx)) {",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed"
+  },
+  {
+    "name": "gossip_momentum_blocks_are_checked_on_the_pool",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        Arc::new(verifier.on(Arc::clone(accounts))) as Arc<dyn Verifier>",
+    "replace": "        let _ = accounts;\n        Arc::new(verifier) as Arc<dyn Verifier>",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_imports_momentum_above_legacy_count_under_dynamic_plasma"
+  },
+  {
+    "name": "gossip_pending_block_is_passed_on_again",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        self.screen_gossiped_block(block)?;\n",
+    "replace": "        if let Err(err) = self.screen_gossiped_block(block) {\n            let pending = ChainError::BlockAlreadyInPool.to_string();\n            return if err.to_string() == pending { Ok(()) } else { Err(err) };\n        }\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::add_account_blocks_admits_a_block_once"
+  },
+  {
+    "name": "gossip_admitted_blocks_are_not_passed_on",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "pm.broadcast_transactions(admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let _ = admitted;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::admitted_blocks_are_passed_on"
+  },
+  {
+    "name": "gossip_refused_blocks_are_passed_on",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "pm.broadcast_transactions(admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let _ = admitted;\n                pm.broadcast_transactions(&txs);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::admitted_blocks_are_passed_on"
+  },
+  {
+    "name": "gossip_block_of_a_client_stays_known",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "            peer.forget_transaction(&block.hash);",
+    "replace": "            let _ = peer;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_block_of_a_client_goes_to_peers_that_had_it"
+  },
+  {
+    "name": "gossip_batch_before_the_spork",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "match (self.chainman.dynamic_plasma_active(), running) {",
+    "replace": "match (true, running) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::before_the_spork_every_block_is_a_message_sent_at_once"
+  },
+  {
+    "name": "gossip_batch_has_no_byte_limit",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "is_first || bytes <= TX_BATCH_MAX_BYTES",
+    "replace": "is_first || bytes <= usize::MAX",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::messages_are_those_of_go_zenon_v1"
+  },
+  {
+    "name": "gossip_overflow_does_not_wait_its_turn",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "if pending.overflowing == 0 && pending.txs.len() + txs.len() <= batches.max_pending {",
+    "replace": "if pending.txs.len() + txs.len() <= batches.max_pending {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::nobody_overtakes_a_caller_that_found_no_room"
+  },
+  {
+    "name": "gossip_many_blocks_before_the_spork_disconnect",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "EnqueueResult::QueueFull if txs.len() == 1 => peer.request_disconnect(),",
+    "replace": "EnqueueResult::QueueFull => peer.request_disconnect(),",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::before_the_spork_many_blocks_do_not_disconnect_a_peer"
+  },
+  {
+    "name": "gossip_blocks_behind_one_without_room_are_sent",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "                    EnqueueResult::QueueFull | EnqueueResult::QueueClosed => {}\n                }\n                zdebug!(target: targets::PROTOCOL, peer_id = %peer.id, \"no room for account-blocks\");\n                break;",
+    "replace": "                    EnqueueResult::QueueFull | EnqueueResult::QueueClosed => {}\n                }",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_block_without_room_holds_back_those_behind_it"
+  },
+  {
+    "name": "gossip_left_over_blocks_go_last",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "                    if batch.is_empty() {\n                        break;\n                    }\n                    self.send_one_by_one(&batch);",
+    "replace": "                    let _ = batch;\n                    break;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::blocks_that_waited_when_the_spork_was_rolled_back_go_first"
+  },
+  {
+    "name": "gossip_blocks_that_pay_too_little_go_out_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "prices.is_none_or(|p| p.next.valid_price(block))",
+    "replace": "prices.is_none_or(|p| p.next.valid_price(block) || true)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_refused_at_a_higher_price_come_again_when_it_falls"
+  },
+  {
+    "name": "gossip_price_of_the_last_pass_is_forgotten",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "[prices.previous, last.map(|(_, price)| price)]",
+    "replace": "[prices.previous, last.and(None)]",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_price_that_fell_between_two_passes_counts"
+  },
+  {
+    "name": "gossip_same_momentum_changes_the_price_twice",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "Some(prices) if is_new =>",
+    "replace": "Some(prices) if is_new || true =>",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_momentum_lowers_the_price_once"
+  },
+  {
+    "name": "gossip_same_accounts_go_first",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "self.progress.lock().cursor = last.address;",
+    "replace": "let _ = last;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_reach_nobody_stay_due"
+  },
+  {
+    "name": "gossip_attempts_that_reached_nobody_count",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": ".filter(|head| reached(&head.hash))",
+    "replace": ".filter(|head| reached(&head.hash) || true)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_reach_nobody_stay_due"
+  },
+  {
+    "name": "gossip_block_too_large_ends_the_pass",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "                if MESSAGE_HEADER_BYTES + size > limits.bytes {\n                    break;\n                }\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_block_that_is_too_large_is_left_out"
+  },
+  {
+    "name": "gossip_blocks_go_out_again_during_a_reorg",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": " || pool.reorg_window_open()",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_rollback_behind_the_last_attempt_ends_the_pause"
+  },
+  {
+    "name": "gossip_blocks_go_out_again_while_syncing",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "if sync.state == SyncState::Syncing\n",
+    "replace": "if false && sync.state == SyncState::Syncing\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_node_that_catches_up_sends_nothing_again"
+  },
+  {
+    "name": "gossip_every_momentum_wakes_the_rebroadcaster",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "if self.pool.has_any_uncommitted_user_blocks() {",
+    "replace": "if self.pool.has_any_uncommitted_user_blocks() || true {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::a_momentum_that_leaves_nothing_wakes_nobody"
+  },
+  {
+    "name": "gossip_same_peers_get_blocks_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "first = served % peers.len();",
+    "replace": "first = served * 0;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::blocks_that_go_out_again_go_to_other_peers_each_time"
+  },
+  {
+    "name": "gossip_blocks_again_fill_the_queue",
+    "file": "crates/zenon-protocol/src/peer.rs",
+    "find": "queue.enqueue_if_idle(m)",
+    "replace": "queue.enqueue(m)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_peer_that_lags_behind_is_left_out_of_what_is_sent_again"
+  },
+  {
+    "name": "gossip_signature_is_checked_before_the_price",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        self.chain.account_pool().screen_gossiped(&store, block)?;\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::an_underpriced_block_is_refused_before_its_signature_is_checked"
+  },
+  {
+    "name": "gossip_committed_block_is_checked_again",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": ".is_ok_and(|height| height != 0)",
+    "replace": ".is_ok_and(|_| false)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::a_committed_block_is_not_checked_again"
+  },
+  {
+    "name": "gossip_smallest_price_leaves_out_the_data",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "    ACCOUNT_BLOCK_BASE_PLASMA + block.data.len() as u64 * AB_BYTE_DATA_PLASMA\n}\n",
+    "replace": "    ACCOUNT_BLOCK_BASE_PLASMA\n}\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::an_underpriced_block_is_refused_before_its_signature_is_checked"
+  },
+  {
+    "name": "gossip_smallest_price_of_a_contract_call_is_too_high",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "        return EMBEDDED_SIMPLE_PLASMA;\n",
+    "replace": "        return EMBEDDED_SIMPLE_PLASMA + AB_BYTE_DATA_PLASMA * 33;\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::gossip_screen_test::the_smallest_base_plasma_is_never_above_the_real_one"
+  },
+  {
+    "name": "gossip_price_of_the_parent_does_not_count",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "prices.check(&cheapest, PriceGrace::ParentMomentum)",
+    "replace": "prices.check(&cheapest, PriceGrace::Strict)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked"
+  },
+  {
+    "name": "gossip_replacement_is_refused_for_the_floor_price",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "                // It may replace one of them, which depends on more than the floor price.\n                return Ok(());\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_is_refused_for_its_price_before_it_is_checked"
+  },
+  {
+    "name": "gossip_corrected_contract_block_is_refused",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": " && !corrects_contract_plasma(block, p)",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_that_is_pending_already_is_refused"
+  },
+  {
+    "name": "gossip_parent_prices_are_read_for_every_block",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            Ok(frontier) if frontier == known.frontier => known,\n",
+    "replace": "            Ok(frontier) if frontier.height == 0 => known,\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::prices_of_the_parent_are_read_once_per_momentum"
+  },
+  {
+    "name": "gossip_parent_prices_outlive_the_momentum",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.parent_plasma = prices.parent;\n",
+    "replace": "        self.parent_plasma = self.parent_plasma.or(prices.parent);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_is_priced_at_the_frontier_it_is_checked_on"
+  },
+  {
+    "name": "gossip_prices_of_another_frontier_count",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            Ok(frontier) if frontier == known.frontier => known,\n",
+    "replace": "            Ok(_) => known,\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::gossip_is_priced_at_the_frontier_it_is_checked_on"
+  },
+  {
+    "name": "gossip_every_block_of_a_momentum_keeps_the_whole_state",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "        account.patches.insert(identifier, patch);\n",
+    "replace": "        let mut whole = Patch::new();\n        for (key, value) in account.state.iter() {\n            whole.put(key, value.as_deref().unwrap_or_default());\n        }\n        account.patches.insert(identifier, whole);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::what_is_kept_grows_with_the_blocks_not_with_their_square"
+  },
+  {
+    "name": "gossip_a_block_of_a_momentum_need_not_follow",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "        check_follows(&transaction.block, account.frontier)?;\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::a_block_that_does_not_follow_is_refused"
+  },
+  {
+    "name": "gossip_descendants_of_a_momentum_have_no_patch",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "        for descendant in &transaction.block.descendant_blocks {\n",
+    "replace": "        for descendant in transaction.block.descendant_blocks.iter().skip(1) {\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::descendants_are_added_with_the_receive_that_sent_them"
+  },
+  {
+    "name": "gossip_a_state_that_can_not_be_read_is_empty",
+    "file": "crates/zenon-chain/src/momentum_overlay.rs",
+    "find": "let frontier = read_frontier_identifier(&*confirmed)?;\n                let view",
+    "replace": "let frontier = read_frontier_identifier(&*confirmed).unwrap_or(HashHeight::ZERO);\n                let view",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_overlay::tests::a_state_that_can_not_be_read_is_an_error"
+  },
+  {
+    "name": "gossip_every_pending_block_keeps_the_whole_state",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.layers.push(layer);\n",
+    "replace": "        let mut layer = layer;\n        if let Some(below) = self.layers.last() {\n            let mut whole = (*below.patch).clone();\n            for (key, value) in layer.patch.iter() {\n                whole.put(key, value.unwrap_or_default());\n            }\n            layer.patch = Arc::new(whole);\n        }\n        self.layers.push(layer);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::pending_blocks_are_kept_once"
+  },
+  {
+    "name": "gossip_an_insert_goes_through_the_pending_blocks",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let frontier = pending.map_or(committed, AccountManager::frontier_identifier);\n",
+    "replace": "        let frontier = pending.map_or(committed, |manager| {\n            let mut state = OverlayMap::new();\n            for layer in &manager.layers {\n                put_patch(&mut state, &layer.patch);\n            }\n            let last = &state[FRONTIER_IDENTIFIER_KEY];\n            let last = zenon_common::types::deserialize_hash_height(last.as_ref().unwrap());\n            last.unwrap()\n        });\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::an_insert_does_not_go_through_the_pending_blocks"
+  },
+  {
+    "name": "gossip_the_newest_state_is_put_together_under_the_lock",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        drop(state);\n        let view = view_with(stable, batches)",
+    "replace": "        let view = view_with(stable, batches)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
+  },
+  {
+    "name": "gossip_an_older_state_is_put_together_under_the_lock",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        drop(state);\n\n        let stable_identifier = read_frontier_identifier(&*stable)?;",
+    "replace": "\n        let stable_identifier = read_frontier_identifier(&*stable)?;",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
+  },
+  {
+    "name": "gossip_an_exchanged_block_drops_the_later_ones",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n",
+    "replace": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n        self.layers.truncate(index + 1);\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::force_add_replaces_same_identifier_with_different_bytes"
+  },
+  {
+    "name": "gossip_an_exchanged_block_copies_the_later_ones",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n",
+    "replace": "        self.layers[index] = PoolLayer::new(transaction, self.layers[index].previous, progress)?;\n        for later in &mut self.layers[index + 1..] {\n            later.patch = Arc::new((*later.patch).clone());\n        }\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::replacement_copies_no_later_batch"
+  },
+  {
+    "name": "gossip_prices_that_could_not_be_read_are_remembered",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            );\n            FloorPrices::default()\n",
+    "replace": "            );\n            FloorPrices {\n                frontier: store.get_frontier_identifier().unwrap_or(HashHeight::ZERO),\n                ..FloorPrices::default()\n            }\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::liveness_tests::prices_that_could_not_be_read_are_read_again"
+  },
+  {
+    "name": "gossip_an_empty_batch_is_sent",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        if !batch.is_empty() {\n            self.send_in_order(&batch);\n        }\n",
+    "replace": "        self.send_in_order(&batch);\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::nothing_is_done_for_an_empty_batch"
+  },
+  {
+    "name": "gossip_an_older_state_is_the_newest_one",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "last.map_or(&[], |last| &self.layers[..=last])",
+    "replace": "last.map_or(&[], |_| &self.layers[..])",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::the_state_after_each_pending_block_can_be_read"
+  },
+  {
+    "name": "gossip_a_panicked_caller_stays_in_the_way",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        self.0.pending.lock().overflowing -= 1;\n",
+    "replace": "        if !std::thread::panicking() {\n            self.0.pending.lock().overflowing -= 1;\n        }\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_caller_that_panics_does_not_stay_in_the_way"
+  },
+  {
+    "name": "gossip_nobody_wakes_the_loop_after_a_panic",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        self.0.wake.notify_one();\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::a_caller_that_panics_does_not_stay_in_the_way"
+  },
+  {
+    "name": "gossip_the_loop_runs_on_after_a_panic",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        self.0.set_running(false);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::blocks_go_out_after_the_loop_panicked"
+  },
+  {
+    "name": "gossip_stopping_sends_all_batches",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "        while !self.quit_sync.is_cancelled() {\n            let (is_empty, is_full)",
+    "replace": "        loop {\n            let (is_empty, is_full)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::stopping_does_not_wait_for_the_batches"
+  },
+  {
+    "name": "gossip_there_may_be_no_room_at_all",
+    "file": "crates/zenon-protocol/src/tx_batcher.rs",
+    "find": "max_pending: max_pending.max(1),",
+    "replace": "max_pending,",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::tx_batcher_test::there_is_always_room_for_one_block"
+  },
+  {
+    "name": "gossip_confirmed_blocks_are_sent_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "            is_recent && !confirmed_at.is_ok_and(|height| height != 0)\n",
+    "replace": "            is_recent && confirmed_at.is_ok()\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_are_confirmed_by_now_are_not_sent_again"
+  },
+  {
+    "name": "gossip_blocks_of_another_chain_are_sent_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "                || !is_open(&screened)\n",
+    "replace": "                || store.get_block_confirmation_height(screened.hash)? != 0\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_acknowledge_another_chain_are_not_sent_again"
+  },
+  {
+    "name": "gossip_later_blocks_of_another_chain_are_sent_again",
+    "file": "crates/zenon-protocol/src/rebroadcast.rs",
+    "find": "!(pays(&block) && is_open(&block))",
+    "replace": "!pays(&block)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "rebroadcast::tests::blocks_that_acknowledge_another_chain_are_not_sent_again"
+  },
+  {
+    "name": "pending_user_blocks_are_asked_for_under_the_pool_lock",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "self.uncommitted_user_blocks.load(Ordering::Acquire) > 0",
+    "replace": "!self.ap_mu.lock().order.is_empty()",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "user_block_presence_does_not_wait_for_the_pool"
+  },
+  {
+    "name": "pending_contract_blocks_count_as_user_blocks",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "user_blocks: if is_embedded_address(address) {",
+    "replace": "user_blocks: if false && is_embedded_address(address) {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "user_block_presence_ignores_contract_blocks"
+  },
+  {
+    "name": "published_block_goes_out_as_executed",
+    "file": "crates/zenon-node/src/rpc/api/ledger.rs",
+    "find": "protocol.broadcast_account_block(block);",
+    "replace": "let mut executed = block.copy();\n                    executed.base_plasma = 21_000;\n                    executed.total_plasma = 21_000;\n                    protocol.broadcast_account_block(&executed);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "a_published_block_is_relayed_as_the_client_sent_it"
+  },
+  {
+    "name": "gossiped_block_goes_out_as_executed",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "pm.broadcast_transactions(admitted.iter().map(|&i| &txs[i]));",
+    "replace": "let mut executed: Vec<_> = admitted.iter().map(|&i| txs[i].clone()).collect();\n                for block in &mut executed {\n                    block.base_plasma = 21_000;\n                    block.total_plasma = 21_000;\n                }\n                pm.broadcast_transactions(&executed);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "a_block_is_passed_on_as_it_came"
+  },
+  {
+    "name": "gossip_switch_does_not_wait_for_the_poll",
+    "file": "crates/zenon-p2p/src/switcher/server.rs",
+    "find": "        ticker.tick().await;\n\n        loop {",
+    "replace": "\n        loop {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "switcher::server::tests::the_switch_waits_for_the_next_poll"
+  },
+  {
+    "name": "gossip_reader_waits_for_the_chain",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "self.admit_txs(p, txs, false, &self.quit_sync).await",
+    "replace": "self.admit_txs(p, txs, true, &self.quit_sync).await",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::deferred_txs_test::a_reorg_does_not_stop_the_reader_of_a_peer"
+  },
+  {
+    "name": "gossip_reader_waits_for_an_import",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "self.admit_txs(p, txs, false, &self.quit_sync).await",
+    "replace": "self.admit_txs(p, txs, !self.txpool.reorg_running(), &self.quit_sync).await",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::deferred_txs_test::an_import_does_not_stop_the_reader_of_a_peer"
+  },
+  {
+    "name": "gossip_blocks_overtake_those_that_wait",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "let rest = if p.deferred_txs.is_empty() {",
+    "replace": "let rest = if !self.txpool.reorg_running() {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::deferred_txs_test::a_message_follows_those_that_wait"
+  },
+  {
+    "name": "gossip_put_off_from_the_wrong_block",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "outcome.put_off = Some(i);",
+    "replace": "outcome.put_off = Some(i + 1);",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::deferred_txs_test::a_reorg_does_not_stop_the_reader_of_a_peer"
+  },
+  {
+    "name": "gossip_import_holds_as_few_messages_as_a_reorg",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "            MAX_TX_BATCHES_BEHIND_AN_IMPORT\n",
+    "replace": "            MAX_DEFERRED_TX_BATCHES\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::deferred_txs_test::an_import_does_not_stop_the_reader_of_a_peer"
+  },
+  {
+    "name": "gossip_reorg_holds_as_many_messages_as_an_import",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "if self.txpool.reorg_running() {",
+    "replace": "if false {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::deferred_txs_test::a_reorg_holds_few_messages_of_a_peer"
+  },
+  {
+    "name": "gossip_waiting_bytes_have_no_limit",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "if before + bytes > MAX_DEFERRED_TX_BYTES {",
+    "replace": "if before > MAX_DEFERRED_TX_BYTES {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "deferred_txs::tests::what_waits_is_limited_for_a_peer_and_for_all"
+  },
+  {
+    "name": "gossip_waiting_bytes_are_not_given_back",
+    "file": "crates/zenon-protocol/src/deferred_txs.rs",
+    "find": "        self.of_all.fetch_sub(self.bytes, Ordering::AcqRel);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "deferred_txs::tests::what_waits_is_limited_for_a_peer_and_for_all"
+  },
+  {
+    "name": "gossip_waiting_blocks_outlive_the_session",
+    "file": "crates/zenon-protocol/src/handler.rs",
+    "find": "            self.session.0.cancel();\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::deferred_txs_test::blocks_that_wait_for_a_reorg_go_with_their_peer_and_with_the_manager"
+  },
+  {
+    "name": "gossip_every_verdict_is_remembered",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "    if decided_by_hash(detailed, &cause) {\n        rejected.add",
+    "replace": "    if true {\n        rejected.add",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::what_the_hash_does_not_decide_is_not_remembered"
+  },
+  {
+    "name": "gossip_no_verdict_is_remembered",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        rejected.add(detailed.momentum.hash);\n",
+    "replace": "",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_refused_momentum_is_remembered_by_its_hash_for_an_hour"
+  },
+  {
+    "name": "gossip_the_hour_of_a_refused_momentum_begins_anew",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "            // Not remembered anew: the hour begins with the verdict.\n",
+    "replace": "            self.rejected.add(momentums[index].momentum.hash);\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::a_refused_momentum_is_remembered_by_its_hash_for_an_hour"
+  },
+  {
+    "name": "gossip_the_deliverer_answers_for_a_refused_hash",
+    "file": "crates/zenon-protocol/src/attribution.rs",
+    "find": "    if err.is_side_chain_known_invalid() {\n        return true;",
+    "replace": "    if err.is_side_chain_known_invalid() {\n        return false;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "attribution::tests::culprit_is_the_deliverer_unless_the_hash_list_decides"
+  },
+  {
+    "name": "gossip_sessions_go_on_after_the_chain_ended",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "if err.chain_error().is_some_and(ChainError::is_fatal_state) {",
+    "replace": "if err.chain_error().is_some_and(|_| false) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::sync_test::no_session_follows_one_that_ended_the_chain"
+  },
+  {
+    "name": "gossip_hashes_from_height_zero_are_none",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "for height in first.max(1)..=last {",
+    "replace": "for height in first..=last {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
+  },
+  {
+    "name": "gossip_one_hash_from_height_zero_is_one",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "let (first, last) = if (number, amount) == (0, 1) {",
+    "replace": "let (first, last) = if (number, amount) == (0, 0) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
+  },
+  {
+    "name": "gossip_hashes_from_a_height_are_oldest_first",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        let mut hashes = hashes_between(&store, first, last)?;\n        hashes.reverse();",
+    "replace": "        let hashes = hashes_between(&store, first, last)?;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
+  },
+  {
+    "name": "gossip_one_hash_too_many_before_a_hash",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "last.height.saturating_sub(amount - 1), last.height)",
+    "replace": "last.height.saturating_sub(amount), last.height)",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::block_hashes_are_those_go_zenon_v1_sends"
+  }
+]

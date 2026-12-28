@@ -73,7 +73,7 @@ impl ZenonTokenStandard {
     }
 
     /// Decodes a BIP-173 Bech32 token standard string (`zts1...`; `types.ParseZTS`).
-    pub fn parse(zts_str: &str) -> Result<Self, TypeError> {
+    pub fn parse<S: AsRef<[u8]> + ?Sized>(zts_str: &S) -> Result<Self, TypeError> {
         let (hrp, data) = parse_bech32(zts_str)?;
         if hrp != ZTS_PREFIX {
             return Err(TypeError::InvalidZtsPrefix(hrp));

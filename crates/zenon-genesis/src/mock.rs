@@ -19,7 +19,7 @@ use zenon_common::crypto::{
 };
 use zenon_common::encoding::base64::encode_base64;
 use zenon_common::encoding::hex::decode_hex;
-use zenon_common::math::WireInt;
+use zenon_common::math::U256;
 use zenon_common::types::{
     Address, Hash, ZenonTokenStandard, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     STAKE_CONTRACT, ZNN_TOKEN_STANDARD,
@@ -269,12 +269,14 @@ pub static ALL_KEY_PAIRS: LazyLock<Vec<MockKeyPair>> = LazyLock::new(|| {
     ]
 });
 
-fn balance_map(
-    entries: &[(ZenonTokenStandard, i64)],
-) -> BTreeMap<ZenonTokenStandard, Option<WireInt>> {
+fn amount(units: i64) -> U256 {
+    U256::from_u64(units.unsigned_abs())
+}
+
+fn balance_map(entries: &[(ZenonTokenStandard, i64)]) -> BTreeMap<ZenonTokenStandard, U256> {
     entries
         .iter()
-        .map(|&(zts, amt)| (zts, Some(WireInt::from_i64(amt))))
+        .map(|&(zts, amt)| (zts, amount(amt)))
         .collect()
 }
 
@@ -291,7 +293,7 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 block_producing_address: PILLAR1.address,
                 stake_address: PILLAR1.address,
                 reward_withdraw_address: PILLAR1.address,
-                amount: Some(WireInt::from_u256(PILLAR_STAKE_AMOUNT)),
+                amount: PILLAR_STAKE_AMOUNT,
                 registration_time: GENESIS_TIMESTAMP,
                 revoke_time: 0,
                 give_block_reward_percentage: 0,
@@ -303,7 +305,7 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 block_producing_address: PILLAR2.address,
                 stake_address: PILLAR2.address,
                 reward_withdraw_address: PILLAR2.address,
-                amount: Some(WireInt::from_u256(PILLAR_STAKE_AMOUNT)),
+                amount: PILLAR_STAKE_AMOUNT,
                 registration_time: GENESIS_TIMESTAMP,
                 revoke_time: 0,
                 give_block_reward_percentage: 0,
@@ -315,7 +317,7 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 block_producing_address: PILLAR3.address,
                 stake_address: PILLAR3.address,
                 reward_withdraw_address: PILLAR3.address,
-                amount: Some(WireInt::from_u256(PILLAR_STAKE_AMOUNT)),
+                amount: PILLAR_STAKE_AMOUNT,
                 registration_time: GENESIS_TIMESTAMP,
                 revoke_time: 0,
                 give_block_reward_percentage: 0,
@@ -369,8 +371,8 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 token_name: GoString::from("Zenon Coin"),
                 token_symbol: GoString::from("ZNN"),
                 token_domain: GoString::from("zenon.network"),
-                total_supply: Some(WireInt::from_i64(19_500_000_000_000_i64)),
-                max_supply: Some(WireInt::from_i64(4_611_686_018_427_387_903_i64)),
+                total_supply: amount(19_500_000_000_000_i64),
+                max_supply: amount(4_611_686_018_427_387_903_i64),
                 decimals: 8,
                 is_mintable: true,
                 is_burnable: true,
@@ -382,8 +384,8 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 token_name: GoString::from("QuasarCoin"),
                 token_symbol: GoString::from("QSR"),
                 token_domain: GoString::from("zenon.network"),
-                total_supply: Some(WireInt::from_i64(180_550_000_000_000_i64)),
-                max_supply: Some(WireInt::from_i64(4_611_686_018_427_387_903_i64)),
+                total_supply: amount(180_550_000_000_000_i64),
+                max_supply: amount(4_611_686_018_427_387_903_i64),
                 decimals: 8,
                 is_mintable: true,
                 is_burnable: true,
@@ -397,63 +399,63 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR1.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR2.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR3.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR4.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR5.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR6.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR7.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: PILLAR8.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER1.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: SPORK.address,
             }),
@@ -462,7 +464,7 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 id: Hash::from_hex_panic(
                     "117613e734b6cb0fd7b7583f5b0e863a3f0c856cd32fa36f1b60b464d068c5a6",
                 ),
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: USER1.address,
             }),
@@ -471,38 +473,39 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 id: Hash::from_hex_panic(
                     "3d3179e499f839b47c60216b57f79e41264d408e2f21aa6f5462f25d5e094924",
                 ),
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: USER2.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER3.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: USER3.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER4.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: USER4.address,
             }),
             Some(GenesisFusionInfo {
                 owner: USER5.address,
                 id: Hash::ZERO,
-                amount: Some(WireInt::from_i64(10_000 * ZEXP)),
+                amount: amount(10_000 * ZEXP),
                 expiration_height: 0,
                 beneficiary: USER5.address,
             }),
         ],
+        variables: None,
     }),
     swap_config: Some(SwapContractConfig {
         entries: vec![Some(GenesisSwapAssets {
             key_id_hash: Hash::from_hex_panic(SECP1_KEY_ID_HEX),
-            znn: Some(WireInt::from_i64(15_000 * ZEXP)),
-            qsr: Some(WireInt::from_i64(150_000 * ZEXP)),
+            znn: amount(15_000 * ZEXP),
+            qsr: amount(150_000 * ZEXP),
         })],
     }),
     spork_config: None,

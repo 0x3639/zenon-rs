@@ -1650,14 +1650,9 @@ impl WriteOnceStore {
             }
         };
 
-        let mut runs = Vec::with_capacity(manifest.runs.len());
+        let mut runs = Vec::new();
         if let Some(ref d) = wo_dir {
-            for meta in &manifest.runs {
-                runs.push(Arc::new(RunReader::open_file(
-                    d.join(run_file_name(meta.run_id)),
-                    *meta,
-                )?));
-            }
+            runs = open_runs(d, &manifest)?;
             let live_ids: HashSet<u64> = manifest.runs.iter().map(|r| r.run_id).collect();
             let mut removed = false;
             for entry in fs::read_dir(d)? {
@@ -1689,6 +1684,21 @@ impl WriteOnceStore {
             #[cfg(test)]
             bloom_rescans: AtomicU64::new(0),
         })
+    }
+
+    /// What a store in `dir` holds. Nothing is written, not even files without use are deleted.
+    pub(crate) fn open_unchanged(
+        dir: &Path,
+        manifest_bytes: Option<&[u8]>,
+    ) -> Result<Arc<WriteOnceSnapshot>, StoreError> {
+        let runs = match manifest_bytes {
+            Some(bytes) => open_runs(
+                &dir.join(WRITE_ONCE_DIR_NAME),
+                &WriteOnceManifest::decode(bytes)?,
+            )?,
+            None => Vec::new(),
+        };
+        Ok(Arc::new(WriteOnceSnapshot { runs }))
     }
 
     fn alloc_run_id(&self) -> Result<u64, StoreError> {
@@ -1758,8 +1768,29 @@ impl WriteOnceStore {
             }
         }
 
+        self.prepare_runs(deduped, min_height, max_height, plan_universal_compaction)
+    }
+
+    /// Prepares a commit that merges all runs into one, which holds nothing that is deleted.
+    pub(crate) fn prepare_merge(&self) -> Result<PreparedWriteOnceCommit, StoreError> {
+        self.prepare_runs(Vec::new(), u64::MAX, 0, |entry_counts| {
+            vec![PlanGroup {
+                orig_start: 0,
+                orig_end: entry_counts.len() - 1,
+                est_entries: entry_counts.iter().sum(),
+            }]
+        })
+    }
+
+    fn prepare_runs(
+        &self,
+        fresh: Vec<RawEntry>,
+        min_height: u64,
+        max_height: u64,
+        plan: impl FnOnce(&[u64]) -> Vec<PlanGroup>,
+    ) -> Result<PreparedWriteOnceCommit, StoreError> {
         let base_runs = self.state.lock().begin_prepare()?;
-        let mut fresh_opt = Some(deduped);
+        let mut fresh_opt = Some(fresh);
 
         // Logical run sequence: index 0 = fresh batch, indices `1..=base_runs.len()` = `base_runs`.
         let total_work = 1 + base_runs.len();
@@ -1767,7 +1798,7 @@ impl WriteOnceStore {
         counts.push(fresh_opt.as_ref().expect("fresh").len() as u64);
         counts.extend(base_runs.iter().map(|r| r.meta.entry_count));
 
-        let plan = plan_universal_compaction(&counts);
+        let plan = plan(&counts);
         let mut next_runs: Vec<Arc<RunReader>> = Vec::with_capacity(plan.len());
         let mut obsoleted_runs: Vec<Arc<RunReader>> = Vec::new();
         let mut created_count = 0usize;
@@ -1980,6 +2011,14 @@ impl WriteOnceStore {
         self.snapshot.store(new_snap);
         Ok(manifest_bytes)
     }
+}
+
+fn open_runs(dir: &Path, manifest: &WriteOnceManifest) -> Result<Vec<Arc<RunReader>>, StoreError> {
+    let runs = manifest.runs.iter().map(|meta| {
+        let path = dir.join(run_file_name(meta.run_id));
+        Ok(Arc::new(RunReader::open_file(path, *meta)?))
+    });
+    runs.collect()
 }
 
 fn is_orphan_run_file(name: &str, live_ids: &HashSet<u64>) -> bool {

@@ -152,7 +152,7 @@ impl fmt::Display for NomError {
             Self::NegativeAmount => f.write_str("negative value cannot be represented as uint256"),
             Self::AmountBytesTooLong => f.write_str("invalid uint256 byte length"),
             Self::DescendantDepthExceeded { max } => {
-                write!(f, "descendant blocks nested deeper than {max} levels")
+                write!(f, "nom: descendant block depth exceeds {max}")
             }
             Self::NullDescendant { index } => {
                 write!(f, "descendant block at index {index} is null")

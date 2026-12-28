@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, KvWrite};
-use zenon_common::types::{Address, Hash, ZenonTokenStandard};
+use zenon_common::types::{Address, Hash, ZenonTokenStandard, ADDRESS_SIZE, HASH_SIZE};
 
 use crate::abi::{AbiContract, GoString};
 use crate::constants::INITIAL_BRIDGE_ADMINISTRATOR;
@@ -144,8 +144,8 @@ fn parse_liquidity_info(
     let raw_tuples: Vec<Vec<u8>> = abi_next!(vals);
     let token_tuples = raw_tuples
         .iter()
-        .filter_map(|raw| parse_token_tuple(raw).ok())
-        .collect();
+        .map(|raw| parse_token_tuple(raw))
+        .collect::<Result<_, _>>()?;
     Ok(LiquidityInfo {
         administrator,
         is_halted,
@@ -360,8 +360,9 @@ pub fn get_all_liquidity_stake_entries(
 ) -> Result<Vec<LiquidityStakeEntry>, DefinitionError> {
     let mut list = Vec::new();
     scan_prefix(db, &LIQUIDITY_STAKE_ENTRY_KEY_PREFIX, |key, val| {
-        if let Ok(entry) = parse_liquidity_stake_entry(key, val) {
-            list.push(entry);
+        // As go-zenon-v1: a key of another length is no entry.
+        if key.len() == 1 + ADDRESS_SIZE + HASH_SIZE {
+            list.push(parse_liquidity_stake_entry(key, val)?);
         }
         Ok(())
     })?;

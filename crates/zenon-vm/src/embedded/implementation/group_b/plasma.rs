@@ -3,13 +3,7 @@
 //! 1:1 port of Go `vm/embedded/implementation/plasma.go`.
 
 use zenon_abi::constants::{PlasmaTable, VmError, COST_PER_FUSION_UNIT, FUSE_MIN_AMOUNT};
-use zenon_abi::definition::{
-    self, DefinitionError, FusionInfo, PlasmaVariables, ABI_PLASMA,
-    FUSED_PLASMA_TARGET_LOWER_LIMIT, MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT,
-    MAX_BASE_PLASMA_IN_MOMENTUM_UPPER_LIMIT, MAX_PRICE_CHANGE_PERCENT_LOWER_LIMIT,
-    MAX_PRICE_CHANGE_PERCENT_UPPER_LIMIT, POW_PLASMA_TARGET_LOWER_LIMIT,
-    PRICE_CHANGE_DENOMINATOR_LOWER_LIMIT, PRICE_CHANGE_DENOMINATOR_UPPER_LIMIT,
-};
+use zenon_abi::definition::{self, DefinitionError, FusionInfo, PlasmaVariables, ABI_PLASMA};
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
@@ -17,22 +11,11 @@ use zenon_common::types::{Address, Hash, PLASMA_CONTRACT, QSR_TOKEN_STANDARD};
 use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
+use crate::embedded::implementation::common::check_spork_authority;
 use crate::embedded::implementation::group_b::wire_int_to_i512;
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
 use crate::vm_context::EmbeddedVmCtx;
-
-fn check_community_spork_address_validity(ctx: &EmbeddedVmCtx<'_>) -> ExecResult<()> {
-    let frontier_momentum = ctx
-        .get_frontier_momentum()?
-        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
-    let height = frontier_momentum.identifier().height;
-    if definition::is_community_spork_height_authorized(height, ctx.params()) {
-        Ok(())
-    } else {
-        Err(VmError::PermissionDenied.into())
-    }
-}
 
 /// Returns `true` iff `amount` (assumed non-negative) is an exact multiple of `divisor`.
 fn is_wire_multiple_of(amount: &WireInt, divisor: u64) -> bool {
@@ -215,6 +198,10 @@ impl EmbeddedMethod for CancelFuseMethod {
 
         let mut fused = definition::get_fused_amount(&ctx.storage(), fusion_info.beneficiary)
             .map_err(ExecError::from_dwe_def)?;
+        // Before the spork the difference below wraps modulo 2^256 instead (go-zenon-v1 #160).
+        if fused.amount < fusion_info.amount && ctx.is_dynamic_plasma_spork_enforced()? {
+            return Err(VmError::InsufficientBalance.into());
+        }
         fused.amount = fused
             .amount
             .checked_sub(fusion_info.amount)
@@ -318,42 +305,7 @@ impl EmbeddedMethod for SetVariablesMethod {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        if param.max_base_plasma_in_momentum > MAX_BASE_PLASMA_IN_MOMENTUM_UPPER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.max_base_plasma_in_momentum < MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.fused_plasma_target > param.max_base_plasma_in_momentum
-            || param.pow_plasma_target
-                > param.max_base_plasma_in_momentum - param.fused_plasma_target
-        {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.fused_plasma_target < FUSED_PLASMA_TARGET_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.pow_plasma_target < POW_PLASMA_TARGET_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.max_price_change_percent > MAX_PRICE_CHANGE_PERCENT_UPPER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.max_price_change_percent < MAX_PRICE_CHANGE_PERCENT_LOWER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.price_change_denominator > PRICE_CHANGE_DENOMINATOR_UPPER_LIMIT {
-            return Err(VmError::ForbiddenParam.into());
-        }
-
-        if param.price_change_denominator < PRICE_CHANGE_DENOMINATOR_LOWER_LIMIT {
+        if !param.within_limits() {
             return Err(VmError::ForbiddenParam.into());
         }
 
@@ -378,9 +330,7 @@ impl EmbeddedMethod for SetVariablesMethod {
         send_block: &AccountBlock,
     ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, ctx.params())?;
-        if send_block.address == ctx.params().community_spork_address {
-            check_community_spork_address_validity(ctx)?;
-        }
+        check_spork_authority(ctx, send_block.address)?;
 
         let param = self.unpack(&send_block.data)?;
         let mut variables =
@@ -645,5 +595,10 @@ mod tests {
         assert_eq!(saved.pow_plasma_target, 1_250_000);
         assert_eq!(saved.max_price_change_percent, 15);
         assert_eq!(saved.price_change_denominator, 25);
+
+        // The spork address of the genesis needs no window, also if it is the community's.
+        let own = Arc::new((*params).clone().with_spork_address(Some(community_addr)));
+        let mut h = make_plasma_harness(50, own);
+        method.receive_block(&mut h.ctx, &update_blk).unwrap();
     }
 }

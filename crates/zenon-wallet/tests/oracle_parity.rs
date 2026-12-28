@@ -11,7 +11,7 @@ use zenon_common::fs_lock::ScratchDir;
 
 use zenon_wallet::{
     derive_argon2id_key, derive_for_path, derive_with_index, entropy_from_mnemonic, is_valid_path,
-    read_key_file, verify_signature, Config, KeyStore, Manager, ARGON2_KEY_LEN, ARGON2_MEMORY_KIB,
+    read_key_file, verify_signature, KeyStore, Manager, ARGON2_KEY_LEN, ARGON2_MEMORY_KIB,
     ARGON2_THREADS, ARGON2_TIME, FIRST_HARDENED_INDEX, GCM_ADDITION_DATA,
     ZENON_ACCOUNT_PATH_FORMAT,
 };
@@ -388,7 +388,7 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         // Write Go-generated JSON to disk, read with read_key_file, and decrypt.
         let path = dir.path().join(format!("kf-{i}.json"));
         fs::write(&path, &spec.keyfile_json).expect("write golden keyfile");
-        let kf = read_key_file(&path)
+        let kf = read_key_file(path.to_str().unwrap())
             .unwrap_or_else(|e| panic!("keyfile {}: read_key_file failed: {e}", spec.name));
         assert_eq!(kf.path, path.to_string_lossy());
         assert_eq!(kf.base_address.to_string(), spec.expected_base_address);
@@ -420,27 +420,25 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         // Live random encrypt -> atomic write -> read_key_file -> decrypt roundtrip.
         let mut live_kf = ks.encrypt(&spec.password).expect("live encrypt");
         let live_path = dir.path().join(format!("kf-live-{i}.json"));
-        live_kf.path = live_path.to_string_lossy().into_owned();
-        live_kf.write().expect("live write");
-        let read_live = read_key_file(&live_path).expect("read live");
+        live_kf
+            .write(&live_path.to_string_lossy())
+            .expect("live write");
+        let read_live = read_key_file(live_path.to_str().unwrap()).expect("read live");
         let dec_live = read_live.decrypt(&spec.password).expect("decrypt live");
         assert_eq!(dec_live.entropy, ks.entropy);
         assert_eq!(dec_live.mnemonic, ks.mnemonic);
         assert_eq!(dec_live.seed, ks.seed);
         assert_eq!(dec_live.base_address, ks.base_address);
 
-        // Manager end-to-end load & unlock against Go-generated JSON file.
+        // Manager end-to-end open against Go-generated JSON file.
         let mgr_dir = ScratchDir::new("zenon_wallet_oracle").expect("mgr dir");
         let mgr_kf_path = mgr_dir.path().join("golden");
         fs::write(&mgr_kf_path, &spec.keyfile_json).expect("write golden in mgr dir");
-        let mut mgr = Manager::new(Config::new(mgr_dir.path().to_string_lossy()));
-        mgr.start().expect("mgr start");
-        mgr.unlock("golden", &spec.password).expect("mgr unlock");
-        assert!(mgr.is_unlocked("golden").expect("is_unlocked"));
-        let unlocked = mgr.get_key_store("golden").expect("get_key_store");
-        assert_eq!(unlocked.base_address, ks.base_address);
-        mgr.lock("golden");
-        assert!(!mgr.is_unlocked("golden").expect("locked"));
+        let mut mgr = Manager::new(&mgr_dir.path().to_string_lossy());
+        let opened = mgr.open("golden", &spec.password).expect("mgr open");
+        assert_eq!(opened.base_address, ks.base_address);
+        assert!(mgr.close("golden"));
+        assert!(mgr.get("golden").is_none());
         mgr.stop();
     }
 }

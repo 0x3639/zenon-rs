@@ -6,151 +6,86 @@
 //! `app/config_select_test.go`, and `app/flags_test.go`.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
-use serde::Serialize;
-use serde_json::ser::PrettyFormatter;
-use zenon_common::logs::{self, targets, LogInitError};
-use zenon_common::{zerror, zinfo, zwarn};
-use zenon_node::node::{default_node_config, Config};
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::{go_filepath_join, go_read_file};
+use zenon_common::logs::{self, targets};
+use zenon_common::zinfo;
+use zenon_node::node::{default_node_config, expand_path, Config, DEFAULT_WALLET_DIR};
 
 use crate::app_err;
 use crate::error::Result;
 
 use crate::flags::{
     CONFIG_FILE_FLAG, DATA_PATH_FLAG, GENESIS_FILE_FLAG, IDENTITY_FLAG, LISTEN_HOST_FLAG,
-    LISTEN_PORT_FLAG, LOG_LVL_FLAG, MAX_PEERS_FLAG, MAX_PENDING_PEERS_FLAG, RPC_ENABLED_FLAG,
-    RPC_LISTEN_ADDR_FLAG, RPC_PORT_FLAG, WALLET_DIR_FLAG, WS_ENABLED_FLAG, WS_LISTEN_ADDR_FLAG,
-    WS_PORT_FLAG,
+    LISTEN_PORT_FLAG, LOG_LVL_FLAG, MAX_PEERS_FLAG, MAX_PENDING_PEERS_FLAG, PLASMA_PROFILE_FLAG,
+    RPC_ENABLED_FLAG, RPC_LISTEN_ADDR_FLAG, RPC_PORT_FLAG, WALLET_DIR_FLAG, WS_ENABLED_FLAG,
+    WS_LISTEN_ADDR_FLAG, WS_PORT_FLAG,
 };
 use crate::goflag::ParsedFlags;
 
 /// Default configuration filename searched under `<data_path>` when `--config` is omitted.
 pub const DEFAULT_NODE_CONFIG_FILE_NAME: &str = "config.json";
 
-/// Serializes `value` with 4-space indentation matching Go's `json.MarshalIndent(v, "", "    ")`.
-pub(crate) fn to_json_indent_4<T: Serialize>(value: &T) -> serde_json::Result<String> {
-    let mut buf = Vec::new();
-    let formatter = PrettyFormatter::with_indent(b"    ");
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    value.serialize(&mut ser)?;
-    Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"))
-}
-
-/// Initializes the process-wide file logger under `<data_path>/log`, keeping the first one if
-/// a logger is already installed.
-pub(crate) fn init_process_logging(data_path: &str, log_level: &str) {
-    match logs::init_logging(Path::new(data_path), log_level) {
-        Ok(_logger) => {}
-        Err(LogInitError::AlreadyInitialized) => {}
-        Err(LogInitError::Io(err)) => {
-            zwarn!(
-                target: targets::ZENON,
-                data_path = data_path,
-                error = %err,
-                "failed to initialize file logging"
-            );
-        }
-    }
-}
-
 /// Builds the effective [`Config`] for the parsed CLI `flags` (`app.MakeConfig`).
 ///
 /// 1. Starts from a fresh [`default_node_config()`].
-/// 2. Overlays the JSON config file (`--config` or `<data>/config.json`).
+/// 2. Overlays the JSON config file (`--config` or `<data>/config.json`) and validates it.
 /// 3. Applies overriding command-line flags.
-/// 4. Resolves directory paths to absolute form (`make_paths_absolute`).
-/// 5. Configures file logging under `<DataPath>/log` and prints/logs the effective
-///    configuration (with `Producer.Password` redacted).
+/// 4. Normalizes the result ([`Config::normalize`]) and validates it again.
+/// 5. Starts logging with the configured level, and prints and logs the effective configuration
+///    (with `Producer.Password` redacted).
 pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
-    let mut stdout = io::stdout().lock();
-    make_config_inner(flags, &mut stdout, LoggingMode::Global)
-}
-
-#[derive(Clone, Copy)]
-enum LoggingMode {
-    Global,
-    #[cfg(test)]
-    ScopedFile,
-    #[cfg(test)]
-    None,
-}
-
-fn make_config_inner<W: Write>(
-    flags: &ParsedFlags,
-    out: &mut W,
-    logging_mode: LoggingMode,
-) -> Result<Config> {
-    let mut cfg = default_node_config();
-
-    // 1: Load config file.
-    read_config_from_file(flags, &mut cfg)?;
-
-    // 2: Apply flags, overriding the configuration file values.
-    apply_flags_to_config(flags, &mut cfg);
-
-    // 3: Make dir paths absolute.
-    cfg.make_paths_absolute()?;
-
-    // 4 & 5: Configure file logging and print/log the effective config.
-    let log_and_print = |out: &mut W| {
-        if let Ok(json_str) = to_json_indent_4(&cfg) {
-            let _ = writeln!(out, "Using the following znnd config: {json_str}");
-        }
-        zinfo!(target: targets::ZENON, config = ?cfg, "using znnd config");
-    };
-
-    match logging_mode {
-        LoggingMode::Global => {
-            init_process_logging(&cfg.data_path, &cfg.log_level);
-            log_and_print(out);
-        }
-        #[cfg(test)]
-        LoggingMode::ScopedFile => {
-            let logger =
-                logs::ChannelLogger::with_files(Path::new(&cfg.data_path), &cfg.log_level, None)
-                    .map_err(|err| app_err!("{err}"))?;
-            logs::with_logger(std::sync::Arc::clone(&logger), || log_and_print(out));
-            logger.flush();
-        }
-        #[cfg(test)]
-        LoggingMode::None => {
-            log_and_print(out);
-        }
-    }
-
+    let cfg = load_config(flags)?;
+    logs::init_logging(&cfg.log_level);
+    report_config(&cfg);
     Ok(cfg)
 }
 
-/// Applies explicitly provided CLI flags onto `cfg` (`app.applyFlagsToConfig`).
+pub(crate) fn load_config(flags: &ParsedFlags) -> Result<Config> {
+    let mut cfg = default_node_config();
+    read_config_from_file(flags, &mut cfg)?;
+    apply_flags_to_config(flags, &mut cfg);
+    // The flags can leave a setting empty or make it invalid.
+    cfg.normalize();
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn report_config(cfg: &Config) {
+    zinfo!(target: targets::ZENON, config = ?cfg, "using znnd config");
+}
+
+/// Applies explicitly provided CLI flags onto `cfg` (go-zenon-v1 `applyExplicitFlags`).
 ///
-/// Mirrors Go line for line: string flags apply when `ctx.IsSet(name) && len(value) > 0`,
-/// integer flags when `ctx.IsSet(name)` using `ctx.Int(name)` (64-bit Go `int`), and
-/// boolean flags when `ctx.IsSet(name)` using `ctx.Bool(name)`. Omitted flags never
+/// A flag applies when it is set, also to an empty text: that is the default path, name, log level,
+/// RPC host or Plasma profile. An empty P2P listen host means all addresses. Omitted flags never
 /// overwrite values read from `config.json`.
 pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
-    let set_string = |name: &str| -> Option<String> {
-        let value = flags.string(name);
-        (flags.is_set(name) && !value.is_empty()).then_some(value)
-    };
-
-    if let Some(data_dir) = set_string(DATA_PATH_FLAG) {
-        cfg.data_path = data_dir;
+    if flags.is_set(DATA_PATH_FLAG) {
+        // A wallet directory that is the default one of the old data directory moves along.
+        let default = go_filepath_join(&cfg.data_path, DEFAULT_WALLET_DIR);
+        let follows = cfg.wallet_path == default;
+        cfg.data_path = flags.string(DATA_PATH_FLAG);
+        if follows {
+            cfg.wallet_path.clear();
+        }
     }
 
     // Wallet
-    if let Some(wallet_dir) = set_string(WALLET_DIR_FLAG) {
-        cfg.wallet_path = wallet_dir;
+    if flags.is_set(WALLET_DIR_FLAG) {
+        cfg.wallet_path = flags.string(WALLET_DIR_FLAG);
     }
 
-    if let Some(genesis_file) = set_string(GENESIS_FILE_FLAG) {
-        cfg.genesis_file = genesis_file;
+    if flags.is_set(GENESIS_FILE_FLAG) {
+        cfg.genesis_file = flags.string(GENESIS_FILE_FLAG);
     }
 
     // Network Config
-    if let Some(identity) = set_string(IDENTITY_FLAG) {
-        cfg.name = identity;
+    if flags.is_set(IDENTITY_FLAG) {
+        cfg.name = flags.string(IDENTITY_FLAG);
     }
 
     if flags.is_set(MAX_PEERS_FLAG) {
@@ -161,8 +96,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
         cfg.net.max_pending_peers = flags.int(MAX_PENDING_PEERS_FLAG);
     }
 
-    if let Some(listen_host) = set_string(LISTEN_HOST_FLAG) {
-        cfg.net.listen_host = listen_host;
+    if flags.is_set(LISTEN_HOST_FLAG) {
+        cfg.net.listen_host = flags.string(LISTEN_HOST_FLAG);
     }
 
     if flags.is_set(LISTEN_PORT_FLAG) {
@@ -174,8 +109,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
         cfg.rpc.enable_http = flags.bool(RPC_ENABLED_FLAG);
     }
 
-    if let Some(http_host) = set_string(RPC_LISTEN_ADDR_FLAG) {
-        cfg.rpc.http_host = http_host;
+    if flags.is_set(RPC_LISTEN_ADDR_FLAG) {
+        cfg.rpc.http_host = flags.string(RPC_LISTEN_ADDR_FLAG);
     }
 
     if flags.is_set(RPC_PORT_FLAG) {
@@ -187,8 +122,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
         cfg.rpc.enable_ws = flags.bool(WS_ENABLED_FLAG);
     }
 
-    if let Some(ws_host) = set_string(WS_LISTEN_ADDR_FLAG) {
-        cfg.rpc.ws_host = ws_host;
+    if flags.is_set(WS_LISTEN_ADDR_FLAG) {
+        cfg.rpc.ws_host = flags.string(WS_LISTEN_ADDR_FLAG);
     }
 
     if flags.is_set(WS_PORT_FLAG) {
@@ -196,111 +131,98 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     }
 
     // Log Level Config
-    if let Some(log_level) = set_string(LOG_LVL_FLAG) {
-        cfg.log_level = log_level;
+    if flags.is_set(LOG_LVL_FLAG) {
+        cfg.log_level = flags.string(LOG_LVL_FLAG);
+    }
+
+    // Dynamic Plasma Config
+    if flags.is_set(PLASMA_PROFILE_FLAG) {
+        cfg.plasma_profile = flags.string(PLASMA_PROFILE_FLAG);
     }
 }
 
-/// Overlays the JSON config file onto `cfg` (`app.readConfigFromFile`).
-///
-/// - An explicit non-empty `--config` names the file; read or parse errors fail.
-/// - Without `--config` (or with `--config=`), reads `<data_path>/config.json`:
-///   an entry that genuinely does not exist logs a warning and keeps defaults,
-///   while an existing entry that cannot be read or parsed (including a dangling
-///   symlink) returns an error naming the config file.
+/// The config `json` that a host process passes to `libznn` (go-zenon-v1 `RunWithConfigJSON`).
+pub(crate) fn config_from_json(json: &[u8]) -> Result<Config> {
+    let mut cfg = default_node_config();
+    cfg.wallet_path = cfg.wallet_dir();
+    cfg.apply_json_overlay(json)?;
+    Ok(cfg)
+}
+
+/// The config file: the one of `--config`, or else `<data_path>/config.json`.
+fn config_file(named: &str, data_path: &str) -> String {
+    if named.is_empty() {
+        return go_filepath_join(data_path, DEFAULT_NODE_CONFIG_FILE_NAME);
+    }
+    expand_path(named)
+}
+
+/// Overlays the JSON config file that `flags` name onto `cfg`.
 pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()> {
-    let file = flags.string(CONFIG_FILE_FLAG);
-    if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() {
-        let file = file.as_str();
-        let json_conf = fs::read(file).map_err(|err| {
-            zerror!(
-                target: targets::ZENON,
-                configPath = file,
-                error = %err,
-                "Config file given with --config cannot be read"
-            );
-            app_err!("read {file}: {err}")
-        })?;
-        cfg.apply_json_overlay(&json_conf).map_err(|err| {
-            zerror!(
-                target: targets::ZENON,
-                configPath = file,
-                error = %err,
-                "Config malformed: cannot unmarshal the config file content"
-            );
-            app_err!("parse {file}: {err}")
-        })?;
-        return Ok(());
-    }
+    let [named, data_dir] = [CONFIG_FILE_FLAG, DATA_PATH_FLAG].map(|flag| flags.string(flag));
+    read_config_file(&named, &data_dir, cfg)
+}
 
-    // Second: read default settings from `<data_path>/config.json`.
-    // Go reads `ctx.String(DataPathFlag.Name)`, i.e. the flag's value or its default.
-    let mut data_path = cfg.data_path.clone();
-    let data_dir = flags.string(DATA_PATH_FLAG);
+/// The same for the values of `--config` and `--data` (go-zenon-v1 `LoadConfig`). `--data` names
+/// the default directories already here, and `~` stands for the home directory in both.
+///
+/// Only `<data_path>/config.json` may be missing, also as a link to nothing.
+pub(crate) fn read_config_file(named: &str, data_dir: &str, cfg: &mut Config) -> Result<()> {
     if !data_dir.is_empty() {
-        data_path = data_dir;
+        cfg.data_path = expand_path(data_dir);
+        cfg.wallet_path.clear();
     }
+    cfg.wallet_path = cfg.wallet_dir();
 
-    let config_path = Path::new(&data_path).join(DEFAULT_NODE_CONFIG_FILE_NAME);
-    let config_path_display = config_path.display().to_string();
-
-    let json_conf = match fs::read(&config_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // A dangling symlink also reports NotFound on open/read, but the
-            // directory entry itself is present via lstat (`symlink_metadata`).
-            match fs::symlink_metadata(&config_path) {
-                Err(lstat_err) if lstat_err.kind() == io::ErrorKind::NotFound => {
-                    zwarn!(
-                        target: targets::ZENON,
-                        configPath = %config_path_display,
-                        "Config file missing: you can provide a data path using the --data flag or provide a config file using the --config flag"
-                    );
-                    return Ok(());
-                }
-                _ => {
-                    let wrapped = app_err!(
-                        "config file {} exists but cannot be read (a symlink to a missing target?): {err}",
-                        config_path_display
-                    );
-                    zerror!(
-                        target: targets::ZENON,
-                        configPath = %config_path_display,
-                        error = %wrapped,
-                        "Config file exists but cannot be read"
-                    );
-                    return Err(wrapped);
-                }
-            }
+    let file = config_file(named, &cfg.data_path);
+    match go_read_file(Path::new(&file)) {
+        Ok(json) => cfg.apply_json_overlay(&json)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && named.is_empty() => {
+            cfg.normalize();
+            cfg.validate()?;
         }
-        Err(err) => {
-            zerror!(
-                target: targets::ZENON,
-                configPath = %config_path_display,
-                error = %err,
-                "Config file exists but cannot be read"
-            );
-            return Err(app_err!("read {config_path_display}: {err}"));
-        }
-    };
-
-    cfg.apply_json_overlay(&json_conf).map_err(|err| {
-        zerror!(
-            target: targets::ZENON,
-            error = %err,
-            "Config malformed: please check"
-        );
-        app_err!("parse {config_path_display}: {err}")
-    })?;
+        Err(err) => return Err(app_err!("node: reading config {}: {err}", go_quote(&file))),
+    }
     Ok(())
+}
+
+/// The warning about a producer password in a config file that others than its owner may read, write
+/// or execute. As in go-zenon-v1, without `--config` that is the file in the data directory of the
+/// final settings.
+pub fn password_warning(flags: &ParsedFlags, cfg: &Config) -> Option<String> {
+    if cfg.producer.as_ref()?.password.expose().is_empty() {
+        return None;
+    }
+    let file = config_file(&flags.string(CONFIG_FILE_FLAG), &cfg.data_path);
+    let mode = go_file_mode(&fs::metadata(&file).ok()?);
+    (mode & 0o077 != 0).then(|| {
+        let file = go_quote(&file);
+        format!(
+            "warning: config file {file} containing Producer.Password has permissive mode 0{mode:o} (recommend 0600)"
+        )
+    })
+}
+
+/// Go `FileMode.Perm`.
+fn go_file_mode(file: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&file.permissions()) & 0o777;
+    #[cfg(not(unix))]
+    return if file.permissions().readonly() {
+        0o444
+    } else {
+        0o666
+    };
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
 
     use serde_json::json;
     use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::go_fs::go_filepath_clean;
     use zenon_common::logs::{ChannelLogger, Level, SaveLogs};
     use zenon_common::time::RealClock;
 
@@ -316,24 +238,6 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, format!(r#"{{"Name":"{name}"}}"#)).unwrap();
-    }
-
-    fn read_logs(data_path: &Path) -> String {
-        let mut all = String::new();
-        fn visit(dir: &Path, out: &mut String) {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        visit(&p, out);
-                    } else if let Ok(text) = fs::read_to_string(&p) {
-                        out.push_str(&text);
-                    }
-                }
-            }
-        }
-        visit(&data_path.join("log"), &mut all);
-        all
     }
 
     // ------------------------------------------------------------------------
@@ -359,31 +263,23 @@ mod tests {
         fs::write(&cfg_path, serde_json::to_vec(&file).unwrap()).unwrap();
 
         let matches = parse_znnd(&["--config", cfg_path.to_str().unwrap()]);
-        let mut stdout_buf = Vec::new();
-        let cfg = make_config_inner(&matches, &mut stdout_buf, LoggingMode::ScopedFile).unwrap();
-        let out = String::from_utf8(stdout_buf).unwrap();
+        let cfg = load_config(&matches).unwrap();
+        let saver = SaveLogs::new(Arc::new(RealClock));
+        let sink = Arc::new(saver.clone());
+        let logger = ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), sink);
+        logs::with_logger(Arc::clone(&logger), || {
+            report_config(&cfg);
+        });
+        logger.flush();
 
-        assert!(
-            out.contains("Using the following znnd config"),
-            "configuration was not printed: {out:?}"
-        );
-        assert!(
-            !out.contains(SENTINEL),
-            "stdout reveals the producer password:\n{out}"
-        );
-        assert!(
-            out.contains("\"KeyFilePath\""),
-            "stdout lost the producer section:\n{out}"
-        );
-
-        let log_contents = read_logs(data_path);
+        let log_contents = saver.contents();
         assert!(
             log_contents.contains("using znnd config"),
             "configuration was not logged:\n{log_contents}"
         );
         assert!(
             !log_contents.contains(SENTINEL),
-            "log file reveals the producer password:\n{log_contents}"
+            "the log reveals the producer password:\n{log_contents}"
         );
 
         // The value is still available for the unlock.
@@ -413,8 +309,7 @@ mod tests {
             "--data",
             data_dir.path().to_str().unwrap(),
         ]);
-        let mut sink = Vec::new();
-        let cfg = make_config_inner(&matches, &mut sink, LoggingMode::None).unwrap();
+        let cfg = load_config(&matches).unwrap();
         assert_eq!(cfg.name, "named");
     }
 
@@ -431,8 +326,7 @@ mod tests {
             "--data",
             data_dir.path().to_str().unwrap(),
         ]);
-        let mut sink = Vec::new();
-        assert!(make_config_inner(&matches, &mut sink, LoggingMode::None).is_err());
+        assert!(load_config(&matches).is_err());
 
         // A read error other than absence, deterministically: a directory.
         let a_dir = ScratchDir::new("zenon-app-config").unwrap();
@@ -442,8 +336,7 @@ mod tests {
             "--data",
             data_dir.path().to_str().unwrap(),
         ]);
-        let mut sink = Vec::new();
-        assert!(make_config_inner(&matches, &mut sink, LoggingMode::None).is_err());
+        assert!(load_config(&matches).is_err());
     }
 
     #[test]
@@ -452,39 +345,21 @@ mod tests {
         write_name_config(&data_dir.path().join("config.json"), "operator");
 
         let matches = parse_znnd(&["--config=", "--data", data_dir.path().to_str().unwrap()]);
-        let mut sink = Vec::new();
-        let cfg = make_config_inner(&matches, &mut sink, LoggingMode::None).unwrap();
+        let cfg = load_config(&matches).unwrap();
         assert_eq!(cfg.name, "operator");
     }
 
     #[test]
-    fn test_config_missing_implicit_config_is_only_a_warning() {
+    fn test_config_missing_implicit_config_is_the_default() {
         let data_dir = ScratchDir::new("zenon-app-config").unwrap();
         let matches = parse_znnd(&["--data", data_dir.path().to_str().unwrap()]);
-
-        let saver = SaveLogs::new(Arc::new(RealClock));
-        let logger =
-            ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), Arc::new(saver.clone()));
-        let mut sink = Vec::new();
-        let cfg = logs::with_logger(Arc::clone(&logger), || {
-            make_config_inner(&matches, &mut sink, LoggingMode::None)
-        })
-        .unwrap();
-        logger.flush();
-
+        let cfg = load_config(&matches).unwrap();
         assert_eq!(cfg.name, default_node_config().name);
-        let logged = saver.contents();
-        assert!(
-            logged.contains("Config file missing"),
-            "missing-config warning was not logged:\n{logged}"
-        );
     }
 
     fn require_implicit_config_error(data_path: &Path) {
         let matches = parse_znnd(&["--data", data_path.to_str().unwrap()]);
-        let mut sink = Vec::new();
-        let err = make_config_inner(&matches, &mut sink, LoggingMode::None)
-            .expect_err("expected implicit config read error");
+        let err = load_config(&matches).expect_err("expected implicit config read error");
         assert!(
             err.to_string().contains(DEFAULT_NODE_CONFIG_FILE_NAME),
             "error {err:?} does not name the config file"
@@ -519,25 +394,19 @@ mod tests {
         }
     }
 
+    /// As in go-zenon-v1, for which only what `open` says counts.
+    #[cfg(unix)]
     #[test]
-    fn test_config_dangling_symlink_implicit_config_is_an_error() {
-        // Missing file falls back to defaults.
+    fn test_config_dangling_symlink_implicit_config_is_the_default() {
         let dir = ScratchDir::new("zenon-app-config").unwrap();
-        let matches = parse_znnd(&["--data", dir.path().to_str().unwrap()]);
-        let mut sink = Vec::new();
-        let cfg = make_config_inner(&matches, &mut sink, LoggingMode::None).unwrap();
+        let link = dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME);
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &link).unwrap();
+        let cfg = load_config(&parse_znnd(&["--data", dir.path().to_str().unwrap()])).unwrap();
         assert_eq!(cfg.name, default_node_config().name);
 
-        // Dangling symlink is an error.
-        #[cfg(unix)]
-        {
-            let dir = ScratchDir::new("zenon-app-config").unwrap();
-            let target_dir = ScratchDir::new("zenon-app-config").unwrap();
-            let target = target_dir.path().join("gone.json");
-            std::os::unix::fs::symlink(&target, dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME))
-                .unwrap();
-            require_implicit_config_error(dir.path());
-        }
+        // Named with --config, it has to be there.
+        let err = load_config(&parse_znnd(&["--config", link.to_str().unwrap()])).unwrap_err();
+        assert!(err.to_string().starts_with("node: reading config "));
     }
 
     #[test]
@@ -547,8 +416,7 @@ mod tests {
         fs::write(&named, r#"{"Name":"#).unwrap();
 
         let matches = parse_znnd(&["--config", named.to_str().unwrap()]);
-        let mut sink = Vec::new();
-        assert!(make_config_inner(&matches, &mut sink, LoggingMode::None).is_err());
+        assert!(load_config(&matches).is_err());
     }
 
     // ------------------------------------------------------------------------
@@ -651,14 +519,20 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// An empty flag replaces the setting of the file; what that means is up to the setting
+    /// (`startup_settings_match_go_v1`).
     #[test]
-    fn test_empty_host_flags_are_ignored() {
-        let initial = file_config();
+    fn test_empty_text_flags_apply() {
+        let mut want = file_config();
         let got = apply_args(
-            initial.clone(),
-            &["--host", "", "--http-addr", "", "--ws-addr", ""],
+            want.clone(),
+            &["--host", "", "--http-addr=", "--ws-addr", "", "--name="],
         );
-        assert_eq!(got, initial);
+        want.net.listen_host.clear();
+        want.rpc.http_host.clear();
+        want.rpc.ws_host.clear();
+        want.name.clear();
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -694,5 +568,273 @@ mod tests {
         assert!(!got.rpc.enable_http);
         assert!(!got.rpc.enable_ws);
         assert_eq!(got.log_level, "debug");
+    }
+
+    // ------------------------------------------------------------------------
+    // go-zenon-v1 `PlasmaProfile` (`cmd/znnd/main_test.go`, `internal/node/config.go:Validate`)
+    // ------------------------------------------------------------------------
+
+    fn effective_config(file: &str, args: &[&str]) -> Result<Config> {
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
+        let path = dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME);
+        fs::write(&path, file).unwrap();
+        let mut all = vec!["--config", path.to_str().unwrap()];
+        all.extend(args);
+        load_config(&parse_znnd(&all))
+    }
+
+    #[test]
+    fn plasma_profile_comes_from_the_file_unless_the_flag_is_given() {
+        let profile =
+            |file: &str, args: &[&str]| effective_config(file, args).map(|cfg| cfg.plasma_profile);
+        assert_eq!(profile("{}", &[]).unwrap(), "");
+        assert_eq!(
+            profile("{}", &["--plasma-profile", "flat"]).unwrap(),
+            "flat"
+        );
+        let file = r#"{"plasmaprofile": " High "}"#;
+        // The configured spelling is kept: later errors quote it.
+        assert_eq!(profile(file, &[]).unwrap(), " High ");
+        assert_eq!(
+            profile(file, &["--plasma-profile=stress"]).unwrap(),
+            "stress"
+        );
+        // Unlike the older string flags, an explicit empty value applies.
+        assert_eq!(profile(file, &["--plasma-profile="]).unwrap(), "");
+    }
+
+    #[test]
+    fn unsupported_plasma_profile_is_refused_from_the_file_and_the_flag() {
+        let refused = |file: &str, args: &[&str]| {
+            effective_config(file, args)
+                .expect_err("unsupported profile")
+                .to_string()
+        };
+        assert_eq!(
+            refused("{}", &["--plasma-profile", "bogus"]),
+            "node: invalid configuration: unsupported PlasmaProfile \"bogus\" \
+             (want default, flat, stress, or high)"
+        );
+        // The file is checked before the flags are applied.
+        assert_eq!(
+            refused(
+                r#"{"PlasmaProfile": " Bo\"gus"}"#,
+                &["--plasma-profile", "flat"]
+            ),
+            "node: invalid configuration: unsupported PlasmaProfile \" Bo\\\"gus\" \
+             (want default, flat, stress, or high)"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // go-zenon-v1 paths (`internal/node/config.go:LoadConfig`, `cmd/znnd/main.go`)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn tilde_in_the_data_and_config_flags_is_the_home_directory() {
+        let below_home = expand_path("~/no-such-zenon-dir");
+        let load = |args: &[&str]| load_config(&parse_znnd(args));
+        let error = load(&["--config=~/no-such-zenon-dir"]).unwrap_err();
+        let start = format!("node: reading config {}: ", go_quote(&below_home));
+        assert!(error.to_string().starts_with(&start), "{error}");
+
+        let mut cfg = default_node_config();
+        let flags = parse_znnd(&["--data=~/no-such-zenon-dir"]);
+        read_config_from_file(&flags, &mut cfg).unwrap();
+        let wallet = go_filepath_clean(&format!("{below_home}/wallet"));
+        assert_eq!(cfg.data_path, below_home);
+        assert_eq!(cfg.wallet_path, wallet);
+
+        // The flag applies once more as it was given; the node expands it when it starts.
+        let mut cfg = load(&["--data=~/no-such-zenon-dir"]).unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.data_path, below_home);
+        assert_eq!(cfg.wallet_path, wallet);
+    }
+
+    /// Every spelling of the data directory, combined with the DataPath and WalletPath of the config
+    /// file and the other path flags, against the real go-zenon-v1 (`tools/go-v1-config/run.sh`).
+    /// The last field of an outcome tells whether the config file was read.
+    #[cfg(unix)]
+    #[test]
+    fn startup_paths_match_go_v1() {
+        use std::os::unix::fs::symlink;
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/go_v1_startup_paths.json"))
+                .unwrap();
+        let texts = |list: &serde_json::Value| -> Vec<String> {
+            let list = list.as_array().unwrap().iter();
+            list.map(|text| text.as_str().unwrap().to_owned()).collect()
+        };
+        let lists = |field: &str| -> Vec<Vec<String>> {
+            fixture[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(texts)
+                .collect()
+        };
+        let outcomes = texts(&fixture["outcomes"]);
+        let mut expected = fixture["cases"].as_str().unwrap().split(',');
+
+        // As prepared by `tools/go-v1-config/startup_paths_test.go`.
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
+        let root = dir.path().to_str().unwrap();
+        for sub in ["a/sub", "b/sub"] {
+            fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        symlink("../b/sub", dir.path().join("a/link")).unwrap();
+        symlink("../a/sub", dir.path().join("b/link")).unwrap();
+        let default_dir = default_node_config().data_path;
+        assert!(!default_dir.is_empty(), "this test needs a home directory");
+
+        let paths = |cfg: &Config| {
+            let read = if cfg.name == "read" { "read" } else { "-" };
+            [&cfg.data_path, &cfg.wallet_path, &cfg.genesis_file, read]
+                .join("|")
+                .replace(&default_dir, "%DEFAULT%")
+                .replace(root, "%DIR%")
+        };
+
+        let mut wrong = Vec::new();
+        let mut count = 0;
+        let (sources, extras) = (lists("sources"), lists("extras"));
+        for source in &sources {
+            for data_path in texts(&fixture["data_paths"]) {
+                for wallet_path in texts(&fixture["wallet_paths"]) {
+                    let mut file = json!({"Name": "read", "GenesisFile": "file/../genesis.json"});
+                    for (field, path) in [("DataPath", &data_path), ("WalletPath", &wallet_path)] {
+                        if path != "-" {
+                            let path = path.replace("%DEFAULT%", &default_dir);
+                            file[field] = path.replace("%DIR%", root).into();
+                        }
+                    }
+                    fs::write(dir.path().join("a/config.json"), file.to_string()).unwrap();
+                    for extra in &extras {
+                        let args = source.iter().chain(extra);
+                        let args: Vec<_> = args.map(|arg| arg.replace("%DIR%", root)).collect();
+                        let flags = parse_root_flags(args.iter().map(String::as_str)).unwrap();
+                        let cfg = load_config(&flags);
+                        let mut got = vec![paths(&cfg.unwrap())];
+                        // A host process that passes the text of the file to libznn gets the same.
+                        if source.len() == 1
+                            && source[0].starts_with("--config")
+                            && extra.is_empty()
+                        {
+                            let mut cfg = config_from_json(file.to_string().as_bytes()).unwrap();
+                            cfg.normalize();
+                            got.push(paths(&cfg));
+                        }
+                        let want = &outcomes[expected.next().unwrap().parse::<usize>().unwrap()];
+                        if got.iter().any(|got| got != want) {
+                            wrong.push(format!("{args:?} {file}\n  rust: {got:?}\n  go:   {want}"));
+                        }
+                        count += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(expected.next(), None);
+        assert!(
+            wrong.is_empty(),
+            "{} of {count} cases differ:\n{}",
+            wrong.len(),
+            wrong[..wrong.len().min(8)].join("\n")
+        );
+    }
+
+    /// Config files together with flags, against the real go-zenon-v1 (`tools/go-v1-config/run.sh`):
+    /// the settings, or the error of the file, of the flags, or of what both give.
+    #[test]
+    fn startup_settings_match_go_v1() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/go_v1_startup_settings.json"
+        ))
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 140);
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
+        let file = dir.path().join("config.json");
+        let mut wrong = Vec::new();
+        for case in cases {
+            match case["file"].as_str() {
+                Some(text) => fs::write(&file, text).unwrap(),
+                None => drop(fs::remove_file(&file)),
+            }
+            let mut args = vec![format!("--data={}", dir.path().display())];
+            let flags = case["args"].as_array().unwrap().iter();
+            args.extend(flags.map(|flag| flag.as_str().unwrap().to_owned()));
+            let flags = parse_root_flags(args.iter().map(String::as_str)).unwrap();
+            let got = match load_config(&flags) {
+                Err(err) => err.to_string(),
+                Ok(Config {
+                    name,
+                    log_level,
+                    plasma_profile,
+                    rpc,
+                    net,
+                    ..
+                }) => {
+                    let (http_host, ws_host) = (rpc.http_listen_host(), rpc.ws_listen_host());
+                    format!(
+                        "{name}|{log_level}|{plasma_profile}|{}|{http_host}|{ws_host}|{}|{}|{}|{}|{}|{}|{}",
+                        net.listen_host,
+                        rpc.enable_http,
+                        rpc.enable_ws,
+                        net.listen_port,
+                        rpc.http_port,
+                        rpc.ws_port,
+                        net.max_peers,
+                        net.max_pending_peers,
+                    )
+                }
+            };
+            let want = case.get("is").or(case.get("error")).unwrap();
+            if got != *want {
+                wrong.push(format!("{case}\n  rust: {got}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn default_wallet_directory_follows_the_data_directory() {
+        let wallet = |file: &str, args: &[&str]| {
+            let mut cfg = effective_config(file, args).unwrap();
+            cfg.normalize();
+            cfg.wallet_path
+        };
+        let clean = go_filepath_clean;
+        assert_eq!(wallet(r#"{"DataPath": "/a/"}"#, &[]), clean("/a/wallet"));
+        let default = r#"{"DataPath": "/a", "WalletPath": "/a/./wallet"}"#;
+        assert_eq!(wallet(default, &[]), clean("/a/wallet"));
+        assert_eq!(wallet(default, &["--data=/b"]), clean("/b/wallet"));
+        assert_eq!(wallet(default, &["--data=/b", "--wallet=/w"]), clean("/w"));
+        let elsewhere = r#"{"DataPath": "/a", "WalletPath": "/keys"}"#;
+        assert_eq!(wallet(elsewhere, &["--data=/b"]), clean("/keys"));
+    }
+
+    /// As in go-zenon-v1 (`applyExplicitFlags`), a path flag also counts when it is empty.
+    #[test]
+    fn empty_path_flags_choose_the_defaults() {
+        let file = r#"{"DataPath": "/a", "WalletPath": "/keys", "GenesisFile": "/genesis.json"}"#;
+        let paths = |args: &[&str]| {
+            let cfg = effective_config(file, args).unwrap();
+            [cfg.data_path, cfg.wallet_path, cfg.genesis_file]
+        };
+        let clean = go_filepath_clean;
+        let default = default_node_config().data_path;
+        let (keys, genesis) = (clean("/keys"), clean("/genesis.json"));
+        assert_eq!(paths(&["--wallet="])[1], clean("/a/wallet"));
+        assert_eq!(paths(&["--genesis="])[2], "");
+        assert_eq!(paths(&["--data="]), [default.clone(), keys, genesis]);
+        let [_, wallet, _] = paths(&["--data=", "--wallet="]);
+        assert_eq!(wallet, clean(&format!("{default}/wallet")));
     }
 }

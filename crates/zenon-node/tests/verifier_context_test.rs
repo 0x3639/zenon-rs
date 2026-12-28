@@ -447,8 +447,10 @@ fn test_account_block_verifier_embedded_sequencer_rejects_out_of_order_without_r
     z.stop_panic();
 }
 
+/// A node without a frontier store can't tell anything about the block (go-zenon-v1
+/// `getAccountBlockContext`).
 #[test]
-fn test_account_block_verifier_nil_frontier_store_returns_ma_missing() {
+fn test_account_block_verifier_nil_frontier_store_is_an_internal_error() {
     let z = new_mock_zenon();
     let dir = ScratchDir::new("zenon-verifier-closed").unwrap();
     let nil_chain = closed_chain(&*z, &dir);
@@ -465,17 +467,15 @@ fn test_account_block_verifier_nil_frontier_store_returns_ma_missing() {
         },
         ..AccountBlock::default()
     };
-    assert_eq!(
-        v.account_block(&block).unwrap_err(),
-        VerifierError::AbMaMissing
-    );
+    let missing = || VerifierError::internal("frontier momentum store missing");
+    assert_eq!(v.account_block(&block).unwrap_err(), missing());
     assert_eq!(
         v.account_block_transaction(&AccountBlockTransaction {
             block,
             changes: None,
         })
         .unwrap_err(),
-        VerifierError::AbMaMissing
+        missing()
     );
 
     z.stop_panic();

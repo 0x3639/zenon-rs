@@ -53,7 +53,7 @@ Create `<DataPath>/config.json`:
 ```
 
 :::info Secret Redaction
-`Producer.Password` is wrapped in `zenon_node::node::Secret`, which automatically prints `[redacted]` in startup config banners, debug logs, and serialized diagnostics.
+`Producer.Password` is wrapped in `zenon_node::node::Secret`, which prints `[redacted]` in the log. Protect the file itself with `chmod 600`: `znnd` warns at the start when others than its owner can access it.
 :::
 
 ## 3. Launch & Verify Production
@@ -73,4 +73,4 @@ curl -s http://127.0.0.1:35997 \
 ## Quorum & Spork Safety
 
 - **Peer Quorum (`MinPeers`):** If connected peers drop below `Net.MinPeers` (default `8` on mainnet), sync state transitions to `NotEnoughPeers` and Pillar momentum production pauses until peer quorum recovers. (`Net.MinConnectedPeers`, default `16`, controls outbound peer dialing targets.)
-- **Unknown Spork Fail-Closed Halt:** If an unimplemented spork is activated on-chain, `zenon-rs` refuses to commit or produce blocks at `enforcementHeight` (rolling back any tentative `enforcementHeight` momentum and halting at `enforcementHeight - 1`), matching `go-zenon`'s emergency halt behavior identically.
+- **Unknown Spork Fail-Closed Halt:** If an unimplemented spork is activated on-chain, `zenon-rs` refuses to commit or produce blocks at `enforcementHeight` (rolling back any tentative `enforcementHeight` momentum and halting at `enforcementHeight - 1`). As with `go-zenon-v1`, the node then stops and `znnd` ends with exit code `2`: install a version that knows the spork before you start it again.

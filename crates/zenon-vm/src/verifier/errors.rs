@@ -73,8 +73,8 @@ define_error! {
             "account-block momentum-acknowledged points to invalid momentum for auto-generated blocks",
         AbMaMissing => "account-block momentum-acknowledged points to missing momentum",
         AbMaMustNotBeZero => "account-block momentum-acknowledged missing",
-        AbMaStale(detail: String) =>
-            "account-block momentum-acknowledged predates a spork enforced at the frontier momentum - {detail}",
+        AbMaStale =>
+            "account-block momentum-acknowledged predates a spork enforced at the frontier momentum",
         AbFromBlockHashMissing => "account-block from-block-hash is not provided",
         AbFromBlockHashMustBeZero => "account-block from-block-hash must be zero",
         AbFromBlockMissing => "account-block from-block doesn't exist",
@@ -85,7 +85,8 @@ define_error! {
             "account-block failed to pass sequencer checks. Not next in line to receive",
         AbDataMustBeEmpty => "account-block data must be empty on receive blocks",
 
-        // === Momentum validation verdicts (24) ===
+        // === Momentum validation verdicts (25) ===
+        MMissing => "missing momentum",
         MVersionMissing => "momentum version is missing",
         MVersionInvalid => "momentum version is invalid",
         MChainIdentifierMissing => "momentum chain-identifier is missing",
@@ -106,18 +107,25 @@ define_error! {
         MProducerInvalid => "momentum producer is invalid",
         MPreviousMissing => "momentum previous momentum is missing",
         MMinimumValueInvalid => "momentum minimum value is invalid",
-        MStaleAcknowledgement { header: String, detail: String } =>
-            "momentum content has an account-block whose momentum-acknowledged predates a spork enforced at the parent momentum - account-block {header}: {detail}",
-        MContractBlocksTooMany { count: u64, max: u64 } =>
-            "exceeded maximum allowed contract account blocks in momentum: {count} exceeds {max}",
+        MStaleAcknowledgement =>
+            "momentum content has an account-block whose momentum-acknowledged predates a spork enforced at the parent momentum",
+        /// The same verdict for an account-block that acknowledges a momentum the chain does not
+        /// have (`"%w: %w", ErrMStaleAcknowledgement, ErrABMAMissing`).
+        MStaleAcknowledgementMissing =>
+            "momentum content has an account-block whose momentum-acknowledged predates a spork enforced at the parent momentum: account-block momentum-acknowledged points to missing momentum",
+        MContractBlocksTooMany => "exceeded maximum allowed contract account blocks in momentum",
         MBlockPriceTooSmall => "block price is too small",
         MFusionPriceMismatch { have: u64, want: u64 } =>
-            "mismatch in momentum fusion price: have {have}, want {want}",
+            "have {have}, want {want}: mismatch in momentum fusion price",
         MWorkPriceMismatch { have: u64, want: u64 } =>
-            "mismatch in momentum work price: have {have}, want {want}",
+            "have {have}, want {want}: mismatch in momentum work price",
 
-        /// Non-verdict error (e.g., mismatched prefetched account-block list, gap in previous,
-        /// missing momentum). Mirrors Go `errors.Errorf(...)`; `is_validation_error() == false`.
+        /// Failure on served body bytes that no hash of the momentum covers
+        /// (go-zenon-v1 `vmerr.UncommittedBodyError`). Reads like its cause.
+        UncommittedBody(err: Box<VerifierError>) => "{err}",
+
+        /// Non-verdict error (e.g., mismatched prefetched account-block list).
+        /// Mirrors Go `errors.Errorf(...)`; `is_validation_error() == false`.
         Other(msg: String) => "{msg}",
     }
 }
@@ -138,7 +146,26 @@ impl VerifierError {
     pub fn is_internal(&self) -> bool {
         match self {
             Self::Internal(_) | Self::InternalSentinel => true,
-            Self::DescendantVerify(inner) => inner.is_internal(),
+            Self::DescendantVerify(inner) | Self::UncommittedBody(inner) => inner.is_internal(),
+            _ => false,
+        }
+    }
+
+    /// Blames `err` on served bytes the momentum does not commit to. An internal error says
+    /// nothing about the served bytes and is returned unchanged.
+    pub fn uncommitted_body(err: VerifierError) -> Self {
+        if err.is_internal() || err.is_uncommitted_body() {
+            return err;
+        }
+        Self::UncommittedBody(Box::new(err))
+    }
+
+    /// Returns `true` if this error is or wraps [`VerifierError::UncommittedBody`]
+    /// (go-zenon-v1 `vmerr.IsBodyDeliveryError`).
+    pub fn is_uncommitted_body(&self) -> bool {
+        match self {
+            Self::UncommittedBody(_) => true,
+            Self::DescendantVerify(inner) => inner.is_uncommitted_body(),
             _ => false,
         }
     }
@@ -149,13 +176,16 @@ impl VerifierError {
         matches!(self, Self::AbDescendantVerify | Self::DescendantVerify(_))
     }
 
-    /// Returns `true` if this error is one of the 73 validation verdicts rejecting an
+    /// Returns `true` if this error is one of the 74 validation verdicts rejecting an
     /// account-block or momentum on its merits (`verifier.IsValidationError`).
     ///
     /// Exhaustive match (no wildcard) guarantees every new variant is explicitly classified.
     pub fn is_validation_error(&self) -> bool {
         match self {
             Self::Internal(_) | Self::InternalSentinel | Self::Other(_) => false,
+            Self::UncommittedBody(inner) => inner.is_validation_error(),
+            // A failure of this node says nothing about the block, whatever it is wrapped in.
+            Self::DescendantVerify(inner) => !inner.is_internal(),
 
             Self::AbVersionMissing
             | Self::AbVersionInvalid
@@ -190,7 +220,6 @@ impl VerifierError {
             | Self::AbPowInvalid
             | Self::AbDescendantMustBeZero
             | Self::AbDescendantVerify
-            | Self::DescendantVerify(_)
             | Self::AbPlasmaMustBeZero
             | Self::AbPreviousMissing
             | Self::AbMaGap
@@ -198,7 +227,7 @@ impl VerifierError {
             | Self::AbMaInvalidForAutoGenerated
             | Self::AbMaMissing
             | Self::AbMaMustNotBeZero
-            | Self::AbMaStale(_)
+            | Self::AbMaStale
             | Self::AbFromBlockHashMissing
             | Self::AbFromBlockHashMustBeZero
             | Self::AbFromBlockMissing
@@ -207,6 +236,7 @@ impl VerifierError {
             | Self::AbSequencerNothing
             | Self::AbSequencerNotNext
             | Self::AbDataMustBeEmpty
+            | Self::MMissing
             | Self::MVersionMissing
             | Self::MVersionInvalid
             | Self::MChainIdentifierMissing
@@ -226,8 +256,9 @@ impl VerifierError {
             | Self::MProducerInvalid
             | Self::MPreviousMissing
             | Self::MMinimumValueInvalid
-            | Self::MStaleAcknowledgement { .. }
-            | Self::MContractBlocksTooMany { .. }
+            | Self::MStaleAcknowledgement
+            | Self::MStaleAcknowledgementMissing
+            | Self::MContractBlocksTooMany
             | Self::MBlockPriceTooSmall
             | Self::MFusionPriceMismatch { .. }
             | Self::MWorkPriceMismatch { .. } => true,
@@ -253,13 +284,19 @@ pub fn descendant_verify_error(err: VerifierError) -> VerifierError {
     VerifierError::descendant_verify(err)
 }
 
+/// Free function matching go-zenon-v1 `vmerr.UncommittedBodyError`.
+#[inline]
+pub fn uncommitted_body_error(err: VerifierError) -> VerifierError {
+    VerifierError::uncommitted_body(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// 1:1 port of Go `verifier/errors_test.go::TestIsValidationError` + verdict count check.
     #[test]
-    fn all_73_verdicts_are_validation_errors() {
+    fn all_74_verdicts_are_validation_errors() {
         let verdicts = [
             VerifierError::AbVersionMissing,
             VerifierError::AbVersionInvalid,
@@ -304,7 +341,7 @@ mod tests {
             VerifierError::AbMaInvalidForAutoGenerated,
             VerifierError::AbMaMissing,
             VerifierError::AbMaMustNotBeZero,
-            VerifierError::AbMaStale("stale".into()),
+            VerifierError::AbMaStale,
             VerifierError::AbFromBlockHashMissing,
             VerifierError::AbFromBlockHashMustBeZero,
             VerifierError::AbFromBlockMissing,
@@ -313,6 +350,7 @@ mod tests {
             VerifierError::AbSequencerNothing,
             VerifierError::AbSequencerNotNext,
             VerifierError::AbDataMustBeEmpty,
+            VerifierError::MMissing,
             VerifierError::MVersionMissing,
             VerifierError::MVersionInvalid,
             VerifierError::MChainIdentifierMissing,
@@ -335,16 +373,13 @@ mod tests {
             VerifierError::MProducerInvalid,
             VerifierError::MPreviousMissing,
             VerifierError::MMinimumValueInvalid,
-            VerifierError::MStaleAcknowledgement {
-                header: "h".into(),
-                detail: "d".into(),
-            },
-            VerifierError::MContractBlocksTooMany { count: 3, max: 2 },
+            VerifierError::MStaleAcknowledgement,
+            VerifierError::MContractBlocksTooMany,
             VerifierError::MBlockPriceTooSmall,
             VerifierError::MFusionPriceMismatch { have: 1, want: 2 },
             VerifierError::MWorkPriceMismatch { have: 1, want: 2 },
         ];
-        assert_eq!(verdicts.len(), 73);
+        assert_eq!(verdicts.len(), 74);
         for v in &verdicts {
             assert!(is_validation_error(v), "verdict not recognised: {v}");
             assert!(!v.is_internal(), "verdict marked internal: {v}");
@@ -352,7 +387,7 @@ mod tests {
 
         // Dynamic plasma verdicts (issue #299)
         for v in [
-            VerifierError::MContractBlocksTooMany { count: 3, max: 2 },
+            VerifierError::MContractBlocksTooMany,
             VerifierError::MBlockPriceTooSmall,
             VerifierError::MFusionPriceMismatch { have: 1, want: 2 },
             VerifierError::MWorkPriceMismatch { have: 1, want: 2 },
@@ -366,16 +401,84 @@ mod tests {
         )));
     }
 
+    /// What go-zenon-v1 prints where it adds something to a sentinel, or leaves it bare.
+    #[test]
+    fn verdict_texts_match_go_zenon_v1() {
+        let stale = "momentum content has an account-block whose momentum-acknowledged predates a \
+                     spork enforced at the parent momentum";
+        let missing = "account-block momentum-acknowledged points to missing momentum";
+        for (err, text) in [
+            (
+                VerifierError::AbMaStale,
+                "account-block momentum-acknowledged predates a spork enforced at the frontier \
+                 momentum",
+            ),
+            (VerifierError::AbMaMissing, missing),
+            (VerifierError::MStaleAcknowledgement, stale),
+            (
+                VerifierError::MStaleAcknowledgementMissing,
+                &format!("{stale}: {missing}"),
+            ),
+            (
+                VerifierError::MContractBlocksTooMany,
+                "exceeded maximum allowed contract account blocks in momentum",
+            ),
+            (VerifierError::MMissing, "missing momentum"),
+            (
+                VerifierError::MFusionPriceMismatch { have: 1, want: 2 },
+                "have 1, want 2: mismatch in momentum fusion price",
+            ),
+            (
+                VerifierError::MWorkPriceMismatch { have: 1, want: 2 },
+                "have 1, want 2: mismatch in momentum work price",
+            ),
+        ] {
+            assert_eq!(err.to_string(), text);
+            assert!(is_validation_error(&err) && !err.is_uncommitted_body());
+        }
+    }
+
     /// 1:1 port of Go `verifier/errors_test.go::TestDescendantVerifyErrorKeepsItsCause`.
     #[test]
     fn descendant_verify_error_keeps_its_cause() {
         let wrapped = descendant_verify_error(internal_error("store"));
         assert!(wrapped.is_descendant_verify());
         assert!(wrapped.is_internal());
+        assert!(!is_validation_error(&wrapped));
+        let in_a_body = VerifierError::UncommittedBody(Box::new(wrapped));
+        assert!(!is_validation_error(&in_a_body));
 
         let sig_wrapped = descendant_verify_error(VerifierError::AbSignatureInvalid);
         assert!(is_validation_error(&sig_wrapped));
         assert!(sig_wrapped.is_descendant_verify());
         assert!(!sig_wrapped.is_internal());
+    }
+
+    /// go-zenon-v1 `vmerr.UncommittedBodyError`: reads like its cause, wraps once, and never marks
+    /// an internal error.
+    #[test]
+    fn uncommitted_body_error_keeps_its_cause() {
+        let verdict = uncommitted_body_error(VerifierError::MContentTooBig);
+        assert!(verdict.is_uncommitted_body() && is_validation_error(&verdict));
+        assert_eq!(
+            verdict.to_string(),
+            VerifierError::MContentTooBig.to_string()
+        );
+        assert_eq!(uncommitted_body_error(verdict.clone()), verdict);
+
+        let mismatch = uncommitted_body_error(VerifierError::Other("content".into()));
+        assert!(mismatch.is_uncommitted_body() && !is_validation_error(&mismatch));
+
+        let descendant = descendant_verify_error(mismatch);
+        assert!(descendant.is_uncommitted_body() && is_validation_error(&descendant));
+        assert_eq!(uncommitted_body_error(descendant.clone()), descendant);
+
+        for err in [
+            internal_error("store"),
+            descendant_verify_error(internal_error("store")),
+        ] {
+            assert!(!err.is_uncommitted_body());
+            assert_eq!(uncommitted_body_error(err.clone()), err);
+        }
     }
 }

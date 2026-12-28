@@ -388,9 +388,9 @@ FAULTS: List[Fault] = [
     Fault(
         "plasma-zero-accepted", "plasma", "accepts a user account block with zero plasma (vm::check_plasma)",
         VM,
-        "    if block.total_plasma < block.base_plasma {\n"
+        "    if total_plasma < base_plasma {\n"
         "        return Err(VmError::NotEnoughTotalPlasma.into());",
-        "    if block.total_plasma < block.base_plasma && !@@ARMED_TRUE@@ {\n"
+        "    if total_plasma < base_plasma && !@@ARMED_TRUE@@ {\n"
         "        return Err(VmError::NotEnoughTotalPlasma.into());",
         *BL, "plasma_model_matches_node",
         BendDiff("zero-plasma",
@@ -695,11 +695,14 @@ FAULTS: List[Fault] = [
         "splits an atomic contract-receive batch at a non-boundary block (AccountPool)",
         "crates/zenon-chain/src/account_pool.rs",
         "        if !is_batch_boundary {",
-        "        if !is_batch_boundary && !@@ARMED_TRUE@@ {",
+        "        let splits_batch = Self::lookup_account_manager_locked(state, address).is_some_and(|mgr| {\n"
+        "            mgr.blocks.get(&previous.height).is_some_and(|block| block.identifier() == previous)\n"
+        "        });\n"
+        "        if !is_batch_boundary && !(splits_batch && @@ARMED_TRUE@@) {",
         "zenon-chain", "bend_pool_recency", "bend_pool_recency_pool_replacement_batch_and_force_add_parity",
         Failure(
-            'assertion `left == right` failed: QPool mismatch at scenario #20: stable_h=2 stable_bal=99 acts=[',
-            '  left: "pool h 2 bal 99 spend 0 cnt 0 batches 0"\n right: "pool h 5 bal 36 spend 63 cnt 3 batches 2"',
+            'assertion `left == right` failed: QPool mismatch at scenario #17: stable_h=0 stable_bal=44 acts=[',
+            '  left: "pool h 0 bal 44 spend 0 cnt 0 batches 0 inserts ok failed refused"\n right: "pool h 2 bal 7 spend 37 cnt 2 batches 1 inserts ok refused refused"',
         ),
     ),
     Fault(
@@ -822,15 +825,17 @@ FAULTS: List[Fault] = [
     ),
     Fault(
         "request-budget-reserve-keeps-tokens", "sync_reorg",
-        "reserving past the request budget records the deficit but never spends the tokens (RequestBudget)",
+        "a charge that goes into debt is let through but never deducted (RequestBudget)",
         "crates/zenon-protocol/src/request_budget.rs",
-        "        let deficit = n - self.tokens;\n"
-        "        self.tokens -= n;",
-        "        let deficit = n - self.tokens;\n"
-        "        @@ARMED@@",
+        "        self.tokens = after.max(floor) as i64;",
+        "        if after >= 0 {\n"
+        "            self.tokens = after as i64;\n"
+        "        } else {\n"
+        "            @@ARMED@@\n"
+        "        }",
         "zenon-protocol", "bend_sync_reorg", "bend_sync_reorg_s5_request_budget_8x_miss_penalty",
         Failure(
-            'paced reserve must deduct into negative debt, got 7',
+            '[s5_budget] mismatch at query #2\n  query: T.QBudget{8192n, 32768n, 32768n, 1000000000n, [T.BudgetAdmit{0n, 32761n, 0n}, T.BudgetAdmit{0n, 1n, 0n}, T.BudgetMisses{0n, 1n}, T.BudgetAdmit{0n, 1n, 0n}]}\n  rust : budget served:0:7 served:0:6 settled:6 served:0:5\n  bend : budget served:0:7 served:0:6 settled:-1 served:244141:0',
         ),
     ),
 
@@ -860,7 +865,7 @@ FAULTS: List[Fault] = [
         "                }",
         "zenon-protocol", "bend_sync_reorg", "bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig",
         Failure(
-            'panicked at crates/zenon-protocol/tests/bend_sync_reorg.rs:1357:9:\nassertion `left == right` failed\n  left: 2\n right: 1',
+            'assertion `left == right` failed: batch #2: what is left on the chain is not the committed prefix\n  left: 2\n right: 1',
         ),
     ),
 
@@ -881,13 +886,13 @@ FAULTS: List[Fault] = [
     ),
     Fault(
         "rpc-batch-cap-allows-1001", "selector_rpc",
-        "accepts a JSON-RPC batch of 1001 elements (maxBatchRequests + 1) (rpc::server::json)",
-        "crates/zenon-node/src/rpc/server/json.rs",
-        "array_elements(value, MAX_BATCH_REQUESTS).map_err(|()| CodecReadError::BatchTooLarge)?;",
-        "array_elements(value, {\n@@ARMED@@\nMAX_BATCH_REQUESTS + 1\n}).map_err(|()| CodecReadError::BatchTooLarge)?;",
+        "accepts a JSON-RPC batch of 1001 elements (maxBatchRequests + 1) (rpc::server::handler)",
+        "crates/zenon-node/src/rpc/server/handler.rs",
+        "let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS) else {",
+        "let limit = {\n@@ARMED@@\nMAX_BATCH_REQUESTS + 1\n};\nlet Ok(elements) = array_elements(batch, limit) else {",
         "zenon-node", "bend_selector_rpc", "bend_selector_rpc_r1_batch_item_cap_and_empty_batch",
         Failure(
-            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:534:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,ok:2,ok:3,',
+            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:565:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,ok:2,ok:3,',
             'ok:1000,ok:1001 exec 1001"\n right: "rpc reject_too_large"',
         ),
     ),
@@ -895,14 +900,13 @@ FAULTS: List[Fault] = [
         "rpc-response-budget-uses-ge", "selector_rpc",
         "overflows the batch response budget at exactly maxBatchResponseBytes instead of strictly above (rpc::server::handler)",
         "crates/zenon-node/src/rpc/server/handler.rs",
-        "            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed) {",
-        "            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed)\n"
-        "                || (response_bytes == self.max_batch_response_bytes.load(Ordering::Relaxed)\n"
-        "                    && @@ARMED_TRUE@@)\n"
-        "            {",
+        "                    if size <= self.limits.batch_response_bytes {",
+        "                    if size < self.limits.batch_response_bytes\n"
+        "                        || (size == self.limits.batch_response_bytes && !@@ARMED_TRUE@@)\n"
+        "                    {",
         "zenon-node", "bend_selector_rpc", "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow",
         Failure(
-            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:593:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,ok:2 exec 3"\n right: "rpc answers ok:1,ok:2 exec 4"',
+            'panicked at crates/zenon-node/tests/bend_selector_rpc.rs:628:5:\nassertion `left == right` failed\n  left: "rpc answers ok:1,err:2:-32003 exec 3"\n right: "rpc answers ok:1,ok:2 exec 4"',
         ),
     ),
 ]

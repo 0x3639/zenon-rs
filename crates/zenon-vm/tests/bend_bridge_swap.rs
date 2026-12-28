@@ -1966,7 +1966,7 @@ fn bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity() {
         now: u64,
     }
 
-    let ur_cases = vec![
+    let ur_cases = [
         // 1. Fresh owned unwrap, now = reg_h + cur_delay - 1 -> err_delay.
         UnwrapRedeemCase {
             pre_existing: vec![],
@@ -1982,6 +1982,7 @@ fn bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity() {
             now: 104,
         },
         // 2. Fresh owned unwrap, exact now == reg_h + cur_delay, redeemable flipped false -> r1 ok (mint), r2 err_already!
+        //    Only before DynamicPlasmaSpork: afterwards both attempts are refused (go-zenon-v1 #154).
         UnwrapRedeemCase {
             pre_existing: vec![],
             tx: 1,
@@ -2081,7 +2082,7 @@ fn bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity() {
         },
     ];
 
-    for c in ur_cases {
+    for (c, dynamic_plasma) in ur_cases.iter().flat_map(|c| [(c, false), (c, true)]) {
         let bend_store: Vec<String> = c
             .pre_existing
             .iter()
@@ -2097,7 +2098,7 @@ fn bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity() {
                 )
             })
             .collect();
-        bend_queries.push(format!(
+        let bend_query = format!(
             "T.QUnwrapRedeem{{[{}], {}n, {}n, {}n, {}n, {}, {}n, {}n, {}, {}n}}",
             bend_store.join(", "),
             c.tx,
@@ -2109,15 +2110,20 @@ fn bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity() {
             c.cur_delay,
             bend_bool(c.owned),
             c.now,
-        ));
+        );
 
         let zts = if c.owned {
             owned_zts()
         } else {
             ZNN_TOKEN_STANDARD
         };
-        let (mut ctx, m_store) =
-            make_ctx(BRIDGE_CONTRACT, c.reg_h, 1_000, true, Arc::clone(&params));
+        let (mut ctx, m_store) = make_ctx(
+            BRIDGE_CONTRACT,
+            c.reg_h,
+            1_000,
+            dynamic_plasma,
+            Arc::clone(&params),
+        );
         sec_ok.seed_ctx(&mut ctx, &tss_comp, &tss_decomp, 5);
         ctx.set_balance(zts, U256::from_u64(c.bridge_bal)).unwrap();
 
@@ -2257,6 +2263,9 @@ fn bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity() {
                     }
                 }
                 Err(e) if e.is_vm_error(VmError::InvalidRedeemPeriod) => "err_delay".to_string(),
+                Err(e) if e.is_vm_error(VmError::TokenNotRedeemable) => {
+                    "err_not_redeemable".to_string()
+                }
                 Err(e) if e.is_vm_error(VmError::InsufficientBalance) => "err_funds".to_string(),
                 Ok(desc) => {
                     assert_eq!(desc.len(), 1);
@@ -2283,7 +2292,17 @@ fn bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity() {
 
         let r1 = run_redeem(&mut ctx);
         let r2 = run_redeem(&mut ctx);
-        rust_lines.push(format!("ur reg {reg_str} r1 {r1} r2 {r2}"));
+        let rust_line = format!("ur reg {reg_str} r1 {r1} r2 {r2}");
+        if dynamic_plasma && !c.redeemable_at_redeem {
+            // The model has no spork gate and lets the current pair's `redeemable` flag lapse.
+            assert_eq!(
+                rust_line,
+                "ur reg ok r1 err_not_redeemable r2 err_not_redeemable"
+            );
+            continue;
+        }
+        bend_queries.push(bend_query);
+        rust_lines.push(rust_line);
     }
 
     assert_traces_match("d4_wrap_unwrap_redeem", &bend_queries, &rust_lines);

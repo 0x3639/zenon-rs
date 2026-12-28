@@ -18,8 +18,9 @@ use std::collections::HashSet;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{PlasmaTable, VmError};
 use zenon_abi::definition::{
-    self, DefinitionError, LastEpochUpdate, PillarVote, RewardDeposit, SecurityInfoVariable,
-    TimeChallengeInfo, ABI_COMMON, ABI_TOKEN, MINT_METHOD_NAME, VOTE_NOT_VALID,
+    self, is_community_spork_height_authorized, DefinitionError, LastEpochUpdate, PillarVote,
+    RewardDeposit, SecurityInfoVariable, TimeChallengeInfo, ABI_COMMON, ABI_TOKEN,
+    MINT_METHOD_NAME, VOTE_NOT_VALID,
 };
 use zenon_abi::GoString;
 use zenon_common::logs::targets;
@@ -124,6 +125,26 @@ pub fn check_and_perform_update_epoch(
     Ok(())
 }
 
+/// Returns whether `v` fits an ABI `uint256`, i.e. `0 <= v < 2^256`.
+///
+/// [`I512`] arithmetic only fails past 512 bits, and ABI packing reduces anything else modulo
+/// 2^256, so this must be tested before a value is stored.
+#[must_use]
+pub fn fits_u256(v: &I512) -> bool {
+    !v.is_negative() && v.mag.try_narrow::<4>().is_some()
+}
+
+/// Reverts with `err` when `v` does not fit an ABI `uint256` and DynamicPlasmaSpork is active
+/// (`abi_common.AddUint256` / `SubUint256`, go-zenon-v1 #160).
+///
+/// Before the spork the value is left alone and wraps modulo 2^256 when it is packed.
+pub fn check_u256_after_spork(ctx: &EmbeddedVmCtx<'_>, v: &I512, err: VmError) -> ExecResult<()> {
+    if !fits_u256(v) && ctx.is_dynamic_plasma_spork_enforced()? {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 /// Credits `reward` to both the live `RewardDeposit` and the little-endian-keyed
 /// `RewardDepositHistory` entry for `epoch` (`common.addReward`).
 pub fn add_reward(
@@ -133,29 +154,26 @@ pub fn add_reward(
 ) -> ExecResult<()> {
     let mut deposit = definition::get_reward_deposit(&ctx.storage(), &reward.address)
         .map_err(ExecError::from_dwe_def)?;
-    deposit.znn = deposit
-        .znn
-        .checked_add(reward.znn)
-        .ok_or_else(|| ExecError::vm_panic("reward deposit znn overflow"))?;
-    deposit.qsr = deposit
-        .qsr
-        .checked_add(reward.qsr)
-        .ok_or_else(|| ExecError::vm_panic("reward deposit qsr overflow"))?;
-    deposit
-        .save(&mut ctx.storage_mut())
-        .map_err(ExecError::from_dwe_def)?;
-
     let mut his_deposit =
         definition::get_reward_deposit_history(&ctx.storage(), epoch, &reward.address)
             .map_err(ExecError::from_dwe_def)?;
-    his_deposit.znn = his_deposit
-        .znn
-        .checked_add(reward.znn)
-        .ok_or_else(|| ExecError::vm_panic("reward deposit history znn overflow"))?;
-    his_deposit.qsr = his_deposit
-        .qsr
-        .checked_add(reward.qsr)
-        .ok_or_else(|| ExecError::vm_panic("reward deposit history qsr overflow"))?;
+
+    // Check all four sums before either record is written.
+    for (total, add) in [
+        (&mut deposit.znn, reward.znn),
+        (&mut deposit.qsr, reward.qsr),
+        (&mut his_deposit.znn, reward.znn),
+        (&mut his_deposit.qsr, reward.qsr),
+    ] {
+        *total = total
+            .checked_add(add)
+            .ok_or_else(|| ExecError::vm_panic("reward deposit overflow"))?;
+        check_u256_after_spork(ctx, total, VmError::InvalidTokenOrAmount)?;
+    }
+
+    deposit
+        .save(&mut ctx.storage_mut())
+        .map_err(ExecError::from_dwe_def)?;
     his_deposit
         .save(&mut ctx.storage_mut())
         .map_err(ExecError::from_dwe_def)?;
@@ -340,6 +358,7 @@ impl EmbeddedMethod for DepositQsrMethod {
             .qsr
             .checked_add(send_amt)
             .ok_or_else(|| ExecError::vm_panic("qsr deposit overflow"))?;
+        check_u256_after_spork(ctx, &qsr_deposit.qsr, VmError::InvalidTokenOrAmount)?;
         qsr_deposit
             .save(&mut ctx.storage_mut())
             .map_err(ExecError::from_dwe_def)?;
@@ -460,7 +479,7 @@ pub fn reject_expired_project_vote(ctx: &EmbeddedVmCtx<'_>, id: Hash) -> ExecRes
         Err(DefinitionError::Vm(VmError::DataNonExistent)) => return Ok(()),
         Err(err) => {
             let exec_err = ExecError::from_dwe_def(err);
-            if exec_err.is_fatal_store() {
+            if exec_err.is_local_fault() {
                 return Err(exec_err);
             }
             return Ok(());
@@ -698,16 +717,19 @@ pub fn time_challenge(
         .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
 
     if time_challenge_info.params_hash == params_hash {
-        if time_challenge_info
-            .challenge_start_height
-            .saturating_add(delay)
-            >= momentum.height
-        {
-            return Err(VmError::TimeChallengeNotDue.into());
+        let start = time_challenge_info.challenge_start_height;
+        // The sum used before the spork wraps, so a stored delay near 2^64 lets a challenge pass
+        // at once.
+        let not_due = if ctx.is_dynamic_plasma_spork_enforced()? {
+            momentum.height <= start || momentum.height - start <= delay
         } else {
-            // Challenge satisfied: reset params_hash to zero.
-            time_challenge_info.params_hash = Hash::ZERO;
+            start.wrapping_add(delay) >= momentum.height
+        };
+        if not_due {
+            return Err(VmError::TimeChallengeNotDue.into());
         }
+        // Challenge satisfied: reset params_hash to zero.
+        time_challenge_info.params_hash = Hash::ZERO;
     } else {
         time_challenge_info.params_hash = params_hash;
         time_challenge_info.challenge_start_height = momentum.height;
@@ -717,6 +739,25 @@ pub fn time_challenge(
         .save(&mut ctx.storage_mut())
         .map_err(ExecError::from_dwe_def)?;
     Ok(time_challenge_info)
+}
+
+/// Checks that `sender` may govern sporks and plasma when its block is received (go-zenon-v1
+/// `abi_common.CheckSporkAuthorityReceive`). The spork address of the genesis always may, also if
+/// it is the community spork address, which else needs one of its windows.
+pub fn check_spork_authority(ctx: &EmbeddedVmCtx<'_>, sender: Address) -> ExecResult<()> {
+    let params = ctx.params();
+    if params.spork_address == Some(sender) {
+        return Ok(());
+    }
+    let frontier = ctx
+        .get_frontier_momentum()?
+        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+    if sender == params.community_spork_address
+        && is_community_spork_height_authorized(frontier.height, params)
+    {
+        return Ok(());
+    }
+    Err(VmError::PermissionDenied.into())
 }
 
 /// Returns the contract's security configuration, failing with

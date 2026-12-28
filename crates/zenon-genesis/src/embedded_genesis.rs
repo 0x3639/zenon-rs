@@ -15,15 +15,6 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| {
         .expect("embedded Alphanet genesis JSON must parse cleanly")
 });
 
-/// Returns a reference to the embedded Alphanet [`GenesisConfig`], or `None` if empty.
-pub fn embedded_genesis_opt() -> Option<&'static GenesisConfig> {
-    if EMBEDDED_GENESIS_JSON.is_empty() {
-        None
-    } else {
-        Some(&EMBEDDED_GENESIS)
-    }
-}
-
 /// Returns a reference to the embedded Alphanet [`GenesisConfig`].
 #[inline]
 pub fn embedded_genesis() -> &'static GenesisConfig {

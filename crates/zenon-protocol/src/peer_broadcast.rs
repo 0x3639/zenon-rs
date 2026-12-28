@@ -20,8 +20,8 @@ use crate::peer::Peer;
 /// Bound on the broadcasts waiting for one peer's writer (`maxQueuedBroadcasts`).
 pub const MAX_QUEUED_BROADCASTS: usize = 1024;
 
-/// Bound on the encoded bytes of the broadcasts queued for one peer, counting
-/// the one being written (`maxQueuedBroadcastBytes`).
+/// Bound on the encoded bytes of the broadcasts waiting for one peer's writer
+/// (`BroadcastQueueMaxBytes`).
 pub const MAX_QUEUED_BROADCAST_BYTES: i64 = 16 << 20;
 
 /// One encoded broadcast waiting in a peer's queue (`broadcastMsg`). The
@@ -97,16 +97,21 @@ impl BroadcastQueue {
     }
 
     pub fn enqueue(&self, m: BroadcastMsg) -> EnqueueResult {
+        self.enqueue_below(m, self.size, self.max_bytes)
+    }
+
+    /// Queues `m` if the queue has less than `size` messages, and not more than `max_bytes` with
+    /// it (`enqueueWithLimitsLocked`).
+    fn enqueue_below(&self, m: BroadcastMsg, size: usize, max_bytes: i64) -> EnqueueResult {
         let state = self.state.lock();
         if state.stopped {
             return EnqueueResult::QueueClosed;
         }
-        if self.size == 0 {
+        if self.len() >= size {
             return EnqueueResult::QueueFull;
         }
         let n = m.payload.len() as i64;
-        let cur = self.bytes.load(Ordering::SeqCst);
-        if cur > 0 && cur + n > self.max_bytes {
+        if self.bytes.load(Ordering::SeqCst) + n > max_bytes {
             return EnqueueResult::QueueFull;
         }
         self.bytes.fetch_add(n, Ordering::SeqCst);
@@ -117,6 +122,11 @@ impl BroadcastQueue {
                 EnqueueResult::QueueFull
             }
         }
+    }
+
+    /// Queues `m` if the queue is less than half full (`EnqueueTxBestEffort`).
+    pub(crate) fn enqueue_if_idle(&self, m: BroadcastMsg) -> EnqueueResult {
+        self.enqueue_below(m, self.size / 2, self.max_bytes / 2)
     }
 
     pub fn len(&self) -> usize {
@@ -222,6 +232,7 @@ async fn broadcast_loop(
                 None => return,
             },
         };
+        q.bytes.fetch_sub(m.payload.len() as i64, Ordering::SeqCst);
         if !q.disconnecting.load(Ordering::SeqCst) {
             if let Err(err) = rw.write_msg(m.msg()).await {
                 zdebug!(
@@ -233,7 +244,5 @@ async fn broadcast_loop(
                 );
             }
         }
-        q.bytes
-            .fetch_add(-(m.payload.len() as i64), Ordering::SeqCst);
     }
 }

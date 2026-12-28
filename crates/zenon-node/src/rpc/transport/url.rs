@@ -1,5 +1,6 @@
 //! `http://` / `ws://` endpoint URL parser (scheme, optional userinfo, host or bracketed IPv6
-//! literal, port, path and query) without IDNA tables.
+//! literal, port, path and query) without IDNA tables, and the Go string helpers that the servers
+//! compare hosts and headers with.
 
 use std::fmt;
 

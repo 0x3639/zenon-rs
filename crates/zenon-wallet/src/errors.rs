@@ -1,53 +1,56 @@
-//! Error types and exact error messages matching Go `wallet/errors.go` and `wallet/crypto.go`.
+//! Error types and exact error messages of go-zenon-v1 `internal/wallet` and `internal/crypto`.
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
-
-/// Sentinel message prefix for [`WalletError::KeyFileNotDurable`], matching Go
-/// `wallet.ErrKeyFileNotDurable`.
-pub const ERR_KEY_FILE_NOT_DURABLE_MSG: &str =
-    "key file written, but its directory could not be synced: the rename may not survive a crash";
 
 /// Errors returned by wallet key derivation, keystore, keyfile, and manager operations.
+///
+/// The `wallet: …` and `crypto: …` texts are those of go-zenon-v1 `internal/wallet` and
+/// `internal/crypto`.
 #[derive(Debug)]
 pub enum WalletError {
-    /// Returned when a `KeyFile` declares a crypto version this build does not understand.
+    /// The keyfile has a format version other than 1.
     KeyFileInvalidVersion,
-    /// Returned when a `KeyFile` names a cipher other than `aes-256-gcm`.
+    /// The keyfile names a cipher other than `aes-256-gcm`.
     KeyFileInvalidCipher,
-    /// Returned when a `KeyFile` names a KDF other than `argon2.IDKey`.
+    /// The keyfile names a KDF other than `argon2.IDKey`.
     KeyFileInvalidKdf,
-    /// Returned when a `KeyFile`'s GCM nonce is not 12 bytes.
+    /// The AES-GCM nonce is not 12 bytes.
     KeyFileInvalidNonce,
-    /// Returned by `KeyFile::decrypt` when the cleartext `baseAddress` does not match the
-    /// address derived from the decrypted seed.
+    /// The Argon2id salt is not 16 bytes.
+    KeyFileInvalidSalt,
+    /// The ciphertext is shorter than the authentication tag.
+    KeyFileInvalidCipherData,
+    /// The address in the keyfile is not the one of the key it holds.
     KeyFileAddressMismatch,
-    /// Returned by `KeyFile::write` when the file is already renamed into place at `path`
-    /// but syncing its parent directory failed.
-    KeyFileNotDurable { path: PathBuf, source: io::Error },
     /// Returned by `KeyStore::find_address` when the address is not produced within the search bound.
     AddressNotFound,
-    /// Returned when a `KeyFile` cannot be decrypted with the supplied password.
+    /// The keyfile does not decrypt: wrong password or damaged data.
     WrongPassword,
-    /// Returned by `KeyStore::encrypt` when the store holds no valid BIP-39 entropy.
-    KeyStoreNoEntropy,
-    /// Returned when an operation needs an unlocked `KeyStore` but the store is still locked.
+    /// The entropy is not 16, 20, 24, 28 or 32 bytes.
+    InvalidEntropyLength,
+    /// The `KeyStore` was scrubbed or never filled.
     KeyStoreLocked,
-    /// Returned when no `KeyFile` for the requested path exists in the manager.
-    KeyStoreNotFound,
-    /// Returned when a derivation path is malformed or overflows `u32`.
+    /// Returned when a keyfile is read from or written to an empty path.
+    EmptyKeyFilePath,
+    /// Returned by `Manager::open` after `Manager::stop`.
+    ManagerStopped,
+    /// The derivation path is malformed, or has an index of 2^31 or above.
     InvalidPath,
-    /// Returned when key derivation is attempted from an empty seed.
-    InvalidSeed,
+    /// Returned for an account index that has no hardened child (2^31 and above).
+    IndexRange,
     /// Returned for any attempt at non-hardened derivation, which Ed25519 does not support.
     NoPublicDerivation,
-    /// Returned by `verify_signature` when `pubkey.len() != 32`.
-    BadPublicKeyLength(usize),
-    /// Returned when an invalid Ed25519 private key length is supplied.
-    BadPrivateKeyLength(usize),
-    /// Returned on invalid BIP-39 entropy or mnemonic input.
-    Bip39(String),
+    /// The Ed25519 private key is not 64 bytes.
+    InvalidPrivateKeyLength,
+    /// No mnemonic encodes entropy of this length.
+    InvalidBip39Entropy,
+    /// The mnemonic has not 12, 15, 18, 21 or 24 words.
+    InvalidBip39WordCount,
+    /// The mnemonic has a word that is not in the English list.
+    UnknownBip39Word,
+    /// The checksum in the last word of the mnemonic is wrong.
+    InvalidBip39Checksum,
     /// Returned when Argon2id key derivation fails.
     Argon2(String),
     /// Returned when AES-256-GCM cipher initialization or sealing fails.
@@ -61,45 +64,43 @@ pub enum WalletError {
 impl fmt::Display for WalletError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyFileInvalidVersion => f.write_str("unable to read KeyFile. Invalid version"),
-            Self::KeyFileInvalidCipher => f.write_str("unable to read KeyFile. Invalid cipherName"),
-            Self::KeyFileInvalidKdf => {
-                f.write_str("unable to read KeyFile. Invalid key derivation function (KDF)")
-            }
+            Self::KeyFileInvalidVersion => f.write_str("wallet: unsupported keyfile version"),
+            Self::KeyFileInvalidCipher => f.write_str("wallet: unsupported keyfile cipher"),
+            Self::KeyFileInvalidKdf => f.write_str("wallet: unsupported keyfile KDF"),
             Self::KeyFileInvalidNonce => {
-                f.write_str("unable to read KeyFile. Invalid nonce length")
+                f.write_str("wallet: invalid AES-GCM nonce length (must be 12 bytes)")
             }
+            Self::KeyFileInvalidSalt => {
+                f.write_str("wallet: invalid Argon2id salt length (must be 16 bytes)")
+            }
+            Self::KeyFileInvalidCipherData => f.write_str("wallet: invalid keyfile cipherData"),
             Self::KeyFileAddressMismatch => {
-                f.write_str("unable to open KeyFile. Its base address does not match its key")
-            }
-            Self::KeyFileNotDurable { path, source } => {
-                write!(
-                    f,
-                    "{ERR_KEY_FILE_NOT_DURABLE_MSG}: {}: {source}",
-                    path.display()
-                )
+                f.write_str("wallet: decrypted baseAddress does not match keyfile baseAddress")
             }
             Self::AddressNotFound => {
-                f.write_str("the provided address could not be derived from the key store")
+                f.write_str("wallet: address not found within search index limit")
             }
-            Self::WrongPassword => {
-                f.write_str("the key store could not be decrypted with the provided password")
+            Self::WrongPassword => f.write_str("wallet: keyfile decryption failed"),
+            Self::InvalidEntropyLength => {
+                f.write_str("wallet: entropy must be 16, 20, 24, 28, or 32 bytes")
             }
-            Self::KeyStoreNoEntropy => {
-                f.write_str("the key store holds no valid entropy to encrypt")
+            Self::KeyStoreLocked => f.write_str("wallet: keystore is zeroized or uninitialized"),
+            Self::EmptyKeyFilePath => f.write_str("wallet: empty keyfile path"),
+            Self::ManagerStopped => f.write_str("wallet: manager is stopped"),
+            Self::InvalidPath => f.write_str("crypto: invalid SLIP-0010 derivation path"),
+            Self::IndexRange => f.write_str("crypto: SLIP-0010 child index exceeds 2^31 - 1"),
+            Self::NoPublicDerivation => {
+                f.write_str("crypto: SLIP-0010 ed25519 requires hardened derivation index")
             }
-            Self::KeyStoreLocked => f.write_str("the key store is locked"),
-            Self::KeyStoreNotFound => {
-                f.write_str("the provided key store could not be found in the data directory")
+            Self::InvalidPrivateKeyLength => {
+                f.write_str("crypto: invalid ed25519 private key length")
             }
-            Self::InvalidPath => f.write_str("invalid derivation path"),
-            Self::InvalidSeed => f.write_str("empty derivation seed"),
-            Self::NoPublicDerivation => f.write_str("no public derivation for ed25519"),
-            Self::BadPublicKeyLength(n) => write!(f, "ed25519: bad public key length; length={n}"),
-            Self::BadPrivateKeyLength(n) => {
-                write!(f, "ed25519: bad private key length; length={n}")
+            Self::InvalidBip39Entropy => f.write_str("crypto: invalid BIP-39 entropy length"),
+            Self::InvalidBip39WordCount => {
+                f.write_str("crypto: invalid BIP-39 mnemonic word count")
             }
-            Self::Bip39(msg) => write!(f, "bip39 error: {msg}"),
+            Self::UnknownBip39Word => f.write_str("crypto: unknown BIP-39 English word"),
+            Self::InvalidBip39Checksum => f.write_str("crypto: invalid BIP-39 mnemonic checksum"),
             Self::Argon2(msg) => write!(f, "argon2 error: {msg}"),
             Self::Cipher(msg) => write!(f, "cipher error: {msg}"),
             Self::Io(err) => err.fmt(f),
@@ -111,7 +112,6 @@ impl fmt::Display for WalletError {
 impl std::error::Error for WalletError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::KeyFileNotDurable { source, .. } => Some(source),
             Self::Io(err) => Some(err),
             Self::Json(err) => Some(err),
             _ => None,

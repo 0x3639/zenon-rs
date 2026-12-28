@@ -608,10 +608,12 @@ fn oracle_higher_price_parity() {
             "same" => {
                 let err = res.expect_err(&format!("case {} expected same error", tc.name));
                 assert_eq!(err, DpError::BlockPriceSame);
+                assert_eq!(Some(err.to_string()), tc.error);
             }
             "worse" => {
                 let err = res.expect_err(&format!("case {} expected worse error", tc.name));
                 assert_eq!(err, DpError::BlockPriceWorse);
+                assert_eq!(Some(err.to_string()), tc.error);
             }
             other => panic!("unexpected result tag {other:?} in case {}", tc.name),
         }
@@ -669,10 +671,10 @@ fn oracle_block_base_plasma_parity() {
     // Touch dp::ERR_BLOCK_PRICE_* constants to guarantee exports compile and match display strings.
     assert_eq!(
         dp::ERR_BLOCK_PRICE_WORSE.to_string(),
-        "block price is smaller for current block"
+        "block has a worse price"
     );
     assert_eq!(
         dp::ERR_BLOCK_PRICE_SAME.to_string(),
-        "block price is the same for current block"
+        "block has the same price"
     );
 }

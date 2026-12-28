@@ -13,8 +13,8 @@ use zenon_abi::constants::{
     VOTE_ACCEPTANCE_THRESHOLD,
 };
 use zenon_abi::definition::{
-    self, AcceleratorParam, DefinitionError, Phase, PillarInfo, Project, VotableHash,
-    ABI_ACCELERATOR, ACTIVE_STATUS, CLOSED_STATUS, COMPLETED_STATUS, PAID_STATUS, VOTING_STATUS,
+    self, AcceleratorParam, Phase, PillarInfo, Project, VotableHash, ABI_ACCELERATOR,
+    ACTIVE_STATUS, CLOSED_STATUS, COMPLETED_STATUS, PAID_STATUS, VOTING_STATUS,
 };
 use zenon_abi::GoString;
 use zenon_common::ascii::is_valid_project_url;
@@ -70,18 +70,24 @@ fn check_meta_data_static(param: &AcceleratorParam) -> ExecResult<()> {
     Ok(())
 }
 
+/// The last phase of `project`, if it has any (go-zenon-v1 `accelerator.GetPhase`). One that is
+/// missing rolls the call back, and one that can't be read stops it.
+fn current_phase(ctx: &EmbeddedVmCtx<'_>, project: &Project) -> ExecResult<Option<Phase>> {
+    let Some(&id) = project.phase_ids.last() else {
+        return Ok(None);
+    };
+    definition::get_phase_entry(&ctx.storage(), id)
+        .map(Some)
+        .map_err(ExecError::from_revert_def)
+}
+
 fn check_received_funds(ctx: &EmbeddedVmCtx<'_>, project: &Project) -> ExecResult<bool> {
     let storage = ctx.storage();
     let mut znn_funds = project.znn_funds_needed;
     let mut qsr_funds = project.qsr_funds_needed;
     for &phase_id in &project.phase_ids {
-        let phase = match definition::get_phase_entry(&storage, phase_id) {
-            Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                return Err(ExecError::from_dwe_kv(kv));
-            }
-            Err(_) => continue,
-        };
+        let phase =
+            definition::get_phase_entry(&storage, phase_id).map_err(ExecError::from_revert_def)?;
         // Signed I512 subtraction preserves exact Go behavior when sum > project funds
         // (`docs/NUMERIC_BOUNDS.md` rows #100–#101).
         znn_funds = znn_funds
@@ -101,13 +107,8 @@ fn check_phase_funds(ctx: &EmbeddedVmCtx<'_>, project: &Project) -> ExecResult<(
 
     let mut znn_phase_funds = I512::ZERO;
     for &phase_id in &project.phase_ids {
-        let phase = match definition::get_phase_entry(&storage, phase_id) {
-            Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                return Err(ExecError::from_dwe_kv(kv));
-            }
-            Err(_) => continue,
-        };
+        let phase =
+            definition::get_phase_entry(&storage, phase_id).map_err(ExecError::from_revert_def)?;
         if phase.znn_funds_needed > project.znn_funds_needed {
             return Err(VmError::AcceleratorInvalidFunds.into());
         }
@@ -121,13 +122,8 @@ fn check_phase_funds(ctx: &EmbeddedVmCtx<'_>, project: &Project) -> ExecResult<(
 
     let mut qsr_phase_funds = I512::ZERO;
     for &phase_id in &project.phase_ids {
-        let phase = match definition::get_phase_entry(&storage, phase_id) {
-            Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                return Err(ExecError::from_dwe_kv(kv));
-            }
-            Err(_) => continue,
-        };
+        let phase =
+            definition::get_phase_entry(&storage, phase_id).map_err(ExecError::from_revert_def)?;
         if phase.qsr_funds_needed > project.qsr_funds_needed {
             return Err(VmError::AcceleratorInvalidFunds.into());
         }
@@ -358,13 +354,8 @@ impl EmbeddedMethod for AddPhaseMethod {
             .unpack(&send_block.data)
             .map_err(|e| ExecError::vm_panic(e.to_string()))?;
 
-        let mut project = match definition::get_project_entry(&ctx.storage(), param.id) {
-            Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                return Err(ExecError::from_dwe_kv(kv));
-            }
-            Err(_) => return Err(VmError::DataNonExistent.into()),
-        };
+        let mut project = definition::get_project_entry(&ctx.storage(), param.id)
+            .map_err(ExecError::from_revert_def)?;
         if project.owner != send_block.address {
             return Err(VmError::PermissionDenied.into());
         }
@@ -372,16 +363,8 @@ impl EmbeddedMethod for AddPhaseMethod {
             return Err(VmError::PermissionDenied.into());
         }
 
-        match project.get_current_phase(&ctx.storage()) {
-            Ok(current_phase) => {
-                if current_phase.status != PAID_STATUS {
-                    return Err(VmError::PermissionDenied.into());
-                }
-            }
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                return Err(ExecError::from_dwe_kv(kv));
-            }
-            Err(_) => {}
+        if current_phase(ctx, &project)?.is_some_and(|phase| phase.status != PAID_STATUS) {
+            return Err(VmError::PermissionDenied.into());
         }
 
         let frontier_momentum = ctx
@@ -511,7 +494,7 @@ impl EmbeddedMethod for UpdateEmbeddedAcceleratorMethod {
         is_accelerator_running(ctx)?;
         check_and_perform_update(ctx)?;
 
-        let mut project_list =
+        let project_list =
             definition::get_project_list(&ctx.storage()).map_err(ExecError::from_revert_def)?;
 
         let pillar_list = ctx.get_active_pillars()?;
@@ -527,19 +510,22 @@ impl EmbeddedMethod for UpdateEmbeddedAcceleratorMethod {
         let mut qsr_balance = ctx.get_balance(QSR_TOKEN_STANDARD)?;
 
         // Stable sort oldest current phase first (projects without phases sort at frontier_unix).
-        {
-            let storage = ctx.storage();
-            project_list.sort_by_key(|project| match project.get_current_phase(&storage) {
-                Ok(phase) => phase.creation_timestamp,
-                Err(_) => frontier_unix,
-            });
+        let mut items = Vec::with_capacity(project_list.len());
+        for project in project_list {
+            let phase = current_phase(ctx, &project)?;
+            items.push((project, phase));
         }
+        items.sort_by_key(|(_, phase)| {
+            phase
+                .as_ref()
+                .map_or(frontier_unix, |phase| phase.creation_timestamp)
+        });
 
         let voting_period = ctx.params().accelerator_project_voting_period;
         let max_blocks = ctx.params().max_blocks_per_update;
         let dp_enforced = ctx.is_dynamic_plasma_spork_enforced()?;
 
-        for mut project in project_list {
+        for (mut project, phase) in items {
             if project.status == VOTING_STATUS {
                 if project.creation_timestamp.saturating_add(voting_period) >= frontier_unix {
                     let ok = check_accelerator_votes(ctx, project.id, &electorate)?;
@@ -570,12 +556,8 @@ impl EmbeddedMethod for UpdateEmbeddedAcceleratorMethod {
                         .map_err(ExecError::from_dwe_def)?;
                 }
             } else if project.status == ACTIVE_STATUS {
-                let mut phase = match project.get_current_phase(&ctx.storage()) {
-                    Ok(p) => p,
-                    Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                        return Err(ExecError::from_dwe_kv(kv));
-                    }
-                    Err(_) => continue,
+                let Some(mut phase) = phase else {
+                    continue;
                 };
                 if phase.status == VOTING_STATUS {
                     if check_accelerator_votes(ctx, phase.id, &electorate)?
@@ -583,8 +565,8 @@ impl EmbeddedMethod for UpdateEmbeddedAcceleratorMethod {
                     {
                         match check_phase_funds(ctx, &project) {
                             Ok(()) => {}
-                            Err(err) if err.is_fatal_store() => return Err(err),
-                            Err(_) => continue,
+                            Err(ExecError::Revert(VmError::AcceleratorInvalidFunds)) => continue,
+                            Err(err) => return Err(err),
                         }
                         if phase.znn_funds_needed.is_negative()
                             || phase.qsr_funds_needed.is_negative()
@@ -747,24 +729,13 @@ impl EmbeddedMethod for UpdatePhaseMethod {
             .unpack(&send_block.data)
             .map_err(|e| ExecError::vm_panic(e.to_string()))?;
 
-        let mut project = match definition::get_project_entry(&ctx.storage(), param.id) {
-            Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                return Err(ExecError::from_dwe_kv(kv));
-            }
-            Err(_) => return Err(VmError::DataNonExistent.into()),
-        };
+        let mut project = definition::get_project_entry(&ctx.storage(), param.id)
+            .map_err(ExecError::from_revert_def)?;
         if project.owner != send_block.address {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let phase = match project.get_current_phase(&ctx.storage()) {
-            Ok(p) => p,
-            Err(DefinitionError::Kv(kv)) if kv.is_fatal_io_or_corrupt() => {
-                return Err(ExecError::from_dwe_kv(kv));
-            }
-            Err(_) => return Err(VmError::DataNonExistent.into()),
-        };
+        let phase = current_phase(ctx, &project)?.ok_or(VmError::DataNonExistent)?;
         if phase.status != VOTING_STATUS {
             return Err(VmError::PermissionDenied.into());
         }
@@ -842,6 +813,7 @@ mod tests {
         PillarVote, ABI_COMMON, ANY_PILLAR_TYPE, UPDATE_METHOD_NAME, VOTE_BY_NAME_METHOD_NAME,
         VOTE_BY_PROD_ADDRESS_METHOD_NAME, VOTE_NO, VOTE_YES,
     };
+    use zenon_common::storage::KvWrite;
     use zenon_common::types::{Address, HASH_SIZE};
 
     use super::*;
@@ -1003,6 +975,36 @@ mod tests {
         definition::get_project_entry(&ctx.storage(), project_id)
             .unwrap()
             .status
+    }
+
+    /// What go-zenon-v1 does with the state no call leaves behind: a phase that is missing rolls
+    /// the update back, one that does not decode stops it. That is so for closed projects too.
+    #[test]
+    fn update_does_not_skip_a_phase_it_can_not_read() {
+        let frontier_unix = 2_000_000;
+        for status in [ACTIVE_STATUS, CLOSED_STATUS] {
+            let (mut ctx, _) = new_final_tally_env(frontier_unix, true);
+            let (project_id, phase_id) = (make_project_hash(1), make_project_hash(9));
+            seed_project(&mut ctx, project_id, frontier_unix - 1000, status);
+            let mut project = definition::get_project_entry(&ctx.storage(), project_id).unwrap();
+            project.phase_ids = vec![phase_id];
+            project.save(&mut ctx.storage_mut()).unwrap();
+            assert!(run_accelerator_update(&mut ctx)
+                .unwrap_err()
+                .is_vm_error(VmError::DataNonExistent));
+
+            // The attempt above has set the time of the last update.
+            let (mut ctx, _) = new_final_tally_env(frontier_unix, true);
+            project.save(&mut ctx.storage_mut()).unwrap();
+            seed_phase(&mut ctx, phase_id, project_id, 1, VOTING_STATUS);
+            let key = definition::get_phase_entry(&ctx.storage(), phase_id)
+                .unwrap()
+                .key();
+            ctx.storage_mut().put(&key, b"not a phase").unwrap();
+            assert!(run_accelerator_update(&mut ctx)
+                .unwrap_err()
+                .is_vm_run_panic());
+        }
     }
 
     // === accelerator_electorate_test.go ===

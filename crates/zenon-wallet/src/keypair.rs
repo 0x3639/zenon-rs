@@ -49,7 +49,7 @@ impl KeyPair {
     /// Constructs a [`KeyPair`] from a 64-byte Go-layout Ed25519 private key (`seed || pubkey`).
     pub fn from_private_bytes(private_bytes: &[u8]) -> Result<Self, WalletError> {
         if private_bytes.len() != ED25519_PRIVATE_KEY_SIZE {
-            return Err(WalletError::BadPrivateKeyLength(private_bytes.len()));
+            return Err(WalletError::InvalidPrivateKeyLength);
         }
         let mut seed = [0u8; ED25519_SEED_SIZE];
         seed.copy_from_slice(&private_bytes[..ED25519_SEED_SIZE]);

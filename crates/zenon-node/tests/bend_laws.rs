@@ -41,7 +41,7 @@ use zenon_abi::definition::{
     SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UNDELEGATE_METHOD_NAME, UNLOCK_HTLC_METHOD_NAME,
     UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME, UPDATE_PILLAR_METHOD_NAME,
 };
-use zenon_chain::Genesis as _;
+use zenon_chain::{ChainError, Genesis as _};
 use zenon_common::crypto::hash_bytes as hash_sha3;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::math::{WireInt, I512, U256};
@@ -3094,12 +3094,8 @@ impl PlasmaHarness {
         let params_for_plasma = Arc::clone(&z_params);
         let canonical_fn: CanonicalBasePlasmaFunc = Arc::new(move |chain_opt, block| {
             let ch = chain_opt.ok_or_else(|| VerifierError::Other("chain missing".into()))?;
-            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma)).map_err(
-                |err| match err {
-                    VmExecError::Verifier(v) => v,
-                    other => VerifierError::Other(other.to_string()),
-                },
-            )
+            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma))
+                .map_err(VmExecError::into_verifier_error)
         });
         let ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
             z.chain(),
@@ -3576,7 +3572,20 @@ impl PlasmaHarness {
         };
         let chain = self.z.chain();
         let insert = chain.acquire_insert("bend-plasma-submit");
-        let add_res = chain.add_account_block_transaction(&insert, tx);
+        let forced_tx = tx.clone();
+        let mut add_res = chain.add_account_block_transaction(&insert, tx);
+        if matches!(add_res, Err(ChainError::BlockPriceTooSmall)) {
+            // The model's Submit means "is pending" and leaves the price to Confirm and Tick. A
+            // pending block may be underpriced because the price rose after it came in, but the
+            // pool takes no new one, so put it there the way a momentum does.
+            let block = &forced_tx.block;
+            assert_eq!(block.difficulty, 0);
+            assert!(
+                block.fused_plasma * MIN_RESOURCE_PRICE
+                    < block.base_plasma * self.frontier_prices().0
+            );
+            add_res = chain.force_add_account_block_transaction(&insert, forced_tx);
+        }
         drop(insert);
         if add_res.is_err() {
             self.marks.push('R');
@@ -4121,7 +4130,7 @@ impl RewardsHarness {
         let sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
         let z_dyn = as_zenon(&z);
         let ledger = LedgerApi::new(Arc::clone(&z_dyn));
-        let pillar_api = PillarApi::new(&z_dyn, true);
+        let pillar_api = PillarApi::new(&z_dyn);
         let sentinel_api = SentinelApi::new(&z_dyn);
         let stake_api = StakeApi::new(&z_dyn);
         let payouts = vec![0u64; accounts.len()];

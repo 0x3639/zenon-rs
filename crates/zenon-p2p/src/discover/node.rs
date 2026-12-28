@@ -9,7 +9,9 @@ use k256::ecdsa::{SigningKey, VerifyingKey};
 use k256::EncodedPoint;
 
 use zenon_common::crypto::{keccak256, secp256k1_recover_pubkey};
-use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::encoding::hex::{decode_hex_exact, encode_hex};
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_net::go_split_host_port;
 use zenon_common::rand::WyRand;
 use zenon_common::rlp::{self, RlpError};
 
@@ -92,20 +94,22 @@ impl RlpDecode for NodeId {
     }
 }
 
-/// Converts a hex string (optionally `0x`-prefixed) into a [`NodeId`] (`discover.HexID`).
+/// Parses 128 hex digits, optionally after `0x` or `0X`, into the identity of a point on the
+/// curve (go-zenon-v1 `ParseNodeID`).
 pub fn hex_id(input: &str) -> Result<NodeId, P2pError> {
-    let trimmed = input.strip_prefix("0x").unwrap_or(input);
-    let decoded =
-        decode_hex(trimmed).map_err(|e| P2pError::other(format!("invalid hex NodeID: {e}")))?;
-    if decoded.len() != 64 {
-        return Err(P2pError::other(format!(
-            "wrong length, need 64 hex bytes, got {}",
-            decoded.len()
-        )));
+    let invalid = |why: String| P2pError::other(format!("p2p: invalid node ID: {why}"));
+    let digits = match input.get(..2) {
+        Some("0x" | "0X") if input.len() == 130 => &input[2..],
+        _ => input,
+    };
+    if digits.len() != 128 {
+        let got = digits.len();
+        return Err(invalid(format!("expected 128 hex chars, got {got}")));
     }
-    let mut id = [0u8; 64];
-    id.copy_from_slice(&decoded);
-    Ok(NodeId(id))
+    let id = NodeId(decode_hex_exact(digits).map_err(|e| invalid(e.to_string()))?);
+    id.pubkey()
+        .map_err(|_| invalid("crypto: invalid secp256k1 public key".to_owned()))?;
+    Ok(id)
 }
 
 /// Converts a hex string into a [`NodeId`], panicking if invalid (`discover.MustHexID`).
@@ -254,6 +258,12 @@ impl RlpDecode for Node {
     fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
         let mut payload = rlp::decode_list_payload(buf)?;
         let ip_bytes = rlp::decode_bytes(&mut payload)?;
+        if ip_bytes.is_empty() {
+            return Err(RlpError::InvalidLength {
+                expected: 4,
+                got: 0,
+            });
+        }
         let ip = ip_from_bytes(ip_bytes)?;
         let udp = u16::rlp_decode(&mut payload)?;
         let tcp = u16::rlp_decode(&mut payload)?;
@@ -265,68 +275,138 @@ impl RlpDecode for Node {
     }
 }
 
-/// Parses an `enode://<hex-id>@<ip>:<tcp>[?discport=<udp>]` URL (`discover.ParseNode`).
-pub fn parse_node(rawurl: &str) -> Result<Node, P2pError> {
-    let (scheme, rest) = rawurl
-        .split_once("://")
-        .ok_or_else(|| P2pError::other("invalid URL scheme, want \"enode\""))?;
-    if !scheme.eq_ignore_ascii_case("enode") {
-        return Err(P2pError::other("invalid URL scheme, want \"enode\""));
-    }
-
-    let (user, host_and_query) = rest
-        .split_once('@')
-        .ok_or_else(|| P2pError::other("does not contain node ID"))?;
-
-    let id = hex_id(user).map_err(|e| P2pError::other(format!("invalid node ID ({e})")))?;
-
-    // Strip `#fragment` BEFORE `?query` (matching RFC 3986 / Go `url.Parse`, so
-    // `...:30303#frag?discport=5` treats `?discport=5` as part of the fragment).
-    let without_frag = host_and_query
-        .split_once('#')
-        .map_or(host_and_query, |(before, _)| before);
-
-    let (host_port, query) = match without_frag.split_once('?') {
-        Some((hp, q)) => (hp, Some(q)),
-        None => (without_frag, None),
-    };
-
-    // Strip any path (`/`) after host:port cleanly if present.
-    let host_port = host_port.split('/').next().unwrap_or(host_port);
-
-    let (host, port_str) = split_host_port(host_port)
-        .ok_or_else(|| P2pError::other(format!("invalid host: {host_port}")))?;
-
-    let ip: IpAddr = host
-        .parse()
-        .map_err(|_| P2pError::other("invalid IP address"))?;
-    let ip = normalize_ip(ip);
-
-    let tcp_port = parse_decimal_u16(port_str).ok_or_else(|| P2pError::other("invalid port"))?;
-
-    let mut udp_port = tcp_port;
-    if let Some(q) = query {
-        let q = q.split('#').next().unwrap_or(q);
-        // Match Go `url.Values.Get("discport")`: take the FIRST `discport` occurrence.
-        if let Some(first_val) = q.split('&').filter(|p| !p.is_empty()).find_map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (k == "discport").then_some(v)
-        }) {
-            if !first_val.is_empty() {
-                udp_port = parse_decimal_u16(first_val)
-                    .ok_or_else(|| P2pError::other("invalid discport in query"))?;
-            }
+/// Decodes the `%XX` escapes of a URL component; `None` if one is malformed.
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
         }
+        let mut nibble = || (bytes.next()? as char).to_digit(16);
+        out.push((nibble()? * 16 + nibble()?) as u8);
     }
-
-    Ok(Node::new(id, ip, udp_port, tcp_port))
+    Some(out)
 }
 
-fn parse_decimal_u16(s: &str) -> Option<u16> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+/// Returns the first `discport` of a URL query, if any. A malformed pair spoils the query.
+fn discport(query: &str) -> Result<Option<String>, P2pError> {
+    let invalid = || P2pError::other(format!("invalid query {query:?}"));
+    let mut found = None;
+    for pair in query.split('&') {
+        if pair.contains(';') {
+            return Err(invalid());
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(key).ok_or_else(invalid)?;
+        let value = percent_decode(value).ok_or_else(invalid)?;
+        if key == b"discport" && found.is_none() {
+            found = Some(String::from_utf8_lossy(&value).into_owned());
+        }
     }
-    s.parse::<u16>().ok()
+    Ok(found)
+}
+
+/// Parses an `enode://<hex-id>@<ip>:<tcp>[?discport=<udp>]` URL (go-zenon-v1 `ParseEnode`,
+/// which reads it with `net/url`): a path, a fragment and other query keys are ignored, but
+/// must be well-formed.
+pub fn parse_node(rawurl: &str) -> Result<Node, P2pError> {
+    parse_enode(rawurl).map_err(|e| P2pError::other(format!("p2p: invalid enode URL: {e}")))
+}
+
+fn parse_enode(rawurl: &str) -> Result<Node, P2pError> {
+    let (url, fragment) = rawurl.split_once('#').unwrap_or((rawurl, ""));
+    if url.bytes().any(|b| b.is_ascii_control()) {
+        return Err(P2pError::other("invalid control character in URL"));
+    }
+    let (scheme, rest) = split_scheme(url)
+        .map_err(|why| P2pError::other(format!("parse {}: {why}", go_quote(url))))?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "enode" {
+        let why = format!("invalid scheme {scheme:?} (want \"enode\")");
+        return Err(P2pError::other(why));
+    }
+    // Without `//` there is no host, and no user before it.
+    let rest = rest
+        .strip_prefix("//")
+        .ok_or_else(|| P2pError::other("missing node ID"))?;
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if percent_decode(path).is_none() || percent_decode(fragment).is_none() {
+        return Err(P2pError::other("invalid URL escape"));
+    }
+
+    let (user, host_port) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| P2pError::other("missing node ID"))?;
+    if user.contains(':') {
+        return Err(P2pError::other("unexpected password in userinfo"));
+    }
+    let user = percent_decode(user)
+        .and_then(|user| String::from_utf8(user).ok())
+        .ok_or_else(|| P2pError::other("invalid URL escape"))?;
+    let id = hex_id(&user)?;
+
+    let (host, port) = split_host_port(host_port)
+        .ok_or_else(|| P2pError::other(format!("invalid host:port {host_port:?}")))?;
+    if host.contains("%25") {
+        let host = host.replace("%25", "%");
+        let why = format!("IPv6 zone identifier not allowed in {host:?}");
+        return Err(P2pError::other(why));
+    }
+    let not_an_ip = || P2pError::other(format!("host {host:?} is not a literal IP address"));
+    let ip: IpAddr = host.parse().map_err(|_| not_an_ip())?;
+    if ip.is_ipv4() && host_port.starts_with('[') {
+        return Err(not_an_ip());
+    }
+    let tcp =
+        parse_port(port).map_err(|e| P2pError::other(format!("invalid TCP port {port:?}: {e}")))?;
+    let udp = match discport(query)? {
+        Some(port) if !port.is_empty() => parse_port(&port)
+            .map_err(|e| P2pError::other(format!("invalid discport {port:?}: {e}")))?,
+        _ => tcp,
+    };
+    Ok(Node::new(id, ip, udp, tcp))
+}
+
+/// Splits off the scheme, which is empty if there is none (`getScheme` and the check for a colon in
+/// `parse` of `net/url`).
+fn split_scheme(url: &str) -> Result<(&str, &str), &'static str> {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Ok(("", url));
+    };
+    if scheme.is_empty() {
+        return Err("missing protocol scheme");
+    }
+    if scheme.contains(['/', '?']) {
+        return Ok(("", url));
+    }
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b"+-.".contains(&b);
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) || !scheme.bytes().all(valid) {
+        return Err("first path segment in URL cannot contain colon");
+    }
+    Ok((scheme, rest))
+}
+
+/// `strconv.ParseUint(s, 10, 16)`. Rust's own parser would take a leading `+` too.
+pub(crate) fn parse_port(s: &str) -> Result<u16, String> {
+    let fail = |why| Err(format!("strconv.ParseUint: parsing {}: {why}", go_quote(s)));
+    if s.is_empty() {
+        return fail("invalid syntax");
+    }
+    let mut port = 0u16;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return fail("invalid syntax");
+        }
+        let digit = u16::from(b - b'0');
+        match port.checked_mul(10).and_then(|p| p.checked_add(digit)) {
+            Some(p) => port = p,
+            None => return fail("value out of range"),
+        }
+    }
+    Ok(port)
 }
 
 /// Parses an enode URL, panicking on failure (`discover.MustParseNode`).
@@ -334,17 +414,9 @@ pub fn must_parse_node(rawurl: &str) -> Node {
     parse_node(rawurl).unwrap_or_else(|e| panic!("invalid node URL: {e}"))
 }
 
-fn split_host_port(host_port: &str) -> Option<(&str, &str)> {
-    if let Some(rest) = host_port.strip_prefix('[') {
-        let (host, after) = rest.split_once("]:")?;
-        Some((host, after))
-    } else {
-        let (host, port) = host_port.rsplit_once(':')?;
-        if host.contains(':') {
-            return None;
-        }
-        Some((host, port))
-    }
+/// `net.SplitHostPort`.
+pub(crate) fn split_host_port(host_port: &str) -> Option<(&str, &str)> {
+    go_split_host_port(host_port).ok()
 }
 
 /// Compares the XOR distances `a ^ target` vs `b ^ target` (`discover.distcmp`).
@@ -395,6 +467,7 @@ pub fn hash_at_distance(a: &[u8; 32], n: usize) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use zenon_common::encoding::hex::decode_hex;
     use zenon_common::math::U256;
 
     use super::*;
@@ -536,6 +609,315 @@ mod tests {
         for d in [1, 7, 8, 9, 128, 255, 256] {
             let h = hash_at_distance(&base, d);
             assert_eq!(logdist(&base, &h), d, "distance={d}");
+        }
+    }
+
+    /// go-zenon-v1 `ParseEnode` run on the same strings.
+    #[test]
+    fn parse_node_matches_go_parse_enode() {
+        let id = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\
+                  483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+        let x_is_p = format!(
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f{}",
+            &id[64..]
+        );
+        let fill = |url: &str| {
+            url.replace("OFF_CURVE", &"01".repeat(64))
+                .replace("ZERO", &"00".repeat(64))
+                .replace("X_IS_P", &x_is_p)
+                .replace("ESCAPED", &format!("%37{}", &id[1..]))
+                .replace("UPPER", &id.to_uppercase())
+                .replace("ID", id)
+        };
+        let accepted = [
+            ("enode://ID@192.0.2.10:35995", "enode://ID@192.0.2.10:35995"),
+            (
+                "enode://0xID@192.0.2.10:35995",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://0XID@192.0.2.10:35995",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://UPPER@192.0.2.10:35995",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ESCAPED@192.0.2.10:35995",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            ("ENODE://ID@192.0.2.10:35995", "enode://ID@192.0.2.10:35995"),
+            (
+                "enode://ID@[2001:db8::1]:35995",
+                "enode://ID@[2001:db8::1]:35995",
+            ),
+            (
+                "enode://ID@[2001:db8::1]:35995?discport=30301",
+                "enode://ID@[2001:db8::1]:35995?discport=30301",
+            ),
+            (
+                "enode://ID@[::ffff:192.0.2.1]:35995",
+                "enode://ID@192.0.2.1:35995",
+            ),
+            ("enode://ID@192.0.2.10:65535", "enode://ID@192.0.2.10:65535"),
+            ("enode://ID@192.0.2.10:0", "enode://ID@192.0.2.10:0"),
+            (
+                "enode://ID@192.0.2.10:035995",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=30301",
+                "enode://ID@192.0.2.10:35995?discport=30301",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=30301&discport=30302",
+                "enode://ID@192.0.2.10:35995?discport=30301",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=&discport=30302",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?foo=1",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?foo=1&discport=5",
+                "enode://ID@192.0.2.10:35995?discport=5",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=0",
+                "enode://ID@192.0.2.10:35995?discport=0",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=%33",
+                "enode://ID@192.0.2.10:35995?discport=3",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?disc%70ort=5",
+                "enode://ID@192.0.2.10:35995?discport=5",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?DISCPORT=5",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995/extra",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995/extra?discport=5",
+                "enode://ID@192.0.2.10:35995?discport=5",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995/a%20b",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995#frag",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995#frag?discport=5",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=5#frag",
+                "enode://ID@192.0.2.10:35995?discport=5",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=5#f?g",
+                "enode://ID@192.0.2.10:35995?discport=5",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?&",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?=5",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?discport=5&",
+                "enode://ID@192.0.2.10:35995?discport=5",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995? discport=5",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995#a\nb",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995/a b",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995#a b",
+                "enode://ID@192.0.2.10:35995",
+            ),
+            (
+                "enode://ID@192.0.2.10:35995?a=b c&discport=5",
+                "enode://ID@192.0.2.10:35995?discport=5",
+            ),
+        ];
+        for (url, want) in accepted {
+            let got = parse_node(&fill(url)).map(|n| n.to_string());
+            assert_eq!(got.ok(), Some(fill(want)), "{url:?}");
+        }
+        let rejected = [
+            "enode://0xID00@192.0.2.10:35995",
+            "enode://0x0xID@192.0.2.10:35995",
+            "enode://OFF_CURVE@192.0.2.10:35995",
+            "enode://ZERO@192.0.2.10:35995",
+            "enode://X_IS_P@192.0.2.10:35995",
+            "enode://xID@192.0.2.10:35995",
+            "enode://ID:@192.0.2.10:35995",
+            "enode://ID:secret@192.0.2.10:35995",
+            "enode://@192.0.2.10:35995",
+            "enode://192.0.2.10:35995",
+            "http://ID@192.0.2.10:35995",
+            "enode:ID@192.0.2.10:35995",
+            "enode:///ID@192.0.2.10:35995",
+            " enode://ID@192.0.2.10:35995",
+            "enode://ID@[fe80::1%25eth0]:35995",
+            "enode://ID@[fe80::1%eth0]:35995",
+            "enode://ID@[192.0.2.1]:35995",
+            "enode://ID@2001:db8::1:35995",
+            "enode://ID@[2001:db8::1]",
+            "enode://ID@[]:35995",
+            "enode://ID@seed.zenon.network:35995",
+            "enode://ID@:35995",
+            "enode://ID@192.0.2.10",
+            "enode://ID@192.0.2.10:",
+            "enode://ID@192.0.2.10:65536",
+            "enode://ID@192.0.2.10:+35995",
+            "enode://ID@192.0.2.10:-1",
+            "enode://ID@192.000.002.010:35995",
+            "enode://ID@192.0.2.10:35995:1",
+            "enode://ID@%31%39%32.0.2.10:35995",
+            "enode://ID@192.0.2.10:3599%35",
+            "enode://ID@192.0.2.10:35995?discport=65536",
+            "enode://ID@192.0.2.10:35995?discport=+30301",
+            "enode://ID@192.0.2.10:35995?foo=%zz&discport=5",
+            "enode://ID@192.0.2.10:35995?foo;bar=1&discport=5",
+            "enode://ID@192.0.2.10:35995?discport=5;a=1",
+            "enode://ID@192.0.2.10:35995?discport=5&a;b",
+            "enode://ID@192.0.2.10:35995/%zz",
+            "enode://ID@192.0.2.10:35995#%zz",
+            "enode://ID@192.0.2.10:35995?discport= 5",
+            "enode://ID@192.0.2.10:35995\n",
+            "enode://ID@192.0.2.10:35995?a=\x7f",
+            "enode://ID@192.0.2.10:35995?discport=5?a",
+            "enode://ID@192.0.2.10:35995\t",
+        ];
+        for url in rejected {
+            assert!(parse_node(&fill(url)).is_err(), "{url:?}");
+        }
+    }
+
+    /// The node logs them, so they are those of go-zenon-v1 `ParseEnode` run on the same strings.
+    #[test]
+    fn parse_node_errors_match_go_parse_enode() {
+        let id = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\
+                  483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+        let cases = [
+            ("", r#"invalid scheme "" (want "enode")"#),
+            ("nonsense", r#"invalid scheme "" (want "enode")"#),
+            (
+                "http://ID@192.0.2.10:35995",
+                r#"invalid scheme "http" (want "enode")"#,
+            ),
+            ("enode://192.0.2.10:35995", "missing node ID"),
+            (
+                "enode://abcd@192.0.2.10:35995",
+                "p2p: invalid node ID: expected 128 hex chars, got 4",
+            ),
+            (
+                "enode://0xabcd@192.0.2.10:35995",
+                "p2p: invalid node ID: expected 128 hex chars, got 6",
+            ),
+            (
+                "enode://0x0xID@192.0.2.10:35995",
+                "p2p: invalid node ID: expected 128 hex chars, got 132",
+            ),
+            (
+                "enode://OFF_CURVE@192.0.2.10:35995",
+                "p2p: invalid node ID: crypto: invalid secp256k1 public key",
+            ),
+            (
+                "enode://ID:secret@192.0.2.10:35995",
+                "unexpected password in userinfo",
+            ),
+            (
+                "enode://ID@seed.zenon.network:35995",
+                r#"host "seed.zenon.network" is not a literal IP address"#,
+            ),
+            (
+                "enode://ID@:35995",
+                r#"host "" is not a literal IP address"#,
+            ),
+            (
+                "HTTP://ID@192.0.2.10:1",
+                r#"invalid scheme "http" (want "enode")"#,
+            ),
+            ("Foo:bar", r#"invalid scheme "foo" (want "enode")"#),
+            ("a/b:c", r#"invalid scheme "" (want "enode")"#),
+            (
+                " enode://ID@192.0.2.10:1",
+                r#"parse " enode://ID@192.0.2.10:1": first path segment in URL cannot contain colon"#,
+            ),
+            (
+                "1x://ID@192.0.2.10:1",
+                r#"parse "1x://ID@192.0.2.10:1": first path segment in URL cannot contain colon"#,
+            ),
+            (
+                "://ID@192.0.2.10:1",
+                r#"parse "://ID@192.0.2.10:1": missing protocol scheme"#,
+            ),
+            ("enode:ID@192.0.2.10:1", "missing node ID"),
+            ("enode:/ID@192.0.2.10:1", "missing node ID"),
+            ("enode:", "missing node ID"),
+            (
+                "enode://ID@[fe80::1%25eth0]:35995",
+                r#"IPv6 zone identifier not allowed in "fe80::1%eth0""#,
+            ),
+            (
+                "enode://ID@192.0.2.10%25eth0:35995",
+                r#"IPv6 zone identifier not allowed in "192.0.2.10%eth0""#,
+            ),
+            (
+                "enode://ID@192.0.2.10:65536",
+                r#"invalid TCP port "65536": strconv.ParseUint: parsing "65536": value out of range"#,
+            ),
+            (
+                "enode://ID@[::1]:",
+                r#"invalid TCP port "": strconv.ParseUint: parsing "": invalid syntax"#,
+            ),
+            (
+                "enode://ID@192.0.2.10:1?discport=x",
+                r#"invalid discport "x": strconv.ParseUint: parsing "x": invalid syntax"#,
+            ),
+        ];
+        for (url, want) in cases {
+            let url = url.replace("OFF_CURVE", &"01".repeat(64)).replace("ID", id);
+            let err = parse_node(&url).unwrap_err().to_string();
+            let want = want.replace("ID@", &format!("{id}@"));
+            assert_eq!(err, format!("p2p: invalid enode URL: {want}"), "{url:?}");
         }
     }
 }

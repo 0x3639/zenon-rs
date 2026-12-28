@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{timeout, Duration};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{
@@ -16,7 +17,7 @@ use zenon_p2p::{
 
 use crate::error::Error;
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::{ensure_momentum_wire_cache, Peer};
 use crate::peer_broadcast::{BroadcastQueue, MAX_QUEUED_BROADCAST_BYTES};
 use crate::protocol::{
@@ -25,20 +26,20 @@ use crate::protocol::{
 };
 use crate::tests::{StubChainBridge, StubP2pPeer};
 
-const BROADCAST_TEST_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const BROADCAST_TEST_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SentMsg {
-    code: u64,
-    payload: Vec<u8>,
+pub(crate) struct SentMsg {
+    pub(crate) code: u64,
+    pub(crate) payload: Vec<u8>,
 }
 
-struct RecordingRw {
+pub(crate) struct RecordingRw {
     tx: mpsc::UnboundedSender<SentMsg>,
 }
 
 impl RecordingRw {
-    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<SentMsg>) {
+    pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<SentMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Arc::new(Self { tx }), rx)
     }
@@ -63,7 +64,7 @@ impl MsgWriter for RecordingRw {
 
 impl MsgReadWriter for RecordingRw {}
 
-struct StallingRw {
+pub(crate) struct StallingRw {
     entered_tx: mpsc::UnboundedSender<()>,
     release: Notify,
     closed: Notify,
@@ -73,7 +74,7 @@ struct StallingRw {
 }
 
 impl StallingRw {
-    fn new() -> (
+    pub(crate) fn new() -> (
         Arc<Self>,
         mpsc::UnboundedReceiver<()>,
         mpsc::UnboundedReceiver<SentMsg>,
@@ -94,12 +95,12 @@ impl StallingRw {
         )
     }
 
-    fn unblock(&self) {
+    pub(crate) fn unblock(&self) {
         self.released.store(true, Ordering::SeqCst);
         self.release.notify_waiters();
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.is_closed.store(true, Ordering::SeqCst);
         self.closed.notify_waiters();
     }
@@ -139,11 +140,12 @@ impl MsgReadWriter for StallingRw {}
 struct HasBlockBridge;
 
 impl TxPool for HasBlockBridge {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 
@@ -154,26 +156,23 @@ impl ChainManager for HasBlockBridge {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        None
-    }
-    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
+    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        Momentum::default()
+    fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(Momentum::default())
+    }
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        Ok((0, Hash::ZERO, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)
     }
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -205,7 +204,7 @@ fn encode_hashes(hashes: &[Hash]) -> Vec<u8> {
     encode_hash_list(hashes)
 }
 
-fn add_broadcast_peer_with_queue(
+pub(crate) fn add_broadcast_peer_with_queue(
     pm: &ProtocolManager,
     np: Arc<StubP2pPeer>,
     rw: Arc<dyn MsgReadWriter>,
@@ -223,7 +222,7 @@ fn add_broadcast_peer_with_queue(
     p
 }
 
-fn add_broadcast_peer(
+pub(crate) fn add_broadcast_peer(
     pm: &ProtocolManager,
     n: u8,
     rw: Arc<dyn MsgReadWriter>,
@@ -440,7 +439,8 @@ async fn broadcast_announcement_queue_full_drops() {
     pm.stop().await;
 }
 
-/// `TestBroadcastQueueByteBudget`.
+/// `TestBroadcastQueueByteBudget`, with the accounting of go-zenon-v1: what is being written has
+/// left the queue, and no message may exceed the budget, not even in an empty queue.
 #[tokio::test]
 async fn broadcast_queue_byte_budget() {
     let pm = new_broadcast_test_manager();
@@ -457,15 +457,22 @@ async fn broadcast_queue_byte_budget() {
         Some(Arc::clone(&q)),
     );
 
-    let (m0, m1, dropped) = (test_momentum(1), test_momentum(2), test_momentum(3));
-    pm.broadcast_momentum(Arc::clone(&m0), false);
+    pm.broadcast_momentum(test_momentum(1), false);
     timeout(BROADCAST_TEST_WAIT, stalled_entered.recv())
         .await
         .unwrap();
-    pm.broadcast_momentum(Arc::clone(&m1), false);
+    assert_eq!(q.queued_bytes(), 0);
+    for i in 2..=3 {
+        let queued = test_momentum(i);
+        pm.broadcast_momentum(Arc::clone(&queued), false);
+        assert!(sp.knows_block(&queued.momentum.hash), "momentum {i}");
+        assert_eq!(q.queued_bytes(), i64::from(i - 1) * announce_size);
+    }
+    let dropped = test_momentum(4);
     pm.broadcast_momentum(Arc::clone(&dropped), false);
     assert!(!sp.knows_block(&dropped.momentum.hash));
     assert_eq!(q.queued_bytes(), 2 * announce_size);
+    assert!(np_discs.try_recv().is_err());
 
     pm.broadcast_account_block(&test_account_block(1));
     let r = timeout(BROADCAST_TEST_WAIT, np_discs.recv())
@@ -483,22 +490,22 @@ async fn broadcast_queue_byte_budget() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    // Message larger than budget goes out on empty queue.
+    // A message larger than the budget is refused even by an empty queue.
     let (small, mut small_got) = RecordingRw::new();
-    let (np2, _) = StubP2pPeer::with_disconnect(2, None);
-    let sp2 =
-        add_broadcast_peer_with_queue(&pm, np2, small, Some(Arc::new(BroadcastQueue::new(100, 1))));
+    let (np2, mut np2_discs) = StubP2pPeer::with_disconnect(2, None);
+    let tiny = Arc::new(BroadcastQueue::new(100, announce_size - 1));
+    let sp2 = add_broadcast_peer_with_queue(&pm, np2, small, Some(tiny));
     let big = test_momentum(9);
     pm.broadcast_momentum(Arc::clone(&big), false);
-    expect_msgs(
-        "tiny budget",
-        &mut small_got,
-        &[SentMsg {
-            code: NEW_BLOCK_HASHES_MSG,
-            payload: encode_hashes(&[big.momentum.hash]),
-        }],
-    )
-    .await;
+    assert!(!sp2.knows_block(&big.momentum.hash));
+    assert!(np2_discs.try_recv().is_err());
+    pm.broadcast_account_block(&test_account_block(2));
+    let r = timeout(BROADCAST_TEST_WAIT, np2_discs.recv()).await;
+    assert_eq!(
+        r.expect("too large an account block did not disconnect"),
+        Some(DiscReason::USELESS_PEER)
+    );
+    expect_no_msg("tiny budget", &mut small_got).await;
 
     sp.stop_broadcast().await;
     sp2.stop_broadcast().await;
@@ -688,7 +695,7 @@ async fn handle_releases_broadcast_writer_on_removal() {
     let mut msg = remote.read_msg().await.expect("read status");
     assert_eq!(msg.code, STATUS_MSG);
     let _ = msg.discard();
-    let (_, _, genesis) = pm.chainman.status();
+    let (_, _, genesis) = pm.chainman.status().unwrap();
     let status_bytes = StatusData {
         protocol_version: PROTOCOL_VERSIONS[0],
         network_id: 1,

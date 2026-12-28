@@ -451,7 +451,7 @@ fn plasma(fusion_price: u64, work_price: u64, max_base: u64) -> DynamicPlasma {
 /// back the caller's own `Arc`s (zero block clones).
 fn select_all(dp: DynamicPlasma, blocks: &[AccountBlock]) -> Vec<AccountBlock> {
     let by_ref = new_momentum_content_selector(dp).content(blocks);
-    let owned = new_momentum_content_selector(dp).content_owned(blocks.to_vec());
+    let owned = new_momentum_content_selector(dp).content_owned(blocks.to_vec(), |_| true);
     assert!(by_ref == owned, "content vs content_owned diverged");
     let arcs: Vec<Arc<AccountBlock>> = blocks.iter().cloned().map(Arc::new).collect();
     let shared = new_momentum_content_selector(dp).content_arcs(&arcs);

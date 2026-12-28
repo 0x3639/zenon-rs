@@ -56,21 +56,21 @@ pub const MAX_FUSED_AMOUNT_FOR_ACCOUNT_BIG: U256 = U256::from_u64(MAX_FUSED_AMOU
 pub const MAX_FUSION_PLASMA_FOR_ACCOUNT_BIG: U256 = U256::from_u64(MAX_FUSION_PLASMA_FOR_ACCOUNT);
 
 define_error! {
-    /// Sentinel errors returned by [`DynamicPlasma::higher_price`] matching Go `dp/dp.go`
-    /// character-for-character.
+    /// Sentinel errors returned by [`DynamicPlasma::higher_price`], with the texts of go-zenon-v1
+    /// `pow/dynamic_plasma.go`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum DpError {
         /// Returned when the first block pays a lower price per unit of base plasma than the second.
-        BlockPriceWorse => "block price is smaller for current block",
+        BlockPriceWorse => "block has a worse price",
         /// Returned when both blocks pay the same price; callers break the tie by hash.
-        BlockPriceSame => "block price is the same for current block",
+        BlockPriceSame => "block has the same price",
     }
 }
 
-/// Sentinel constant mirroring Go `dp.ErrBlockPriceWorse`.
+/// `pow.ErrBlockPriceWorse`.
 pub const ERR_BLOCK_PRICE_WORSE: DpError = DpError::BlockPriceWorse;
 
-/// Sentinel constant mirroring Go `dp.ErrBlockPriceSame`.
+/// `pow.ErrBlockPriceSame`.
 pub const ERR_BLOCK_PRICE_SAME: DpError = DpError::BlockPriceSame;
 
 /// Errors returned by [`embedded_send_base_plasma`] and [`get_base_plasma_for_account_block`].
@@ -205,6 +205,9 @@ impl DynamicPlasma {
     /// overflow-checked 128-bit fast path, falling back to exact [`I512::floor_div`] whenever
     /// `(used_plasma - target_plasma) * current_price` exceeds signed 128-bit range), matching
     /// Go `(*big.Int).Div` toward `-∞` rather than truncated `/` (`Quo`).
+    ///
+    /// A price past `u64::MAX` saturates, which parameters `SetVariables` accepts can bring about.
+    /// A zero target or denominator, which it refuses, leaves the price unchanged.
     #[inline]
     pub fn next_resource_price(
         &self,
@@ -212,14 +215,12 @@ impl DynamicPlasma {
         used_plasma: u64,
         target_plasma: u64,
     ) -> u64 {
-        if used_plasma == target_plasma {
+        if used_plasma == target_plasma
+            || target_plasma == 0
+            || self.config.price_change_denominator == 0
+        {
             return current_price;
         }
-        assert!(
-            target_plasma != 0 && self.config.price_change_denominator != 0,
-            "division by zero: target_plasma ({target_plasma}) and price_change_denominator ({}) must be non-zero",
-            self.config.price_change_denominator
-        );
 
         let cur_i = i128::from(current_price);
         let delta_i = i128::from(used_plasma) - i128::from(target_plasma);
@@ -241,8 +242,8 @@ impl DynamicPlasma {
                 if next < floor {
                     next = floor;
                 }
-                // `next >= MIN_RESOURCE_PRICE > 0`, so `next as u64` equals `I512::low_u64()`.
-                return next as u64;
+                // `next` is positive here, so the conversion only fails above `u64::MAX`.
+                return u64::try_from(next).unwrap_or(u64::MAX);
             }
         }
 
@@ -301,13 +302,14 @@ impl DynamicPlasma {
             next_price = min_resource_price;
         }
 
-        next_price.low_u64()
+        next_price.min(I512::from_u64(u64::MAX)).low_u64()
     }
 
     /// Attributes `block.base_plasma` between fused plasma and proof-of-work plasma weighted by
     /// the opposite resource's price (`dp.ComputeBasePlasma`, `docs/NUMERIC_BOUNDS.md` #26–#33).
     ///
-    /// Blocks sent by embedded contract addresses are exempt and yield `(0, 0)`.
+    /// Blocks sent by embedded contract addresses are exempt and yield `(0, 0)`. When the prices
+    /// give both resources zero weight, all of it counts as proof-of-work plasma.
     pub fn compute_base_plasma(&self, block: &AccountBlock) -> BasePlasma {
         if is_embedded_address(block.address) {
             return BasePlasma::new(0, 0);
@@ -328,12 +330,9 @@ impl DynamicPlasma {
 
         // denom = f + p (<= 129b)
         let denom = f.checked_add(p).expect("129b denom fits in U256");
-        assert!(
-            !denom.is_zero(),
-            "division by zero: fusion_price ({}) and work_price ({}) produced zero denominator",
-            self.fusion_price,
-            self.work_price
-        );
+        if denom.is_zero() {
+            return BasePlasma::new(0, block.base_plasma);
+        }
 
         // fusedBasePlasma = f * block.BasePlasma / (f + p) (numerator <= 192b < 256b)
         let num = f
@@ -559,6 +558,23 @@ pub fn embedded_send_base_plasma(tier: u64, data_len: usize) -> Result<u64, Base
     }
     let arg_bytes = (data_len - EMBEDDED_SELECTOR_LENGTH) as u64;
     Ok(tier.wrapping_add(arg_bytes.wrapping_mul(AB_BYTE_DATA_PLASMA)))
+}
+
+/// The least base plasma that `block` of a user can have, whatever sporks are enforced
+/// (`minUserBlockBasePlasma`). Takes no lookup, so that a block which cannot pay for it is refused
+/// before anything else of it is checked.
+pub fn min_base_plasma(block: &AccountBlock) -> u64 {
+    if block.is_receive_block() {
+        return ACCOUNT_BLOCK_BASE_PLASMA;
+    }
+    if is_embedded_address(block.to_address) {
+        return EMBEDDED_SIMPLE_PLASMA;
+    }
+    // The verifier refuses more data.
+    if block.data.len() > MAX_DATA_LENGTH {
+        return ACCOUNT_BLOCK_BASE_PLASMA;
+    }
+    ACCOUNT_BLOCK_BASE_PLASMA + block.data.len() as u64 * AB_BYTE_DATA_PLASMA
 }
 
 /// Pure base-plasma calculation for an [`AccountBlock`] matching Go
@@ -1014,11 +1030,11 @@ mod tests {
         use std::error::Error as StdError;
         assert_eq!(
             DpError::BlockPriceWorse.to_string(),
-            "block price is smaller for current block"
+            "block has a worse price"
         );
         assert_eq!(
             DpError::BlockPriceSame.to_string(),
-            "block price is the same for current block"
+            "block has the same price"
         );
         assert!(DpError::BlockPriceWorse.source().is_none());
         assert_eq!(
@@ -1036,8 +1052,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "division by zero")]
-    fn next_resource_price_panics_on_zero_target() {
+    fn next_resource_price_keeps_price_on_zero_target() {
         let zero_target_cfg = PlasmaVariables {
             max_base_plasma_in_momentum: 0,
             fused_plasma_target: 0,
@@ -1046,12 +1061,12 @@ mod tests {
             price_change_denominator: 20,
         };
         let dp = DynamicPlasma::with_prices(2_500, 3_000, zero_target_cfg);
-        let _ = dp.next_fusion_price(21_000);
+        assert_eq!(dp.next_fusion_price(21_000), 2_500);
+        assert_eq!(dp.next_work_price(21_000), 3_000);
     }
 
     #[test]
-    #[should_panic(expected = "division by zero")]
-    fn next_resource_price_panics_on_zero_denominator() {
+    fn next_resource_price_keeps_price_on_zero_denominator() {
         let zero_denom_cfg = PlasmaVariables {
             max_base_plasma_in_momentum: 4_200_000,
             fused_plasma_target: 1_050_000,
@@ -1060,12 +1075,43 @@ mod tests {
             price_change_denominator: 0,
         };
         let dp = DynamicPlasma::with_prices(4_000, 1_000, zero_denom_cfg);
-        let _ = dp.next_fusion_price(0);
+        assert_eq!(dp.next_fusion_price(0), 4_000);
+        assert_eq!(dp.next_work_price(4_200_000), 1_000);
+    }
+
+    /// `SetVariables` accepts these parameters. Two blocks per momentum that pay in fused plasma
+    /// and carry a little work then double the work price every time, up to `u64::MAX`.
+    #[test]
+    fn work_price_can_saturate_with_accepted_parameters() {
+        let config = PlasmaVariables {
+            pow_plasma_target: 1,
+            max_price_change_percent: 100,
+            price_change_denominator: 1,
+            ..PlasmaVariables::defaults()
+        };
+        let block = AccountBlock {
+            base_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
+            fused_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
+            difficulty: 3_000,
+            ..Default::default()
+        };
+        let (mut fusion_price, mut work_price) = (MIN_RESOURCE_PRICE, MIN_RESOURCE_PRICE);
+        let mut momentums = 0;
+        while work_price != u64::MAX {
+            let dp = DynamicPlasma::with_prices(fusion_price, work_price, config);
+            assert!(dp.valid_price(&block), "work price {work_price}");
+            let used = dp.compute_total_base_plasma([&block, &block]);
+            fusion_price = dp.next_fusion_price(used.fusion);
+            let next = dp.next_work_price(used.pow);
+            assert!(next > work_price, "work price stays at {work_price}");
+            work_price = next;
+            momentums += 1;
+        }
+        assert_eq!(momentums, 55);
     }
 
     #[test]
-    #[should_panic(expected = "division by zero")]
-    fn compute_base_plasma_panics_on_zero_prices() {
+    fn compute_base_plasma_is_all_work_on_zero_prices() {
         let mixed_block = AccountBlock {
             base_plasma: 21_000,
             fused_plasma: 10_000,
@@ -1073,12 +1119,14 @@ mod tests {
             ..Default::default()
         };
         let dp = DynamicPlasma::with_prices(0, 0, PlasmaVariables::defaults());
-        let _ = dp.compute_base_plasma(&mixed_block);
+        assert_eq!(
+            dp.compute_base_plasma(&mixed_block),
+            BasePlasma::new(0, 21_000)
+        );
     }
 
     #[test]
-    #[should_panic(expected = "division by zero")]
-    fn compute_base_plasma_panics_on_sub_unit_difficulty_with_zero_work_price() {
+    fn compute_base_plasma_is_all_work_on_sub_unit_difficulty_with_zero_work_price() {
         let sub_unit_block = AccountBlock {
             base_plasma: 21_000,
             fused_plasma: 10_000,
@@ -1086,7 +1134,10 @@ mod tests {
             ..Default::default()
         };
         let dp = DynamicPlasma::with_prices(1_000, 0, PlasmaVariables::defaults());
-        let _ = dp.compute_base_plasma(&sub_unit_block);
+        assert_eq!(
+            dp.compute_base_plasma(&sub_unit_block),
+            BasePlasma::new(0, 21_000)
+        );
     }
 
     #[test]
@@ -1146,9 +1197,8 @@ mod tests {
             price_change_denominator: 20,
         };
         let dp_extreme = DynamicPlasma::with_prices(u64::MAX, u64::MAX, extreme_cfg);
-        // Positive 129b overflow clamps to `floor(u64::MAX * 110 / 100) mod 2^64`.
-        let expected_up = ((u128::from(u64::MAX) * 110) / 100) as u64;
-        assert_eq!(dp_extreme.next_fusion_price(u64::MAX), expected_up);
+        // Positive 129b overflow clamps to `floor(u64::MAX * 110 / 100)`, which saturates.
+        assert_eq!(dp_extreme.next_fusion_price(u64::MAX), u64::MAX);
         // Negative 129b overflow with non-multiple denom (20):
         // floor(-u64::MAX / 20) = -922_337_203_685_477_581 (trunc_div would yield ...580 -> +1!).
         assert_eq!(dp_extreme.next_work_price(0), 17_524_406_870_024_074_034);
@@ -1225,10 +1275,9 @@ mod tests {
             prop_assert_eq!(got, i512_got);
 
             // When `pct <= 100`, cross-check against Bend `plasma.bend::Dp.next_price`
-            // (`div_ceil` on downward steps, exact `U256` naturals): exact across the FULL `u64`
-            // range on downward steps (including 129-bit `I512` fallback) and for `current <= u64::MAX / 4`
-            // on upward steps (where no Go `.Uint64()` wrap occurs).
-            if pct <= 100 && (used <= target || current <= (u64::MAX / 4)) {
+            // (`div_ceil` on downward steps, exact `U256` naturals) across the full `u64` range,
+            // including the 129-bit `I512` fallback. Only an upward step can pass `u64::MAX`.
+            if pct <= 100 {
                 let div_ceil = |x: U256, d: u64| -> U256 {
                     let du = U256::from_u64(d);
                     let (q, r) = x.div_rem(du);
@@ -1257,6 +1306,7 @@ mod tests {
                             .expect("fits")
                             .min(max_next)
                             .max(U256::from_u64(MIN_RESOURCE_PRICE))
+                            .min(U256::from_u64(u64::MAX))
                             .low_u64()
                     }
                     Ordering::Less => {

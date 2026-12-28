@@ -7,12 +7,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::rpc::server::admission::{AdmissionLimiter, ConnAdmission};
+use crate::rpc::server::handler::Handler as RpcHandler;
+use crate::rpc::server::websocket::answer_websocket_request;
+use crate::rpc::server::ws_origin::WsOriginValidator;
+use crate::rpc::server::Server;
 use crate::rpc::transport::client::{self, ClientResponse};
-use crate::rpc::transport::conn::{serve, Handler};
-use crate::rpc::transport::http::{BoxFuture, HeaderMap, Request, Response};
-use crate::rpc::transport::ws::{self, Message, WebSocket, WebSocketUpgrade, WsError};
+use crate::rpc::transport::conn::{serve, ConnInfo, Handler, RequestHead};
+use crate::rpc::transport::http::{BoxFuture, Request, Response, ResponseGuard};
+use crate::rpc::transport::ws::{self, Message, WebSocket, WsError};
 
 /// Route for any method (`axum::routing::any`); the closure receives the whole request.
 pub(crate) fn any<F>(f: F) -> F {
@@ -37,24 +43,55 @@ where
     move |req: Request| f(req.into_body().into_bytes())
 }
 
-/// Route performing a WebSocket handshake check, then calling `f` with the validated upgrade
-/// and the request headers (`WebSocketUpgrade` + `HeaderMap` extractors).
-pub(crate) fn ws_handler<F, Fut>(
-    f: F,
-) -> impl Fn(Request) -> BoxFuture<'static, Response> + Send + Sync + 'static
-where
-    F: Fn(WebSocketUpgrade, HeaderMap) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
-{
-    let f = Arc::new(f);
-    move |req: Request| {
-        let f = Arc::clone(&f);
-        Box::pin(async move {
-            match WebSocketUpgrade::from_request(&req) {
-                Ok(upgrade) => f(upgrade, req.headers().clone()).await,
-                Err(rejection) => rejection,
-            }
-        })
+/// Connection handler answering every request as a WebSocket listener does.
+pub(crate) struct WsApp {
+    server: Arc<Server>,
+    origins: WsOriginValidator,
+    ended: Arc<Notify>,
+}
+
+impl WsApp {
+    /// Serves `server` to any origin.
+    pub(crate) fn new(server: &Arc<Server>) -> Self {
+        Self::for_origin(server, "*")
+    }
+
+    pub(crate) fn for_origin(server: &Arc<Server>, rule: &str) -> Self {
+        Self {
+            server: Arc::clone(server),
+            origins: WsOriginValidator::new(&[rule.to_owned()]),
+            ended: Arc::default(),
+        }
+    }
+
+    /// Notified whenever an upgraded connection has ended.
+    pub(crate) fn ended(&self) -> Arc<Notify> {
+        Arc::clone(&self.ended)
+    }
+}
+
+impl Handler for WsApp {
+    fn admit(
+        &self,
+        head: &RequestHead<'_>,
+        info: &ConnInfo,
+    ) -> Result<Option<ResponseGuard>, Response> {
+        let remote = info.remote_addr.to_string();
+        let mut resp = answer_websocket_request(&self.server, &self.origins, head, remote);
+        if let Some(take_over) = resp.take_on_upgrade() {
+            let ended = self.ended();
+            resp.set_on_upgrade(Box::new(move |upgraded| {
+                Box::pin(async move {
+                    take_over(upgraded).await;
+                    ended.notify_one();
+                })
+            }));
+        }
+        Err(resp)
+    }
+
+    fn call(&self, _req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
+        unreachable!("every request is answered from its head")
     }
 }
 
@@ -152,9 +189,18 @@ pub(crate) async fn ws_connect(url: &str) -> WebSocket {
 pub(crate) async fn ws_recv_text(ws: &mut WebSocket) -> String {
     loop {
         match ws.recv().await {
-            Some(Ok(Message::Text(t))) => return t,
+            Some(Ok(Message::Text(t))) => return String::from_utf8(t).unwrap(),
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             other => panic!("expected websocket text message, got {other:?}"),
         }
     }
+}
+
+/// Has `handler` answer `call`, for which there are slots.
+pub(crate) async fn handle_call(handler: &Arc<RpcHandler>, call: &[u8]) {
+    let admission = ConnAdmission::new(AdmissionLimiter::new(1));
+    let (reply_slot, slots) = (admission.reply().await, admission.call().await.unwrap());
+    handler
+        .handle_payload(call.to_vec(), reply_slot, slots)
+        .await;
 }

@@ -19,7 +19,7 @@ sidebar_position: 1
 - **Pure-Rust Storage (`zenon-store`):** Replaces LevelDB with one `redb` copy-on-write B+tree (`NomState`, `NomMeta`, `ChainCache`, `ChainCacheRb`, `Consensus` tables), an append-only `HeightLog` for per-height patches and momentums, a 256-shard `HotStateCache`, and a double-buffered Stage-5 flusher, with zero C/C++ build dependencies.
 - **Small Dependency Surface:** 15 direct external crates (down from 53 in v1) and 73 external `Cargo.lock` packages with 0 duplicate versions; Protobuf, RLP, the P2P-A libp2p-protocol stack, and the HTTP/WebSocket RPC transport are implemented in-tree.
 - **Zero Core `unsafe`:** 15 of the 16 workspace crates `#![forbid(unsafe_code)]`; `zenon-app` denies it and allows it only in the `extern "C"` FFI module `zenon_app::libznn`.
-- **Four Layers of Verification:** Live mainnet sync with the v1 port (`10.83M+` momentums hashed against `go-zenon`, `0` mismatches) plus a v2 headless replay with `0` hash / `ChangesHash` diffs, 13 golden-vector oracle suites, 302 machine-checked Bend 2.0.40 + Lean 4.34.0 laws in 11 suites, and a 6-node mixed-validator adversarial fuzz suite.
+- **Four Layers of Verification:** Live mainnet sync with the v1 port (`10.83M+` momentums hashed against `go-zenon`, `0` mismatches) plus a v2 headless replay with `0` hash / `ChangesHash` diffs, 13 golden-vector oracle suites, 303 machine-checked Bend 2.0.40 + Lean 4.34.0 laws in 11 suites, and a 6-node mixed-validator adversarial fuzz suite.
 
 ## Feature & Parity Matrix
 
@@ -29,12 +29,12 @@ sidebar_position: 1
 | **Embedded Contracts** | `12 / 12` | Plasma, Pillar, Token, Sentinel, Swap, Stake, Accelerator, Spork, HTLC, PTLC, Bridge, Liquidity |
 | **Sporks** | `8 / 8` | Accelerator, HTLC, Bridge & Liquidity, Libp2p, Dynamic Plasma, PTLC, Embedded Refund, Epoch Reward Terms |
 | **JSON-RPC & WS** | HTTP `35997`, WebSocket `35998` | Full `ledger.*`, `stats.*`, `embedded.*`, and `ledger.subscribe` streams |
-| **Binaries & FFI** | `znnd`, `devnet-keygen`, `genesishash`, `libznn` | Drop-in CLI flag and `config.json` schema parity with `go-zenon` |
+| **Binaries & FFI** | `znnd`, `devnet-keygen`, `plasma-setvars`, `genesishash`, `libznn` | Drop-in CLI flag and `config.json` schema parity with `go-zenon` |
 
 ## Where to Go Next
 
 - **[Installation](./getting-started/installation)** — Build `znnd` and helper binaries from source (Rust 1.90+).
 - **[Running a Node](./getting-started/running-a-node)** — Sync Zenon mainnet into a fresh data directory.
 - **[16-Crate Workspace DAG](./architecture/workspace-dag)** — Understand the acyclic crate architecture and Go package mapping.
-- **[Bend 2.0.40 Formal Verification](./verification/bend-formal-verification)** — Inspect the 302 machine-checked laws, 208 witnessed mutants, and 48 overlay faults.
+- **[Bend 2.0.40 Formal Verification](./verification/bend-formal-verification)** — Inspect the 303 machine-checked laws, 236 witnessed mutants, and 48 overlay faults.
 - **[6-Node Mixed-Validator Fuzzing](./verification/mixed-testnet-fuzzing)** — Reproduce our 3 Go + 3 Rust adversarial consensus-split testbed.

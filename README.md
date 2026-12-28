@@ -1,6 +1,6 @@
 # zenon-rs
 
-A pure-Rust full-node and Pillar validator implementation of the **Zenon Network of Momentum (NoM)**, ported 1:1 behaviorally from [`zenon-network/go-zenon`](https://github.com/zenon-network/go-zenon) (`dev`, commit `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+A pure-Rust full-node and Pillar validator implementation of the **Zenon Network of Momentum (NoM)**, first ported from [`zenon-network/go-zenon`](https://github.com/zenon-network/go-zenon). Its behaviour reference is now [`0x3639/go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) `dev`: the goal is byte-for-byte parity in wire, logical storage keys, consensus and JSON-RPC. That work is in progress on `dev`; where this page says `go-zenon`, it describes behaviour inherited from the first port, which changes wherever `go-zenon-v1` differs.
 
 > **Experimental Status:** `zenon-rs` is under active testing and hardening. The v1 port synced live Zenon mainnet end-to-end and passed mixed-validator differential fuzzing against `go-zenon`; the v2 re-architecture (Phases 0–8 of [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md)) keeps every consensus, wire and storage-key rule byte-for-byte. Exercise caution before running production Pillar keys without independent review and backups.
 
@@ -8,7 +8,7 @@ A pure-Rust full-node and Pillar validator implementation of the **Zenon Network
 
 ## Highlights
 
-- **1:1 Protocol & Wire Parity with `go-zenon`**
+- **Protocol & Wire Parity** (target: `go-zenon-v1` `dev`)
   - Identical Protobuf, RLP, ABI, JSON-RPC, WebSocket subscription, wallet keyfile, PoW, Dynamic Plasma, and `PatchHash` / `ChangesHash` (`goleveldb.Batch.Dump()`) encodings.
   - Dual-stack P2P: legacy DevP2P/RLPx before `Libp2pSpork`, then the in-tree **P2P-A** libp2p-protocol stack (`/multistream/1.0.0`, Noise XX, Yamux, Identify, Ping, `/znn/kad/1.0.0` Kademlia, `/znn/eth/1`) with a live `SwitcherServer` cutover. `rust-libp2p` was evicted in Phase 8 after a live 3-way interop sign-off (P2P-A <-> `rust-libp2p` <-> `go-zenon`/`go-libp2p`).
   - All **12 embedded contracts** (`Plasma`, `Pillar`, `Token`, `Sentinel`, `Swap`, `Stake`, `Accelerator`, `Spork`, `HTLC`, `PTLC`, `Bridge`, `Liquidity`) and all **8 implemented sporks** (including `DynamicPlasmaSpork`, `PTLCSpork`, `EmbeddedRefundSpork`, `EpochRewardTermsSpork`, and upstream PRs #339, #344, #346, #347).
@@ -18,13 +18,13 @@ A pure-Rust full-node and Pillar validator implementation of the **Zenon Network
   - 15 direct external crates (`sha3`, `sha2`, `hmac`, `ed25519-dalek`, `curve25519-dalek`, `k256`, `aes-gcm`, `aes`, `ctr`, `getrandom`, `zeroize`, `serde`, `serde_json`, `redb`, `tokio`), down from 53 in v1. `Cargo.lock` holds 73 external packages with 0 duplicate versions (459 entries with 33 duplicated names at Commit 0, -84%); `scripts/check_dag.py --phase 8` enforces these budgets and full 40-character SHA pins for every GitHub Action.
   - Protobuf, RLP, Bech32, base64, RIPEMD-160, BLAKE2b, Argon2id, BIP-39, ChaCha20-Poly1305, fixed-width `Uint<N>`/`Int<N>` arithmetic, and the HTTP/1.1 + WebSocket RPC transport are implemented in-tree.
 - **Memory-Safe Concurrency**
-  - 15 of the 16 workspace crates `#![forbid(unsafe_code)]`; `zenon-app` denies it and allows it only in the `libznn` `extern "C"` module, and the `znnd`, `devnet-keygen` and `genesishash` binaries forbid it.
+  - 15 of the 16 workspace crates `#![forbid(unsafe_code)]`; `zenon-app` denies it and allows it only in the `libznn` `extern "C"` module, and the `znnd`, `devnet-keygen`, `plasma-setvars` and `genesishash` binaries forbid it.
   - Strict `L0`–`L7` lock ranks asserted in debug builds by `zenon_common::sync` ([`OWNERSHIP.tsv`](OWNERSHIP.tsv)) and per-instance `Arc<ProtocolParams>` without mutable process globals.
 - **Differential & Formal Verification**
   - **Live Mainnet Sync (v1):** The v1 port synced Zenon mainnet from genesis to tip (`14.76M+` momentums), with `10.83M+` momentums verified hash-for-hash against `go-zenon` (`0` mismatches).
   - **v2 Replay Parity:** The Phase 5 headless replay matched `go-zenon` on every `Momentum.Hash` and `Momentum.ChangesHash` across `30,999` recorded momentums (`0` / `0` diffs, [`docs/BASELINE_MANIFEST.md`](docs/BASELINE_MANIFEST.md) §7).
   - **Golden-Vector Conformance:** 13 deterministic JSON vector suites in [`testdata/vectors/`](testdata/vectors/) generated directly from `go-zenon/dev` via [`tools/go-oracle/`](tools/go-oracle/), plus a vendored 325-case Wycheproof ChaCha20-Poly1305 suite.
-  - **Formal Proofs (`Bend 2.0.40` + `Lean 4.34.0`):** 302 machine-checked protocol laws across 11 suites, 208 witnessed mutants (all caught), 48 transient source-overlay node faults, and exhaustive short-sequence equivalence ([`docs/BEND_LAWS.md`](docs/BEND_LAWS.md)).
+  - **Formal Proofs (`Bend 2.0.40` + `Lean 4.34.0`):** 303 machine-checked protocol laws across 11 suites, 236 witnessed mutants (all caught), 48 transient source-overlay node faults, and exhaustive short-sequence equivalence ([`docs/BEND_LAWS.md`](docs/BEND_LAWS.md)).
 
 ---
 
@@ -48,7 +48,7 @@ Layer 6.5: zenon-genesis   (common, abi, nom, chain, store, vm; dev: consensus)
 Layer 7:   zenon-protocol  (common, abi, nom, pow, chain, consensus, vm, p2p, store; dev: genesis)
 Layer 8:   zenon-pillar    (common, wallet, abi, nom, pow, chain, consensus, vm, protocol, store)
 Layer 9:   zenon-node      (all of Layers 0..8)
-Layer 9.5: zenon-app       (common, wallet, genesis, p2p, node; bins + cdylib)
+Layer 9.5: zenon-app       (common, wallet, abi, nom, pow, genesis, p2p, node; bins + cdylib)
 ```
 
 | Layer | Crate | Responsibility |
@@ -68,7 +68,7 @@ Layer 9.5: zenon-app       (common, wallet, genesis, p2p, node; bins + cdylib)
 | 7 | [`zenon-protocol`](crates/zenon-protocol) | P2P handler, downloader, fetcher, broadcaster, peer quarantine, chain bridge, sync pipeline stages |
 | 8 | [`zenon-pillar`](crates/zenon-pillar) | Pillar producer worker, momentum content selector, schedule updater |
 | 9 | [`zenon-node`](crates/zenon-node) | Node orchestration, pure-Tokio HTTP/1.1 + WebSocket JSON-RPC transport and server, all RPC APIs, cross-layer integration tests |
-| 9.5 | [`zenon-app`](crates/zenon-app) | `znnd`, `devnet-keygen`, `genesishash` binaries and `libznn` C-FFI shared library (`cdylib`) |
+| 9.5 | [`zenon-app`](crates/zenon-app) | `znnd`, `devnet-keygen`, `plasma-setvars`, `genesishash` binaries and `libznn` C-FFI shared library (`cdylib`) |
 
 ---
 
@@ -91,7 +91,8 @@ Built artifacts are placed in `target/release/`:
 | Artifact | Description |
 |---|---|
 | `target/release/znnd` | Zenon full node and Pillar validator daemon |
-| `target/release/devnet-keygen` | Deterministic devnet keyfile and Pillar key generator |
+| `target/release/devnet-keygen` | Makes the devnet of `go-zenon-v1`: wallet, genesis and the configuration of six nodes |
+| `target/release/plasma-setvars` | Shows or sets the Dynamic Plasma variables of a chain through the RPC of a node |
 | `target/release/genesishash` | Utility to compute the genesis momentum hash for a `genesis.json` |
 | `target/release/libzenon_app.{dylib,so,dll}` | C-FFI shared library (`libznn` parity) |
 
@@ -101,7 +102,7 @@ Built artifacts are placed in `target/release/`:
 ./target/release/znnd
 ```
 
-By default, `znnd` uses the same platform data directories and ports as `go-zenon`:
+By default, `znnd` uses these platform data directories and ports:
 
 | Setting | Default |
 |---|---|
@@ -116,7 +117,7 @@ By default, `znnd` uses the same platform data directories and ports as `go-zeno
 
 ### Configuration (`config.json`)
 
-`znnd` reads `DataPath/config.json` (or `--config <path>`) using the same JSON schema as `go-zenon`. Example configuration for a Pillar validator or custom node:
+`znnd` reads `DataPath/config.json` (or `--config <path>`) with the settings that `go-zenon-v1` has. With a `Producer.Password` in it, `chmod 600` the file: `znnd` warns when others can access it. Example configuration for a Pillar validator or custom node:
 
 ```json
 {
@@ -149,6 +150,8 @@ By default, `znnd` uses the same platform data directories and ports as `go-zeno
 }
 ```
 
+- `znnd` refuses to start with a setting that no node can run with: a value of the wrong type, a port above `65535`, a negative peer limit, or an unknown `P2PBackend` or `PlasmaProfile`.
+- `"SharedCacheBytes"` and `"HotCacheBytes"` set the sizes of the database page cache and of the state cache above it. Without them (or with `0`) they fit the host. With one of them set, the state cache is not larger than the page cache, which is 256 MiB unless configured.
 - Omit `"Producer"` (or set it to `null`) to run a non-producing full node.
 - Set `"P2PBackend": "libp2p"` when cold-syncing a network that has already activated `Libp2pSpork` and no longer accepts legacy DevP2P peers; the node then starts directly on the P2P-A stack (`/znn/eth/1`, `/znn/kad/1.0.0`) instead of legacy DevP2P.
 
@@ -170,16 +173,20 @@ Common flags:
 | `--genesis <FILE>` | Override embedded mainnet genesis with a custom `genesis.json` |
 | `--name <NAME>` | Node identity advertised on the network |
 | `--host <ADDR>` / `--port <PORT>` | P2P listen host and port (default: `0.0.0.0:35995`) |
-| `--max-peers <N>` | Maximum P2P peers (`0` disables networking) |
+| `--max-peers <N>` | Maximum P2P peers (`0` is the default, `60`) |
 | `--http`, `--http-addr`, `--http-port` | Enable and bind HTTP JSON-RPC |
 | `--ws`, `--ws-addr`, `--ws-port` | Enable and bind WebSocket JSON-RPC |
-| `--loglevel <LVL>` | Log verbosity (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--loglevel <LVL>` | Log verbosity (`crit`, `error`, `warn`, `info`, `debug`, `trace`; any other name means `info`) |
+
+A flag overrides `config.json` also when its value is empty: `--name=` chooses the default name. With `--host=` the node listens on all addresses. `--pprof` is accepted without effect.
+
+`znnd` logs to stderr and prints nothing on stdout while it runs. `SIGINT` or `SIGTERM` stops it, a second signal ends it at once. When nobody reads its stderr, the node drops log lines and goes on. Its exit code is `0` after a stop, `1` after an error, and `2` when the state of the chain is uncertain or a spork is active that it does not know: do not restart it then before you have looked at the log.
 
 ---
 
 ## JSON-RPC & WebSocket API
 
-`znnd` exposes the full `go-zenon` JSON-RPC 2.0 API over HTTP (`35997`) and WebSocket (`35998`), served by an in-tree pure-Tokio HTTP/1.1 + RFC 6455 WebSocket transport (`crates/zenon-node/src/rpc/transport/`). Go's batch limits are kept: a batch of more than `1,000` requests gets a single `-32600` `batch too large` error, and once a batch response passes `25,000,000` bytes the remaining calls get `-32003` `batch response too large`:
+`znnd` exposes the Zenon JSON-RPC 2.0 API over HTTP (`35997`) and WebSocket (`35998`), served by an in-tree pure-Tokio HTTP/1.1 + RFC 6455 WebSocket transport (`crates/zenon-node/src/rpc/transport/`). Batch limits are those of go-zenon-v1: a batch of more than `1,000` requests gets a single `-32600` `batch exceeds maximum of 1000 calls` error, and the call whose answer would take a batch response past `25,000,000` bytes and all later ones get `-32003` `response too large`:
 
 ```sh
 curl -s http://127.0.0.1:35997 \
@@ -190,7 +197,7 @@ curl -s http://127.0.0.1:35997 \
 Supported namespaces:
 
 - `ledger.*` — momentums, account blocks, account info, unreceived/unconfirmed blocks, publish transactions, and WebSocket `ledger.subscribe` streams (`momentums`, `allAccountBlocks`, `accountBlocksByAddress`, `unreceivedAccountBlocksByAddress`).
-- `stats.*` — `syncInfo`, `networkInfo`, `osInfo`, `processInfo`, `runtimeInfo`, `extraData`.
+- `stats.*` — `syncInfo`, `networkInfo`, `osInfo`, `processInfo`.
 - `embedded.*` — `plasma`, `pillar`, `token`, `sentinel`, `swap`, `stake`, `accelerator`, `spork`, `htlc`, `ptlc`, `bridge`, and `liquidity`.
 
 ---
@@ -214,10 +221,10 @@ Deterministic vectors generated from the real `go-zenon/dev` oracle live in [`te
 
 ### Formal Verification (`Bend 2.0.40` + `Lean 4.34.0`)
 
-`test/bend/` verifies 302 machine-checked laws across 11 suites (`ledger`, `escrow`, `plasma`, `rewards`, `arith_abi`, `storage_overlay`, `pool_recency`, `elections_index`, `bridge_swap`, `sync_reorg`, `selector_rpc`), 208 witnessed mutants, the Rust node against the Bend models (`zenon-node --test bend_laws` plus 13 layer-local trace runners), 48 deliberate node faults, and exhaustive trace equivalence. There is no fault-injection code in `crates/**`: `test/bend/node_faults.py` writes each fault into a throw-away hardlinked mirror of the workspace (`test/bend/.scratch/overlay-ws/`), never into the working tree:
+`test/bend/` verifies 303 machine-checked laws across 11 suites (`ledger`, `escrow`, `plasma`, `rewards`, `arith_abi`, `storage_overlay`, `pool_recency`, `elections_index`, `bridge_swap`, `sync_reorg`, `selector_rpc`), 236 witnessed mutants, the Rust node against the Bend models (`zenon-node --test bend_laws` plus 13 layer-local trace runners), 48 deliberate node faults, and exhaustive trace equivalence. There is no fault-injection code in `crates/**`: `test/bend/node_faults.py` writes each fault into a throw-away hardlinked mirror of the workspace (`test/bend/.scratch/overlay-ws/`), never into the working tree:
 
 ```sh
-# Formal proofs, Lean 4.34.0 kernel verdict, and all 208 witnessed mutants:
+# Formal proofs, Lean 4.34.0 kernel verdict, and all 236 witnessed mutants:
 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
 # Full 6-step pipeline (proofs + Lean verdict + mutants + node differential + 48 overlay faults + exhaustive):
@@ -233,7 +240,7 @@ See [`docs/BEND_LAWS.md`](docs/BEND_LAWS.md) for prerequisites, environment vari
 - [`PORTING.md`](PORTING.md) — Complete Go-to-Rust crate mapping, wire/Protobuf/RLP/ABI/storage/numeric parity rules, and spork specifications.
 - [`OWNERSHIP.tsv`](OWNERSHIP.tsv) — Concurrency architecture, `L0`–`L7` lock ranks, startup/shutdown ordering.
 - [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md) — The v2 re-architecture (Phases 0–8): storage, numerics, P2P-A, RPC transport, lock hierarchy, release gates.
-- [`docs/BEND_LAWS.md`](docs/BEND_LAWS.md) — Formal Bend 2.0.40 models, 302 laws in 11 suites, Lean kernel verification, mutants, and the 48 overlay faults.
+- [`docs/BEND_LAWS.md`](docs/BEND_LAWS.md) — Formal Bend 2.0.40 models, 303 laws in 11 suites, Lean kernel verification, mutants, and the 48 overlay faults.
 - [`docs/MIXED_TESTNET_FUZZING.md`](docs/MIXED_TESTNET_FUZZING.md) — The 6-node mixed `go-zenon` / `zenon-rs` adversarial testbed.
 - [`AGENTS.md`](AGENTS.md) — Engineering and verification standards for contributors.
 

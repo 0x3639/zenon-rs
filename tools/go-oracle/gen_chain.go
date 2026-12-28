@@ -849,9 +849,9 @@ func generateCacheScenario() CacheScenarioVector {
 		p3,
 	))
 
-	// Case 4: no account blocks. go-zenon returned early; v1 extracts whatever the patch holds.
+	// Case 4: no account blocks. What the patch holds is extracted all the same.
 	extractorCases = append(extractorCases, runExtractorCase(
-		"empty_account_blocks_early_return",
+		"empty_account_blocks",
 		nil, 4, detChainHash("ext-m4-empty"),
 		[]*nom.AccountBlock{},
 		p1,

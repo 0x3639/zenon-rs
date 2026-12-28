@@ -12,56 +12,76 @@
 //! 10. `download_attribution_test.go`
 //! 11. `zz_sec_descendant_gate_test.go`
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
+use sha2::{Digest, Sha256};
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{ACCOUNT_BLOCK_BASE_PLASMA, PILLAR_QSR_STAKE_BASE_AMOUNT};
 use zenon_abi::definition::{
-    ABI_PILLARS, ABI_PLASMA, ABI_SPORK, CANCEL_FUSE_METHOD_NAME, COLLECT_REWARD_METHOD_NAME,
-    DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT,
+    ABI_BRIDGE, ABI_PILLARS, ABI_PLASMA, ABI_SPORK, CANCEL_FUSE_METHOD_NAME,
+    COLLECT_REWARD_METHOD_NAME, DELEGATE_METHOD_NAME, DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME,
+    MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT, REMOVE_TOKEN_PAIR_METHOD_NAME,
     SET_VARIABLES_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
+    UPDATE_WRAP_REQUEST_METHOD_NAME,
 };
 use zenon_chain::cache::ROLLBACK_CACHE_SIZE;
-use zenon_chain::{Chain, ChainTestHooks, Genesis as _, MomentumEventListener};
+use zenon_chain::momentum::{MomentumStore, ACCOUNT_STORE_PREFIX};
+use zenon_chain::store::{apply_patch, write_frontier_entry};
+use zenon_chain::test_hooks::Moment;
+use zenon_chain::{
+    AdmissionWaitPolicy, Chain, ChainError, ChainTestHooks, Genesis as _, MomentumEventListener,
+    PriceGrace,
+};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::errors::fail_if_err;
+use zenon_common::logs::SaveLogs;
 use zenon_common::math::{WireInt, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::storage::{KvError, KvIter, KvRead, MemKv};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
-    Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
-    SPORK_CONTRACT, STAKE_CONTRACT, ZERO_TOKEN_STANDARD, ZNN_TOKEN_STANDARD,
+    Address, Hash, HashHeight, BRIDGE_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT,
+    QSR_TOKEN_STANDARD, SPORK_CONTRACT, STAKE_CONTRACT, ZERO_TOKEN_STANDARD, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::{Consensus, ConsensusVerifier};
+use zenon_genesis::config::make_embedded_genesis_config;
 use zenon_genesis::mock as g;
 use zenon_genesis::mock::MockKeyPair as KeyPair;
 use zenon_node::mock::{
-    new_mock_zenon, new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
+    new_mock_zenon, new_mock_zenon_with_genesis, new_mock_zenon_with_params, MockZenon,
+    MockZenonImpl, SKIP_VM_CHANGES,
 };
 use zenon_node::zenon::Zenon;
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumContent,
-    MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+    MomentumTransaction, Nonce, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
-use zenon_pow::dp::{max_contract_blocks, MIN_RESOURCE_PRICE};
+use zenon_p2p::BoxFuture;
+use zenon_pow::dp::{max_contract_blocks, DynamicPlasma, MIN_RESOURCE_PRICE};
+use zenon_pow::pow::{get_data_hash, get_pow_nonce};
+use zenon_protocol::attribution::BatchAttribution;
+use zenon_protocol::blocks_reply::{build_blocks_reply, read_served_momentum};
 use zenon_protocol::downloader::{
-    AbsoluteHashFetcherFn, BlockFetcherFn, Config as DownloaderConfig, Downloader,
-    RelativeHashFetcherFn,
+    Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer,
 };
+use zenon_protocol::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
 use zenon_protocol::{
     new_chain_bridge_with_clock, tokio_now, ChainBridge, ChainBridgeImpl, ChainManager,
-    Error as ProtoError, FatalHandler, ProtocolManager, SteppedClock, TxPool, PROTOCOL_VERSIONS,
+    Error as ProtoError, FatalHandler, ProtocolManager, SteppedClock, TxPool,
 };
 use zenon_store::Patch;
 use zenon_vm::verifier::{
     max_momentum_content_with_params, new_verifier_with_params, AccountBlockVerifier,
-    CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError,
+    CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError, MAINNET_CHAIN_IDENTIFIER,
 };
 use zenon_vm::{
-    canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor,
+    canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor, VmError,
     VmExecError,
 };
 
@@ -86,10 +106,8 @@ fn make_canonical_plasma_fn(params: Arc<ProtocolParams>) -> CanonicalBasePlasmaF
         let Some(ch) = chain_opt else {
             return Err(VerifierError::Other("chain missing".into()));
         };
-        canonical_base_plasma_with_params(ch, block, Arc::clone(&params)).map_err(|err| match err {
-            VmExecError::Verifier(v) => v,
-            other => VerifierError::Other(other.to_string()),
-        })
+        canonical_base_plasma_with_params(ch, block, Arc::clone(&params))
+            .map_err(VmExecError::into_verifier_error)
     })
 }
 
@@ -128,8 +146,7 @@ fn side_chain_rejected(err: &ProtoError) -> Option<SideChainRejectedRef<'_>> {
 /// commit to (an account block's hash, signature or public-key fields, an auto-receive
 /// `ChangesHash`, or the `ChangesHash` of a momentum with content) is refused as
 /// `UncommittedBody`: the serving peer is quarantined, but the candidate is not remembered, so
-/// its bytes are verified again on the next delivery. go-zenon `dev` refused the same candidates
-/// as `SideChainRejected` remembered by the served bytes (`ErrSideChainKnownInvalid` on retry).
+/// its bytes are verified again on the next delivery.
 fn uncommitted_body(err: &ProtoError) -> Option<SideChainRejectedRef<'_>> {
     let mut cur = Some(err);
     while let Some(e) = cur {
@@ -368,6 +385,13 @@ fn producer_momentum(z: &Arc<MockZenonImpl>, previous: &Momentum, height: u64) -
     signed_by(m, &kp)
 }
 
+/// Like [`attacker_momentum`], with data, which no momentum may have.
+fn momentum_with_data(previous: &Momentum, height: u64) -> Momentum {
+    let mut m = unsigned_momentum(previous, height);
+    m.data = vec![1];
+    signed_by(m, &g::USER1)
+}
+
 fn detailed_of(momentums: &[Momentum]) -> Vec<Arc<DetailedMomentum>> {
     momentums
         .iter()
@@ -522,7 +546,14 @@ fn new_restore_fixture(two_blocks: bool) -> RestoreFixture {
     let receive = supervisor
         .generate_from_template(&mut recv_tmpl, Some(&*signer))
         .unwrap();
-    fail_if_err(z.broadcaster().create_account_block(receive.clone()));
+    let chain = z.chain();
+    fail_if_err(
+        z.broadcaster()
+            .create_account_block(receive.clone(), &|receive| {
+                let insert = chain.acquire_insert("receive");
+                chain.add_account_block_transaction(&insert, receive)
+            }),
+    );
 
     let expected_blocks = if two_blocks {
         z.insert_send_block(
@@ -581,12 +612,16 @@ impl RestoreFixture {
     }
 
     fn generate_send(&self) -> AccountBlockTransaction {
+        self.generate_send_of(1)
+    }
+
+    fn generate_send_of(&self, amount: i64) -> AccountBlockTransaction {
         let mut tmpl = AccountBlock {
             block_type: BLOCK_TYPE_USER_SEND,
             address: g::USER1.address,
             to_address: g::USER2.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: WireInt::from(1_i64),
+            amount: WireInt::from(amount),
             ..AccountBlock::default()
         };
         let signer = kp_signer(&g::USER1);
@@ -625,8 +660,14 @@ impl RestoreFixture {
 }
 
 async fn expect_quarantined_by(bridge: Arc<dyn ChainBridge>, err: &ProtoError, want: bool) {
-    let pm =
-        ProtocolManager::new_with_clock_and_fatal(1, 1, bridge, tokio_now(), panic_fatal_handler());
+    let pm = ProtocolManager::new_with_clock_and_fatal(
+        1,
+        1,
+        bridge,
+        tokio_now(),
+        panic_fatal_handler(),
+        None,
+    );
     pm.report_import_failure("serving-peer", err);
     assert_eq!(
         pm.quarantined("serving-peer"),
@@ -676,7 +717,9 @@ fn test_insert_chain_momentum_bytes_replace_pool_copy_of_same_block() {
 
     let pool_copy = byte_different_copy(&f.receive.block);
     f.bridge
-        .add_account_blocks(&[pool_copy])
+        .add_account_blocks(&[pool_copy], &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .expect("add pool copy");
 
     let (_, err) = f.bridge.insert_chain(&[Arc::clone(&f.detailed)]);
@@ -828,7 +871,12 @@ fn test_insert_chain_failed_momentum_keeps_pool_copy_and_descendant() {
     let f = new_restore_fixture(false);
 
     f.bridge
-        .add_account_blocks(std::slice::from_ref(&f.receive.block))
+        .add_account_blocks(
+            std::slice::from_ref(&f.receive.block),
+            &CancellationToken::new(),
+        )
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
     let descendant = f.generate_receive(&f.sends[1]);
     f.add_to_pool(descendant.clone());
@@ -934,7 +982,9 @@ fn test_insert_chain_second_block_failure_restores_first_block_replacement() {
 
     let pool_copy = byte_different_copy(&first);
     f.bridge
-        .add_account_blocks(std::slice::from_ref(&pool_copy))
+        .add_account_blocks(std::slice::from_ref(&pool_copy), &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
     let descendant = f.generate_send();
     f.add_to_pool(descendant.clone());
@@ -959,9 +1009,9 @@ fn test_insert_chain_second_block_failure_restores_first_block_replacement() {
             .contains(&VerifierError::AbSignatureInvalid.to_string()),
         "got {err}"
     );
-    assert_eq!(f.counting.snapshots(), 1);
     assert_eq!(f.counting.force_added(), vec![first.identifier()]);
-    assert_eq!(f.counting.restores(), 1);
+    // Nothing of it was in the pool, so there is nothing to bring back.
+    assert_eq!((f.counting.snapshots(), f.counting.restores()), (0, 0));
 
     assert_eq!(
         f.z.chain()
@@ -985,6 +1035,93 @@ fn test_insert_chain_second_block_failure_restores_first_block_replacement() {
     f.z.stop_panic();
 }
 
+/// Calls `look` whenever somebody asks `hooks`' chain for its frontier, until the next
+/// [`ChainTestHooks::interrupt_frontier_store`].
+fn look_at_every_frontier_read(hooks: &Arc<ChainTestHooks>, look: &Arc<dyn Fn() + Send + Sync>) {
+    let (again, look) = (Arc::clone(hooks), Arc::clone(look));
+    hooks.interrupt_frontier_store(Moment::Before, move || {
+        look();
+        look_at_every_frontier_read(&again, &look);
+    });
+}
+
+/// go-zenon-v1 executes a momentum on an overlay of its own (`MomentumVM.ApplyMomentum`), so
+/// nobody sees anything of one that turns out to be invalid. A peer can alter what no hash covers,
+/// so everybody can send such a momentum as soon as the real one is out.
+#[test]
+fn an_invalid_momentum_is_not_seen_in_the_pool_while_it_is_executed() {
+    let f = new_restore_fixture(true);
+    let [first, second] = &f.detailed.account_blocks[..] else {
+        panic!("two blocks");
+    };
+    assert_eq!(
+        [first.address, second.address],
+        [g::USER1.address, g::USER2.address]
+    );
+
+    // USER1 has other blocks pending, and one more is about to be admitted. USER2 has none.
+    let other = f.generate_send_of(2);
+    f.add_to_pool(other.clone());
+    let descendant = f.generate_send_of(3);
+    f.add_to_pool(descendant.clone());
+    let coming = f.generate_send_of(4).block;
+    assert_eq!(other.block.height, first.height);
+
+    let mut broken = second.clone();
+    broken.signature[0] ^= 0xff;
+    let altered = Arc::new(DetailedMomentum {
+        momentum: f.detailed.momentum.clone(),
+        account_blocks: vec![first.clone(), broken],
+    });
+
+    type Seen = (Vec<Hash>, Vec<Hash>, HashHeight, Option<String>);
+    let look = {
+        let (chain, supervisor) = (f.z.chain(), Arc::clone(&f.supervisor));
+        move || -> Seen {
+            let hashes = |blocks: Vec<AccountBlock>| blocks.iter().map(|b| b.hash).collect();
+            let user1 = chain.get_account_store_for_readers(g::USER1.address);
+            (
+                hashes(chain.get_all_uncommitted_account_blocks()),
+                hashes(chain.get_uncommitted_account_blocks_by_address(g::USER1.address)),
+                user1.identifier().unwrap(),
+                supervisor
+                    .apply_block(&mut coming.clone())
+                    .err()
+                    .map(|err| err.to_string()),
+            )
+        }
+    };
+    let before = look();
+    let pending = vec![other.block.hash, descendant.block.hash];
+    let top = descendant.block.identifier();
+    assert_eq!(before, (pending.clone(), pending, top, None));
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record: Arc<dyn Fn() + Send + Sync> = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move || {
+            let now = look();
+            seen.lock().push(now);
+        })
+    };
+    look_at_every_frontier_read(&f.counting, &record);
+    let (_, err) = f.bridge.insert_chain(&[altered]);
+    f.counting.interrupt_frontier_store(Moment::Before, || {});
+    let err = err.expect("broken signature must fail").to_string();
+    assert!(
+        err.contains(&VerifierError::AbSignatureInvalid.to_string()),
+        "{err}"
+    );
+    assert_eq!(f.counting.force_added(), vec![first.identifier()]);
+
+    let seen = std::mem::take(&mut *seen.lock());
+    assert!(seen.len() > 5, "{}", seen.len());
+    for (index, now) in seen.iter().enumerate() {
+        assert_eq!(*now, before, "at read {index} of {}", seen.len());
+    }
+    f.z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool() {
     let f = new_restore_fixture(false);
@@ -1000,20 +1137,32 @@ fn test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool() 
     let genuine = f.detailed.account_blocks[0].clone();
     let max_blocks = f.z.params().max_account_blocks_in_momentum;
     let oversized = vec![genuine.clone(); max_blocks + 1];
-    let cases: [(&str, Vec<AccountBlock>); 4] = [
-        ("oversized list", oversized),
-        ("length mismatch", vec![genuine, second_block.clone()]),
-        ("identifier mismatch", vec![second_block.clone()]),
-        ("empty list", vec![]),
+    let size =
+        |blocks| format!("detailed momentum content size mismatch: headers=1 blocks={blocks}");
+    let cases: [(&str, Vec<AccountBlock>, String); 4] = [
+        ("oversized list", oversized, size(max_blocks + 1)),
+        (
+            "length mismatch",
+            vec![genuine, second_block.clone()],
+            size(2),
+        ),
+        (
+            "identifier mismatch",
+            vec![second_block.clone()],
+            "detailed momentum content mismatch at index 0: ".into(),
+        ),
+        ("empty list", vec![], size(0)),
     ];
-    for (name, blocks) in cases {
+    for (name, blocks, text) in cases {
         let detailed = Arc::new(DetailedMomentum {
             momentum: f.detailed.momentum.clone(),
             account_blocks: blocks,
         });
         let (_, err) = f.bridge.insert_chain(&[detailed]);
-        assert!(err.is_some(), "{name}: expected an error");
-        assert_eq!(f.counting.snapshots(), 0, "{name}: snapshots");
+        let err = err.unwrap_or_else(|| panic!("{name}: expected an error"));
+        assert!(err.is_uncommitted_body(), "{name}: {err}");
+        assert!(err.to_string().contains(&text), "{name}: {err}");
+        assert!(f.counting.force_added().is_empty(), "{name}: executed");
         assert_eq!(
             f.z.chain()
                 .get_frontier_momentum_store()
@@ -1029,7 +1178,8 @@ fn test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool() 
     // The well-formed momentum still inserts through the same bridge.
     let (_, err) = f.bridge.insert_chain(&[Arc::clone(&f.detailed)]);
     assert!(err.is_none(), "genuine momentum failed: {err:?}");
-    assert_eq!(f.counting.snapshots(), 1);
+    let genuine = f.detailed.account_blocks[0].identifier();
+    assert_eq!(f.counting.force_added(), vec![genuine]);
     f.z.stop_panic();
 }
 
@@ -1044,8 +1194,11 @@ fn test_insert_chain_rejects_prefetched_blocks_out_of_content_order() {
         account_blocks: vec![blocks[1].clone(), blocks[0].clone()],
     });
     let (_, err) = f.bridge.insert_chain(&[swapped]);
-    assert!(err.is_some());
-    assert_eq!(f.counting.snapshots(), 0);
+    let err = err.expect("blocks out of content order");
+    assert!(err.is_uncommitted_body(), "{err}");
+    let text = "detailed momentum content mismatch at index 0: ";
+    assert!(err.to_string().contains(text), "{err}");
+    assert!(f.counting.force_added().is_empty());
     assert_eq!(
         f.z.chain()
             .get_frontier_momentum_store()
@@ -1082,7 +1235,7 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         err.is_some(),
         "expected duplicate prefetched blocks to fail"
     );
-    assert_eq!(f.counting.snapshots(), 0);
+    assert!(f.counting.force_added().is_empty());
     assert_eq!(
         f.z.chain()
             .get_frontier_momentum_store()
@@ -1092,9 +1245,8 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         f.previous
     );
 
-    // A momentum whose content lists the same header twice, with a matching
-    // block list, is rejected before the pool is touched rather than left
-    // for the verifier.
+    // A momentum whose content lists the same header twice, with a matching block list, is
+    // rejected before the pool is touched: the block does not extend itself.
     let mut dup_m = f.detailed.momentum.clone();
     dup_m.content = MomentumContent(vec![dup_m.content[0], dup_m.content[0]]);
     let dup_content = Arc::new(DetailedMomentum {
@@ -1102,8 +1254,10 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         account_blocks: vec![blocks[0].clone(), blocks[0].clone()],
     });
     let (_, err) = f.bridge.insert_chain(&[dup_content]);
-    assert!(err.is_some(), "expected duplicated content headers to fail");
-    assert_eq!(f.counting.snapshots(), 0);
+    let err = err.expect("a header listed twice");
+    let text = "account-block previous block is missing";
+    assert!(err.to_string().contains(text), "{err}");
+    assert!(f.counting.force_added().is_empty());
     assert_eq!(
         f.z.chain()
             .get_frontier_momentum_store()
@@ -1246,6 +1400,109 @@ fn test_insert_chain_side_chain_restored_when_later_candidate_fails() {
     f.z.stop_panic();
 }
 
+/// Once an import is over and nobody reads, the store keeps nothing of what it rolled back,
+/// whichever branch stays and whatever waits in the pool.
+#[test]
+fn an_import_makes_the_store_keep_nothing_of_a_branch() {
+    let f = new_fork_fixture(6, 7);
+    let chain = f.z.chain();
+    let kept = || {
+        let view = chain.momentum_pool().frontier_view();
+        view.height_log().removed_bytes()
+    };
+    let mut refused = f.fork[..1].to_vec();
+    refused.extend(invalid_tail(f.fork[0].momentum.clone(), 9));
+
+    for sender in [&g::USER3, &g::USER4] {
+        let pending = AccountBlock {
+            address: sender.address,
+            to_address: g::USER2.address,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from(1_i64),
+            ..AccountBlock::default()
+        };
+        f.z.insert_send_block(pending, None, SKIP_VM_CHANGES);
+        // Only what is in the files has to be kept.
+        chain.drain_storage().unwrap();
+        let (counting, _v, bridge) = new_side_chain_bridge(&f.z);
+        let (_, err) = bridge.insert_chain(&refused);
+        assert!(err.is_some());
+        assert_eq!(counting.rollbacks(), 2);
+        expect_chain_equals(&chain, &f.original);
+        assert!(chain.account_pool().has_uncommitted_blocks(sender.address));
+        assert_eq!(kept(), 0);
+    }
+
+    chain.drain_storage().unwrap();
+    let (_c, _v, bridge) = new_side_chain_bridge(&f.z);
+    let reader = chain.get_frontier_momentum_store().unwrap();
+    let (_, err) = bridge.insert_chain(&f.fork);
+    assert!(err.is_none(), "{err:?}");
+    expect_frontier_at(&chain, &f.fork.last().unwrap().momentum);
+    assert!(kept() > 0);
+    drop(reader);
+    assert_eq!(kept(), 0);
+    f.z.stop_panic();
+}
+
+/// With Dynamic Plasma active, how old a block's acknowledgement may be depends on the chain. The
+/// pool reads that for the block it is asked about and is no reader afterwards (go-zenon-v1
+/// `AccountPool.addAccountBlockTransaction` releases its view before it returns).
+#[test]
+fn under_dynamic_plasma_the_pool_is_no_reader_of_the_chain() {
+    let (z, _) = setup_dynamic_plasma_chain();
+    let chain = z.chain();
+    let from = |sender: &KeyPair| AccountBlock {
+        address: sender.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(1_i64),
+        ..AccountBlock::default()
+    };
+    z.insert_send_block(from(&g::USER3), None, SKIP_VM_CHANGES);
+    z.insert_new_momentum();
+    let below = frontier_momentum(&z);
+    let older = below.identifier();
+    z.insert_new_momentum();
+
+    // Checking this one takes a look at the momentum it acknowledges.
+    let pending = AccountBlock {
+        momentum_acknowledged: older,
+        ..from(&g::USER3)
+    };
+    z.insert_send_block(pending, None, SKIP_VM_CHANGES);
+    assert!(chain
+        .account_pool()
+        .has_uncommitted_blocks(g::USER3.address));
+
+    // Nothing else holds what it was before the storage is written.
+    let staged = chain.momentum_pool().shared_staged_view().load();
+    chain.drain_storage().unwrap();
+    assert_eq!(Arc::strong_count(&staged), 1);
+    drop(staged);
+
+    // A momentum that is taken back because an index refuses it is not announced to the pool.
+    let frontier = frontier_momentum(&z).identifier();
+    let insert = chain.acquire_insert("test");
+    let removed = chain.capture_branch_above(&insert, older).unwrap();
+    assert_eq!(removed[0].detailed.momentum.identifier(), frontier);
+    chain.rollback_to(&insert, older).unwrap();
+    let index = chain.timestamp_index();
+    index.truncate_to_id(below.previous());
+    index.push_with_hash(older, u64::MAX).unwrap();
+    let again = MomentumTransaction::new(
+        removed[0].detailed.momentum.clone(),
+        removed[0].changes.clone(),
+    );
+    let refused = chain.add_momentum_transaction(&insert, again);
+    assert!(refused.is_err(), "the index has a later time already");
+    assert_eq!(frontier_momentum(&z).identifier(), older);
+    let view = chain.momentum_pool().frontier_view();
+    assert_eq!(view.height_log().removed_bytes(), 0);
+    drop(insert);
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_restore_boundary_at_removed_branch_length() {
     for (name, committed, restored) in [
@@ -1257,11 +1514,16 @@ fn test_insert_chain_restore_boundary_at_removed_branch_length() {
         assert_eq!(f.removed, 2);
         let (counting, _v, bridge) = new_side_chain_bridge(&f.z);
 
+        // Another state than its changes hash says, which shows once it is executed.
+        let last = &f.fork[committed - 1].momentum;
+        let bad = producer_momentum(&f.z, last, last.height + 1);
         let mut candidates = f.fork[..committed].to_vec();
-        candidates.extend(invalid_tail(f.fork[committed - 1].momentum.clone(), 10));
+        candidates.extend(detailed_of(std::slice::from_ref(&bad)));
+        candidates.extend(invalid_tail(bad, 10));
 
         let (idx, err) = bridge.insert_chain(&candidates);
-        assert!(err.is_some(), "{name}: expected rejection");
+        let verdict = err.as_ref().and_then(ProtoError::verifier_error);
+        assert_eq!(verdict, Some(&VerifierError::MChangesHashInvalid), "{name}");
         assert_eq!(idx, committed, "{name}: index");
         if restored {
             assert_eq!(counting.rollbacks(), 2, "{name}");
@@ -1287,6 +1549,270 @@ fn test_insert_chain_restore_boundary_at_removed_branch_length() {
         expect_frontier_at(&f.z.chain(), &f.fork.last().unwrap().momentum);
         f.z.stop_panic();
     }
+}
+
+/// The peer `err`, met at `batch[index]`, is held against. `session` listed the batch, and every
+/// momentum came from a peer named after its position.
+fn blamed_for(batch: &[Arc<DetailedMomentum>], index: usize, err: &ProtoError) -> String {
+    let attribution = BatchAttribution {
+        session: "session".into(),
+        deliverers: (0..batch.len()).map(|i| i.to_string().into()).collect(),
+    };
+    attribution
+        .culprit(batch, index, err)
+        .map_or_else(|| "nobody".to_owned(), ToString::to_string)
+}
+
+/// `d` with an account-block its momentum does not list.
+fn with_unlisted_block(d: &Arc<DetailedMomentum>) -> Arc<DetailedMomentum> {
+    clone_detailed_with(d, |d| {
+        d.account_blocks.push(AccountBlock::default());
+    })
+}
+
+/// go-zenon-v1 `TestReorgSideChainKeepsWinningPrefixOnLateFailure` and
+/// `TestReorgSideChainCanonicalLeadPartialWinAttribution`.
+#[test]
+fn test_insert_chain_side_chain_keeps_a_winning_prefix_whatever_fails_behind_it() {
+    type Spoil = fn(&Arc<MockZenonImpl>, &mut DetailedMomentum);
+    let cases: [(&str, Spoil, &str); 4] = [
+        (
+            "future timestamp",
+            |z, d| {
+                let key = elected_key(z, d.momentum.timestamp_time());
+                let now = z.params().clock.now();
+                let now = now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+                d.momentum.timestamp_unix = now.as_secs() + 600;
+                d.momentum.timestamp = None;
+                d.momentum = signed_by(d.momentum.clone(), &key);
+            },
+            "deliverer",
+        ),
+        (
+            "changes hash",
+            |z, d| {
+                let key = elected_key(z, d.momentum.timestamp_time());
+                d.momentum.changes_hash = Hash::new(b"another state");
+                d.momentum = signed_by(d.momentum.clone(), &key);
+            },
+            "session",
+        ),
+        (
+            "signature",
+            |_, d| d.momentum.signature[0] ^= 0xff,
+            "deliverer",
+        ),
+        (
+            "body",
+            |_, d| d.account_blocks.push(AccountBlock::default()),
+            "deliverer",
+        ),
+    ];
+    for canonical_lead in [0usize, 2] {
+        for (name, spoil, blamed) in cases {
+            let f = new_fork_fixture(7, 9);
+            let (counting, _v, bridge) = new_side_chain_bridge(&f.z);
+            let mut batch = prefetch_above(&f.z, 5 - canonical_lead as u64, 5);
+            batch.extend(f.fork.iter().cloned());
+            let last = batch.len() - 1;
+            batch[last] = clone_detailed_with(&batch[last], |d| spoil(&f.z, d));
+
+            let (idx, err) = bridge.insert_chain(&batch);
+            let err = err.unwrap_or_else(|| panic!("{name}: must fail"));
+            assert_eq!(idx, last, "{name}: {err:?}");
+            assert!(err.quarantines_peer(), "{name}: {err:?}");
+            let want = match blamed {
+                "deliverer" => last.to_string(),
+                other => other.to_owned(),
+            };
+            assert_eq!(blamed_for(&batch, idx, &err), want, "{name}: {err:?}");
+            assert_eq!(counting.rollbacks(), 1, "{name}");
+            expect_frontier_at(&f.z.chain(), &f.fork[2].momentum);
+
+            let (_, err) = bridge.insert_chain(&f.fork);
+            assert!(err.is_none(), "{name}: genuine tail failed: {err:?}");
+            expect_frontier_at(&f.z.chain(), &f.fork[3].momentum);
+            f.z.stop_panic();
+        }
+    }
+}
+
+/// go-zenon-v1 `TestReorgSideChainStaticFailureAtFrontierPlusOneRejectsBeforeRollback`: the
+/// momentums before the bad one only reach the height of the current chain.
+#[test]
+fn test_insert_chain_side_chain_static_failure_without_a_winning_prefix_does_not_roll_back() {
+    for at in 0..=2usize {
+        let f = new_fork_fixture(7, 9);
+        let (counting, _v, bridge) = new_side_chain_bridge(&f.z);
+        let mut batch = f.fork.clone();
+        batch[at] = clone_detailed_with(&batch[at], |d| d.momentum.signature[0] ^= 0xff);
+
+        let (idx, err) = bridge.insert_chain(&batch);
+        let err = err.expect("invalid signature");
+        assert_eq!(idx, at, "{err:?}");
+        assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+        assert_eq!(counting.rollbacks(), 0, "at {at}");
+        expect_chain_equals(&f.z.chain(), &f.original);
+        f.z.stop_panic();
+    }
+}
+
+/// A momentum whose account-blocks are not the ones it lists says nothing about the ones before
+/// it.
+#[test]
+fn test_insert_chain_malformed_body_only_fails_the_momentum_it_came_with() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let extension = build_fork(&z, 6, 8, 1);
+    let (counting, _v, bridge) = new_side_chain_bridge(&z);
+
+    let batch = [extension[0].clone(), with_unlisted_block(&extension[1])];
+    let (idx, err) = bridge.insert_chain(&batch);
+    let err = err.expect("one block too many");
+    assert_eq!(idx, 1);
+    assert!(uncommitted_body(&err).is_some(), "{err:?}");
+    assert_eq!(blamed_for(&batch, idx, &err), "1");
+    expect_frontier_at(&z.chain(), &extension[0].momentum);
+
+    // At the head of a side chain it is found before anything is rolled back.
+    let mut fork = build_fork(&z, 6, 9, 2);
+    let before = snapshot_chain(&z.chain());
+    fork[0] = with_unlisted_block(&fork[0]);
+    let (idx, err) = bridge.insert_chain(&fork);
+    let err = err.expect("one block too many");
+    assert_eq!(idx, 0);
+    assert!(uncommitted_body(&err).is_some(), "{err:?}");
+    assert_eq!(counting.rollbacks(), 0);
+    expect_chain_equals(&z.chain(), &before);
+
+    // Neither is it looked at in a batch that has no place on the chain.
+    let (_, err) = bridge.insert_chain(&[with_unlisted_block(&fork[2])]);
+    let err = err.expect("no parent");
+    assert!(err.is_batch_misplaced(), "{err:?}");
+    z.stop_panic();
+}
+
+/// go-zenon-v1 checks the header of a momentum before its account-blocks and its signature. The
+/// peer that listed an invalid header answers for it, whatever another peer served with it.
+#[test]
+fn test_insert_chain_invalid_header_is_the_verdict_whatever_else_is_wrong() {
+    type Spoil = fn(&mut DetailedMomentum);
+    let body: [(&str, Spoil); 5] = [
+        ("nothing", |_| {}),
+        ("missing block", |d| d.account_blocks.clear()),
+        ("unlisted block", |d| {
+            d.account_blocks.push(AccountBlock::default());
+        }),
+        ("no signature", |d| d.momentum.signature.clear()),
+        ("not the elected producer", |d| {
+            d.momentum = signed_by(d.momentum.clone(), &g::USER1);
+        }),
+    ];
+    for (name, spoil) in body {
+        let z = new_mock_zenon();
+        z.insert_momentums_to(6);
+        let honest = build_fork(&z, 6, 7, 1).remove(0);
+        assert_eq!(honest.account_blocks.len(), 1);
+        let (_c, _v, bridge) = new_side_chain_bridge(&z);
+        let before = snapshot_chain(&z.chain());
+
+        let batch = [clone_detailed_with(&honest, |d| {
+            let key = elected_key(&z, d.momentum.timestamp_time());
+            d.momentum.data = b"a momentum has none".to_vec();
+            d.momentum = signed_by(d.momentum.clone(), &key);
+            spoil(d);
+        })];
+        let (idx, err) = bridge.insert_chain(&batch);
+        let err = err.expect("data in a momentum");
+        assert!(side_chain_rejected(&err).is_some(), "{name}: {err:?}");
+        assert!(
+            err.to_string()
+                .contains(&VerifierError::MDataMustBeZero.to_string()),
+            "{name}: {err}"
+        );
+        assert_eq!(blamed_for(&batch, idx, &err), "session", "{name}");
+        expect_chain_equals(&z.chain(), &before);
+        z.stop_panic();
+    }
+
+    // A block that can't be executed.
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let honest = build_fork(&z, 6, 7, 1).remove(0);
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let batch = [clone_detailed_with(&honest, |d| {
+        let block = &mut d.account_blocks[0];
+        block.amount = WireInt::from(i64::MAX);
+        block.hash = block.compute_hash();
+        block.signature = g::USER1.sign(block.hash.bytes()).to_vec();
+        let mut momentum = d.momentum.clone();
+        momentum.content = MomentumContent(vec![block.header()]);
+        momentum.data = b"a momentum has none".to_vec();
+        let key = elected_key(&z, momentum.timestamp_time());
+        d.momentum = signed_by(momentum, &key);
+    })];
+    let (idx, err) = bridge.insert_chain(&batch);
+    let err = err.expect("data in a momentum");
+    assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+    assert_eq!(blamed_for(&batch, idx, &err), "session", "{err:?}");
+    z.stop_panic();
+}
+
+/// The prices of a momentum follow from its account-blocks, so go-zenon-v1 looks at them only once
+/// these are the ones it lists (`verifyMomentumContent`). None listed is no exception.
+#[test]
+fn test_insert_chain_unlisted_block_is_the_verdict_before_the_prices() {
+    let (z, _) = setup_dynamic_plasma_chain();
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let mut momentum = build_signed_extension_momentum(&z, Vec::new())
+        .momentum
+        .clone();
+    assert!(momentum.content.is_empty());
+    momentum.next_fusion_price += 1;
+    let key = elected_key(&z, momentum.timestamp_time());
+    let alone = detailed_of(&[signed_by(momentum, &key)]);
+
+    // Nothing but its presence is wrong with the block.
+    let unlisted = [clone_detailed_with(&alone[0], |d| {
+        let mut block = AccountBlock::default();
+        block.hash = block.compute_hash();
+        d.account_blocks.push(block);
+    })];
+    let (idx, err) = bridge.insert_chain(&unlisted);
+    let err = err.expect("one block too many");
+    assert!(uncommitted_body(&err).is_some(), "{err:?}");
+    assert_eq!(blamed_for(&unlisted, idx, &err), "0", "{err:?}");
+
+    let (idx, err) = bridge.insert_chain(&alone);
+    let err = err.expect("a price that does not follow");
+    assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+    assert_eq!(blamed_for(&alone, idx, &err), "session", "{err:?}");
+    z.stop_panic();
+}
+
+/// The hash of a version 1 momentum leaves its prices out, so the peer that served them answers
+/// for them and the hash stays usable (go-zenon-v1 `VerifyMomentum`, step 8).
+#[test]
+fn test_insert_chain_prices_in_a_version_1_momentum_are_blamed_on_the_deliverer() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let honest = build_fork(&z, 6, 7, 1).remove(0);
+    assert_eq!(honest.momentum.version, 1);
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+
+    let batch = [altered(&honest, |m| m.next_work_price = 1)];
+    assert_eq!(
+        batch[0].momentum.compute_hash(),
+        honest.momentum.compute_hash()
+    );
+    for _ in 0..2 {
+        let (idx, err) = bridge.insert_chain(&batch);
+        let err = err.expect("a price in a version 1 momentum");
+        assert!(uncommitted_body(&err).is_some(), "{err:?}");
+        assert_eq!(blamed_for(&batch, idx, &err), "0");
+    }
+    assert!(bridge.insert_chain(&[honest]).1.is_none());
+    z.stop_panic();
 }
 
 #[test]
@@ -1434,7 +1960,9 @@ fn test_insert_chain_fork_head_is_judged_by_its_own_election() {
     let tx = gen_sup
         .generate_momentum(&mut detailed, Some(&*signer))
         .unwrap();
-    other.broadcaster().create_momentum(tx, detailed);
+    other
+        .broadcaster()
+        .create_momentum(&|_| Some((tx.clone(), detailed.clone())));
     other.insert_momentums_to(7);
     let fork = prefetch_above(&other, 5, 7);
     other.stop_panic();
@@ -1547,11 +2075,12 @@ fn test_insert_chain_pre_rollback_rejection_is_remembered_too() {
     let before = snapshot_chain(&z.chain());
 
     let target = momentum_at(&z.chain(), 5);
-    let head = attacker_momentum(&target, 6);
+    let head = momentum_with_data(&target, 6);
     let batch = detailed_of(&[head.clone(), attacker_momentum(&head, 7)]);
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
     assert!(side_chain_rejected(&err).is_some());
     assert!(!err.is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), 0);
@@ -1590,41 +2119,21 @@ async fn test_insert_chain_tampered_copy_does_not_poison_the_genuine_branch() {
         }
         assert_eq!(tampered[0].momentum.hash, fork[0].momentum.hash);
 
-        // The momentum signature is covered by the momentum hash, so that copy is remembered
-        // (go-zenon `dev`); the block signature is a body field the header does not commit to,
-        // so v2 refuses that copy as a non-remembered `UncommittedBody` (C3).
-        let remembered = mode == "momentum signature";
-        let (_, err) = bridge.insert_chain(&tampered);
-        let err = err.expect("tampered must reject");
-        let rejected = if remembered {
-            side_chain_rejected(&err)
-        } else {
-            uncommitted_body(&err)
-        }
-        .unwrap_or_else(|| panic!("mode={mode}: {err:?}"));
-        assert_eq!(
-            rejected.momentum,
-            fork[0].momentum.identifier(),
-            "mode={mode}"
-        );
-        if !remembered {
-            assert!(
-                matches!(
-                    rejected.cause.verifier_error(),
-                    Some(VerifierError::AbSignatureInvalid)
-                ),
-                "mode={mode}: {err:?}"
-            );
-        }
-        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
-
-        let (_, err2) = bridge.insert_chain(&tampered);
-        let err2 = err2.expect("tampered copy must be refused again");
-        if remembered {
-            assert!(err2.is_side_chain_known_invalid(), "mode={mode}: {err2:?}");
-        } else {
-            let again = uncommitted_body(&err2).unwrap_or_else(|| panic!("mode={mode}: {err2:?}"));
-            assert_eq!(again.momentum, fork[0].momentum.identifier(), "mode={mode}");
+        // No hash fixes a signature, so neither copy is remembered and both are checked anew.
+        let (find, verdict): (fn(&ProtoError) -> Option<SideChainRejectedRef<'_>>, _) =
+            if mode == "momentum signature" {
+                (side_chain_rejected, VerifierError::MSignatureInvalid)
+            } else {
+                (uncommitted_body, VerifierError::AbSignatureInvalid)
+            };
+        for delivery in 1..=2 {
+            let (_, err) = bridge.insert_chain(&tampered);
+            let err = err.expect("tampered must reject");
+            let rejected = find(&err).unwrap_or_else(|| panic!("{mode}, {delivery}: {err:?}"));
+            assert_eq!(rejected.momentum, fork[0].momentum.identifier(), "{mode}");
+            assert_eq!(rejected.cause.verifier_error(), Some(&verdict), "{mode}");
+            assert!(bridge.rejected_candidates().is_empty(), "{mode}");
+            expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
         }
 
         let rollbacks = counting.rollbacks();
@@ -1663,7 +2172,7 @@ fn test_insert_chain_rejected_candidate_after_committed_prefix_is_refused_as_ext
     let fork = build_fork(&z, 5, 7, 1);
     let (counting, _v, bridge) = new_side_chain_bridge(&z);
 
-    let bad = attacker_momentum(&fork[1].momentum, 8);
+    let bad = momentum_with_data(&fork[1].momentum, 8);
     let mut batch = fork.clone();
     batch.extend(detailed_of(std::slice::from_ref(&bad)));
 
@@ -1691,15 +2200,13 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
     let (counting, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
 
-    let bad = attacker_momentum(&momentum_at(&z.chain(), 6), 7);
+    let bad = momentum_with_data(&momentum_at(&z.chain(), 6), 7);
     let batch = detailed_of(std::slice::from_ref(&bad));
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
     let rejected = side_chain_rejected(&err).expect("SideChainRejected");
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MProducerInvalid.to_string()));
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MDataMustBeZero));
     assert_eq!(rejected.momentum, bad.identifier());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
@@ -1719,6 +2226,95 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
     z.stop_panic();
 }
 
+/// go-zenon-v1 `isPureHashCommittedHeaderVerdict`: whether the producer was elected is asked
+/// again every time, on an extension and on a side chain. The peer is quarantined all the same.
+#[tokio::test]
+async fn test_insert_chain_verdict_on_the_producer_is_not_remembered() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let (counting, _v, bridge) = new_side_chain_bridge(&z);
+    let before = snapshot_chain(&z.chain());
+    let extension = attacker_momentum(&momentum_at(&z.chain(), 6), 7);
+    let head = attacker_momentum(&momentum_at(&z.chain(), 5), 6);
+    let side = [head.clone(), attacker_momentum(&head, 7)];
+
+    for batch in [detailed_of(&[extension]), detailed_of(&side)] {
+        for _ in 0..2 {
+            let (index, err) = bridge.insert_chain(&batch);
+            let err = err.expect("not the elected producer");
+            assert_eq!(index, 0);
+            assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+            assert_eq!(err.verifier_error(), Some(&VerifierError::MProducerInvalid));
+            assert!(bridge.rejected_candidates().is_empty());
+            expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        }
+    }
+    assert_eq!(counting.rollbacks(), 0);
+    expect_chain_equals(&z.chain(), &before);
+    z.stop_panic();
+}
+
+/// `honest` with an account-block that spends more than its account has.
+fn overspent(z: &Arc<MockZenonImpl>, honest: &Arc<DetailedMomentum>) -> Arc<DetailedMomentum> {
+    clone_detailed_with(honest, |d| {
+        let block = &mut d.account_blocks[0];
+        block.amount = WireInt::from(i64::MAX);
+        block.hash = block.compute_hash();
+        block.signature = g::USER1.sign(block.hash.bytes()).to_vec();
+        let mut momentum = d.momentum.clone();
+        momentum.content = MomentumContent(vec![block.header()]);
+        let key = elected_key(z, momentum.timestamp_time());
+        d.momentum = signed_by(momentum, &key);
+    })
+}
+
+/// go-zenon-v1 has no line of level error for an import, whatever a peer serves.
+#[test]
+fn test_insert_chain_what_a_peer_serves_is_no_error_of_this_node() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let extension = build_fork(&z, 6, 9, 1);
+    let fork = build_fork(&z, 4, 8, 2);
+    let cases = [
+        ("a gap", vec![extension[0].clone(), extension[2].clone()]),
+        ("a parent that is not there", fork[1..].to_vec()),
+        ("a refused block", vec![overspent(&z, &extension[0])]),
+    ];
+    for (what, batch) in cases {
+        let (_c, _v, bridge) = new_side_chain_bridge(&z);
+        let ((_, err), logs) = SaveLogs::of(|| bridge.insert_chain(&batch));
+        assert!(err.is_some(), "{what}");
+        assert!(logs.contains(" level=debug "), "{what}: {logs}");
+        assert!(!logs.contains(" level=error "), "{what}: {logs}");
+    }
+    z.stop_panic();
+}
+
+/// go-zenon-v1 blames the peer for every account-block that fails to execute, and never holds it
+/// against the hash of the momentum.
+#[tokio::test]
+async fn test_insert_chain_block_the_vm_refuses_is_a_body_failure() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let honest = build_fork(&z, 6, 7, 1).remove(0);
+    let overspent = overspent(&z, &honest);
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let before = snapshot_chain(&z.chain());
+
+    for delivery in 1..=2 {
+        let (_, err) = bridge.insert_chain(&[Arc::clone(&overspent)]);
+        let err = err.expect("more than the balance");
+        assert!(err.is_vm_error(VmError::InsufficientBalance), "{err:?}");
+        let failed =
+            uncommitted_body(&err).unwrap_or_else(|| panic!("delivery {delivery}: {err:?}"));
+        assert_eq!(failed.momentum, overspent.momentum.identifier());
+        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        expect_chain_equals(&z.chain(), &before);
+    }
+    assert!(bridge.insert_chain(&[honest]).1.is_none());
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_pool_state_does_not_colour_a_remembered_verdict() {
     for mode in [
@@ -1732,7 +2328,12 @@ fn test_insert_chain_pool_state_does_not_colour_a_remembered_verdict() {
             "genuine copy and descendant" => {
                 assert!(f
                     .bridge
-                    .add_account_blocks(std::slice::from_ref(&f.receive.block))
+                    .add_account_blocks(
+                        std::slice::from_ref(&f.receive.block),
+                        &CancellationToken::new()
+                    )
+                    .refusal
+                    .map_or(Ok(()), Err)
                     .is_ok());
                 let desc = f.generate_receive(&f.sends[1]);
                 let desc_block = desc.block.clone();
@@ -1924,9 +2525,10 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
     crafted.hash = crafted.compute_hash();
 
     for i in 0..3 {
-        let err = bridge.add_account_blocks(std::slice::from_ref(&crafted));
+        let err =
+            bridge.add_account_blocks(std::slice::from_ref(&crafted), &CancellationToken::new());
         assert!(
-            err.is_err(),
+            err.refusal.is_some(),
             "attempt {i}: stale embedded gossip head must be refused"
         );
     }
@@ -1950,8 +2552,12 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
     // and refusing it must NOT drop later valid user blocks in the same peer batch.
     guarded.reset_counts();
     assert!(bridge
-        .add_account_blocks(std::slice::from_ref(&exec.transaction.block))
-        .is_err());
+        .add_account_blocks(
+            std::slice::from_ref(&exec.transaction.block),
+            &CancellationToken::new()
+        )
+        .refusal
+        .is_some());
     assert_eq!(guarded.get_momentum_store_calls(), 0);
 
     let gen_supervisor =
@@ -1980,8 +2586,12 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
     guarded.reset_counts();
     assert!(
         bridge
-            .add_account_blocks(&[exec.transaction.block.clone(), user_tx.block.clone()])
-            .is_err(),
+            .add_account_blocks(
+                &[exec.transaction.block.clone(), user_tx.block.clone()],
+                &CancellationToken::new()
+            )
+            .refusal
+            .is_some(),
         "mixed batch containing stale embedded receive must report policy error"
     );
     assert_eq!(guarded.get_momentum_store_calls(), 0);
@@ -2205,22 +2815,23 @@ fn altered(d: &Arc<DetailedMomentum>, f: impl FnOnce(&mut Momentum)) -> Arc<Deta
 }
 
 #[test]
-fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault() {
+fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_the_break() {
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let genuine = build_fork(&z, 6, 8, 1);
     let (counting, _v, bridge) = new_side_chain_bridge(&z);
 
-    // Case A: index 0 has wrong hash -> blamed on index 0, ErrMHashInvalid (not BatchRejected)
+    // Case A: index 0 is not what its hash names. The batch does not chain either, and Go checks
+    // that first -> index 1, BatchRejected
     let mut garbage = unsigned_momentum(&momentum_at(&z.chain(), 6), 7);
     garbage.hash = Hash::new(b"a hash no momentum has");
     let (idx, err) = bridge.insert_chain(&[detailed_of(&[garbage])[0].clone(), genuine[1].clone()]);
     let err = err.expect("must refuse");
-    assert_eq!(idx, 0);
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MHashInvalid.to_string()));
-    assert!(!err.is_batch_rejected());
+    assert_eq!(idx, 1);
+    assert!(err.is_batch_rejected());
+    assert!(err.quarantines_peer());
+    assert!(!err.poisons_candidate_hash());
+    assert!(err.to_string().contains("do not chain"));
     assert_eq!(counting.rollbacks(), 0);
 
     // Case B: two valid hashes that don't link -> index 1, BatchRejected(ERR_BATCH_REJECTED)
@@ -2229,7 +2840,7 @@ fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault() {
     let err = err.expect("must refuse");
     assert_eq!(idx, 1);
     assert!(err.is_batch_rejected());
-    assert!(err.is_batch_rejected());
+    assert!(err.quarantines_peer());
     assert!(err.to_string().contains("do not chain"));
 
     // Genuine still inserts
@@ -2249,17 +2860,20 @@ fn test_insert_chain_shape_refusal_is_a_verdict_on_the_batch() {
     let err = err.expect("not longer refused");
     assert_eq!(idx, 1);
     assert!(err.is_batch_inconclusive());
+    assert!(!err.quarantines_peer());
 
     let fork = build_fork(&z, 4, 6, 2);
     let (idx, err) = bridge.insert_chain(&fork[1..]);
     let err = err.expect("unlinkable refused");
     assert_eq!(idx, 0);
     assert!(err.is_batch_misplaced());
+    assert!(!err.quarantines_peer());
     z.stop_panic();
 }
 
+/// Go reports the shape of the batch and does not look for a momentum that is not its hash.
 #[test]
-fn test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash() {
+fn test_insert_chain_shape_refusal_is_not_blamed_on_a_candidate_that_is_not_its_hash() {
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
@@ -2267,18 +2881,15 @@ fn test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash
     let mut not_longer = prefetch_above(&z, 4, 5);
     not_longer.extend(build_fork(&z, 5, 6, 2));
 
-    // Altered bytes under known hash -> blamed on index 0, NOT a batch verdict
     let mut bad_known = not_longer.clone();
     bad_known[0] = altered(&bad_known[0], |m| {
         m.data = b"not the data this momentum was hashed with".to_vec();
     });
     let (idx, err) = bridge.insert_chain(&bad_known);
     let err = err.expect("altered refused");
-    assert_eq!(idx, 0);
-    assert!(!err.is_batch_rejected());
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MHashInvalid.to_string()));
+    assert_eq!(idx, 1);
+    assert!(err.is_batch_inconclusive());
+    assert!(!err.quarantines_peer());
     z.stop_panic();
 }
 
@@ -2286,7 +2897,7 @@ fn test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash
 // 9. chain_bridge_content_bound_test.go
 // =============================================================================
 
-fn content_blocks(n: usize) -> (MomentumContent, Vec<AccountBlock>) {
+fn content_blocks(n: usize, acknowledged: HashHeight) -> (MomentumContent, Vec<AccountBlock>) {
     let mut blocks = Vec::with_capacity(n);
     for i in 0..n {
         let mut b = AccountBlock {
@@ -2296,6 +2907,7 @@ fn content_blocks(n: usize) -> (MomentumContent, Vec<AccountBlock>) {
             address: g::USER1.address,
             to_address: g::USER2.address,
             height: (i + 1) as u64,
+            momentum_acknowledged: acknowledged,
             token_standard: ZNN_TOKEN_STANDARD,
             amount: WireInt::from(1_i64),
             base_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
@@ -2457,7 +3069,7 @@ fn test_insert_chain_imports_momentum_above_legacy_count_under_dynamic_plasma() 
 fn test_insert_chain_content_count_follows_activation_of_the_chain_extended() {
     let (z, enforced) = setup_dynamic_plasma_chain();
     let pre_target = momentum_at(&z.chain(), enforced - 1);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, pre_target.identifier());
     let mut head = unsigned_momentum(&pre_target, pre_target.height + 1);
     head.version = 1;
     head.content = content;
@@ -2619,7 +3231,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
     );
 
     let make_side_listing = |n: usize| {
-        let (content, blocks) = content_blocks(n);
+        let (content, blocks) = content_blocks(n, target.identifier());
         let mut head = unsigned_momentum(&target, target.height + 1);
         head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
         head.next_fusion_price = MIN_RESOURCE_PRICE;
@@ -2681,7 +3293,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
             .get_frontier_momentum()
             .unwrap()
             .unwrap();
-        let (content, blocks) = content_blocks(ceiling + 1);
+        let (content, blocks) = content_blocks(ceiling + 1, cur_frontier.identifier());
         let mut head = unsigned_momentum(&cur_frontier, cur_frontier.height + 1);
         head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
         head.next_fusion_price = MIN_RESOURCE_PRICE;
@@ -2845,7 +3457,7 @@ fn test_insert_chain_oversized_content_is_refused_before_pool_work() {
     let z = new_mock_zenon_with_params(params);
     z.insert_momentums_to(4);
     let frontier = momentum_at(&z.chain(), 4);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, frontier.identifier());
     let mut head = unsigned_momentum(&frontier, frontier.height + 1);
     head.content = content;
     let kp = elected_key(&z, head.timestamp_time());
@@ -2860,7 +3472,6 @@ fn test_insert_chain_oversized_content_is_refused_before_pool_work() {
         .to_string()
         .contains(&VerifierError::MContentTooBig.to_string()));
     assert!(counting.force_added().is_empty());
-    assert_eq!(counting.snapshots(), 0);
     z.stop_panic();
 }
 
@@ -2871,7 +3482,7 @@ fn test_insert_chain_oversized_side_chain_is_refused_before_rollback() {
     let z = new_mock_zenon_with_params(params);
     z.insert_momentums_to(6);
     let target = momentum_at(&z.chain(), 5);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, target.identifier());
     let mut head = unsigned_momentum(&target, target.height + 1);
     head.content = content;
     let kp = elected_key(&z, head.timestamp_time());
@@ -2896,36 +3507,31 @@ fn test_insert_chain_remembered_verdict_refuses_retry() {
     let (z, enforced) = setup_dynamic_plasma_chain();
     let original = snapshot_chain(&z.chain());
     let post_target = momentum_at(&z.chain(), enforced);
-    let (content, blocks) = content_blocks(3);
     let mut head = unsigned_momentum(&post_target, post_target.height + 1);
     head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
-    head.next_fusion_price = MIN_RESOURCE_PRICE;
+    head.next_fusion_price = 2 * MIN_RESOURCE_PRICE;
     head.next_work_price = MIN_RESOURCE_PRICE;
-    head.content = content;
     let kp = elected_key(&z, head.timestamp_time());
     head = signed_by(head, &kp);
-    let mut batch = vec![Arc::new(DetailedMomentum {
-        momentum: head.clone(),
-        account_blocks: blocks,
-    })];
+    let mut batch = detailed_of(std::slice::from_ref(&head));
     batch.extend(invalid_tail(head, 32));
 
     let (counting, verifier, bridge) = new_side_chain_bridge(&z);
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected dynamic-plasma verdict");
     assert!(side_chain_rejected(&err).is_some());
-    assert!(err
-        .to_string()
-        .contains(&VerifierError::MBlockPriceTooSmall.to_string()));
+    assert!(matches!(
+        err.verifier_error(),
+        Some(VerifierError::MFusionPriceMismatch { .. })
+    ));
     assert_eq!(verifier.momentums(), 1);
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &original);
 
-    let snapshots = counting.snapshots();
     let (_, err2) = bridge.insert_chain(&batch);
     assert!(err2.unwrap().is_side_chain_known_invalid());
     assert_eq!(verifier.momentums(), 1);
-    assert_eq!(counting.snapshots(), snapshots);
+    assert!(counting.force_added().is_empty());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &original);
     z.stop_panic();
@@ -2935,7 +3541,7 @@ fn test_insert_chain_remembered_verdict_refuses_retry() {
 fn test_insert_chain_store_error_inside_content_check_stays_unclassified() {
     let (z, enforced) = setup_dynamic_plasma_chain();
     let post_target = momentum_at(&z.chain(), enforced);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, post_target.identifier());
     let mut head = unsigned_momentum(&post_target, post_target.height + 1);
     head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
     head.next_fusion_price = MIN_RESOURCE_PRICE;
@@ -2959,7 +3565,7 @@ fn test_insert_chain_store_error_inside_content_check_stays_unclassified() {
             ));
         }
         canonical_base_plasma_with_params(chain_opt.unwrap(), block, Arc::clone(&params_for_plasma))
-            .map_err(|e| VerifierError::Other(e.to_string()))
+            .map_err(VmExecError::into_verifier_error)
     });
     let (verifier, bridge) = bridge_on_with_plasma(&z, flaky_plasma);
     let (_, err) = bridge.insert_chain(&post_side);
@@ -3030,87 +3636,159 @@ fn pick_blocks(hashes: &[Hash], have: &[Arc<DetailedMomentum>]) -> Vec<Arc<Detai
     reply
 }
 
-async fn make_download_harness(
-    bridge: Arc<dyn ChainBridge>,
-) -> (
-    Arc<Downloader>,
-    Arc<Mutex<Vec<String>>>,
-    Arc<Mutex<Vec<String>>>,
-) {
-    let dropped = Arc::new(Mutex::new(Vec::new()));
-    let quarantined = Arc::new(Mutex::new(Vec::new()));
-    let d_drop = Arc::clone(&dropped);
-    let d_quar = Arc::clone(&quarantined);
-    let b1 = Arc::clone(&bridge);
-    let b2 = Arc::clone(&bridge);
-    let b3 = Arc::clone(&bridge);
-    let b4 = Arc::clone(&bridge);
-
-    let dl = Downloader::with_config_and_fatal(
-        DownloaderConfig::default(),
-        Arc::new(move |h| b1.has_block(h)),
-        Arc::new(move |h| b2.get_block(h)),
-        Arc::new(move || b3.current_block()),
-        Arc::new(move |ms| b4.insert_chain(ms)),
-        Arc::new(move |id| d_drop.lock().push(id.to_string())),
-        Some(Arc::new(move |id, err| {
-            if side_chain_rejected(&err).is_some() {
-                d_quar.lock().push(id.to_string());
-            }
-        })),
-        panic_fatal_handler(),
-    );
-    (dl, dropped, quarantined)
+/// A downloader over a real chain, with the peers it held something against.
+struct DownloadHarness {
+    downloader: Arc<Downloader>,
+    /// Disconnected for a failed import.
+    dropped: Arc<Mutex<Vec<String>>>,
+    /// Quarantined, for a forged delivery or a rejected momentum.
+    quarantined: Arc<Mutex<Vec<String>>>,
 }
 
-async fn wait_downloader_idle(dl: &Arc<Downloader>) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let (_, cached, _, _) = dl.stats();
-        if cached == 0 && !dl.processing() {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "downloader import worker did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
+type HashScript = Box<dyn Fn(u64, usize) -> Option<Vec<Hash>> + Send + Sync>;
+type BlockScript = Box<dyn Fn(&[Hash]) -> Option<Vec<Arc<DetailedMomentum>>> + Send + Sync>;
+
+/// A peer that answers from a script after a moment, `None` being no answer.
+struct ScriptedPeer {
+    id: String,
+    height: u64,
+    hashes: HashScript,
+    blocks: BlockScript,
+    downloader: Weak<Downloader>,
+}
+
+impl SyncPeer for ScriptedPeer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn height(&self) -> u64 {
+        self.height
+    }
+    fn request_hashes(&self, from: u64, count: usize) -> BoxFuture<'_, Result<(), ProtoError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if let Some(reply) = (self.hashes)(from, count) {
+                let downloader = self.downloader.upgrade().expect("downloader");
+                downloader.deliver_hashes(&self.id, &reply);
+            }
+            Ok(())
+        })
+    }
+    fn request_blocks(&self, hashes: Vec<Hash>) -> BoxFuture<'_, Result<(), ProtoError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if let Some(reply) = (self.blocks)(&hashes) {
+                let downloader = self.downloader.upgrade().expect("downloader");
+                downloader.deliver_blocks(&self.id, &reply);
+            }
+            Ok(())
+        })
     }
 }
 
-fn register_scripted_peer(
-    dl: &Arc<Downloader>,
-    id: &str,
-    head: Hash,
-    remote_chain: Vec<Hash>,
-    blocks: Vec<Arc<DetailedMomentum>>,
-) {
-    let dl_h = Arc::clone(dl);
-    let id_h = id.to_string();
-    let abs: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl = Arc::clone(&dl_h);
-        let id = id_h.clone();
-        let reply = advertise_hashes(&remote_chain, from, count);
-        Box::pin(async move {
-            let _ = dl.deliver_hashes(&id, reply, None).await;
-            Ok(())
-        })
-    });
+impl DownloadHarness {
+    /// Imports as the protocol manager does.
+    fn new(bridge: Arc<dyn ChainBridge>) -> Self {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let quarantined = Arc::new(Mutex::new(Vec::new()));
+        let quarantine = Arc::new(PeerQuarantine::new(
+            PEER_QUARANTINE_PERIOD,
+            PEER_QUARANTINE_CAP,
+            tokio_now(),
+        ));
+        let (b1, b2, b3) = (Arc::clone(&bridge), Arc::clone(&bridge), bridge);
+        let (d_drop, d_reject, d_import) = (
+            Arc::clone(&dropped),
+            Arc::clone(&quarantined),
+            Arc::clone(&quarantined),
+        );
+        let downloader = Downloader::new(DownloaderConfig {
+            height: Arc::new(move || b1.current_block().unwrap().height),
+            has_momentum: Arc::new(move |h| b2.has_block(h)),
+            import: Arc::new(move |attribution: &BatchAttribution, momentums| {
+                let (index, imported, err) = b3.insert_chain_moved(momentums);
+                let failure = err.map(|err| {
+                    let culprit = attribution.culprit(momentums, index, &err).cloned();
+                    if let Some(id) = culprit.as_ref().filter(|_| err.quarantines_peer()) {
+                        d_import.lock().push(id.to_string());
+                    }
+                    ImportFailure {
+                        err,
+                        momentum: momentums[index].momentum.hash,
+                        culprit,
+                    }
+                });
+                ImportOutcome { imported, failure }
+            }),
+            quarantine,
+            spill_dir: None,
+            min_peers: 0,
+            drop_peer: Arc::new(move |id| d_drop.lock().push(id.to_string())),
+            reject_peer: Arc::new(move |id, _| d_reject.lock().push(id.to_string())),
+            fatal: panic_fatal_handler(),
+            now: tokio_now(),
+        });
+        Self {
+            downloader,
+            dropped,
+            quarantined,
+        }
+    }
 
-    let dl_b = Arc::clone(dl);
-    let id_b = id.to_string();
-    let blk: BlockFetcherFn = Arc::new(move |hashes| {
-        let dl = Arc::clone(&dl_b);
-        let id = id_b.clone();
-        let reply = pick_blocks(&hashes, &blocks);
-        Box::pin(async move {
-            let _ = dl.deliver_blocks(&id, reply, None).await;
-            Ok(())
-        })
-    });
-    let rel: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-    dl.register_peer(id, PROTOCOL_VERSIONS[0] as i32, head, rel, abs, blk)
-        .unwrap();
+    fn add(
+        &self,
+        id: &str,
+        height: usize,
+        hashes: HashScript,
+        blocks: BlockScript,
+    ) -> Arc<ScriptedPeer> {
+        let peer = Arc::new(ScriptedPeer {
+            id: id.to_string(),
+            height: height as u64,
+            hashes,
+            blocks,
+            downloader: Arc::downgrade(&self.downloader),
+        });
+        self.downloader
+            .register_peer(Arc::clone(&peer) as Arc<dyn SyncPeer>);
+        peer
+    }
+
+    /// Adds a peer that lists `remote` and has `blocks`.
+    fn add_serving(
+        &self,
+        id: &str,
+        remote: &[Hash],
+        blocks: &[Arc<DetailedMomentum>],
+    ) -> Arc<ScriptedPeer> {
+        self.add(id, remote.len(), lists(remote), serves(blocks))
+    }
+
+    async fn sync(&self, origin: &Arc<ScriptedPeer>) -> Result<(), ProtoError> {
+        let origin = Arc::clone(origin) as Arc<dyn SyncPeer>;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.downloader.synchronise_with(origin),
+        )
+        .await
+        .expect("session did not end")
+    }
+
+    #[track_caller]
+    fn expect_blamed(&self, dropped: &[&str], quarantined: &[&str]) {
+        assert_eq!(*self.dropped.lock(), dropped, "dropped");
+        assert_eq!(*self.quarantined.lock(), quarantined, "quarantined");
+    }
+}
+
+fn lists(remote: &[Hash]) -> HashScript {
+    let remote = remote.to_vec();
+    Box::new(move |from, count| Some(advertise_hashes(&remote, from, count)))
+}
+
+fn serves(blocks: &[Arc<DetailedMomentum>]) -> BlockScript {
+    let blocks = blocks.to_vec();
+    Box::new(move |hashes| Some(pick_blocks(hashes, &blocks)))
 }
 
 #[tokio::test]
@@ -3119,23 +3797,20 @@ async fn test_download_genuine_extension_from_two_peers_drops_nobody() {
     z.insert_momentums_to(6);
     let genuine = build_fork(&z, 6, 8, 1);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
-    let (dl, dropped, quarantined) = make_download_harness(bridge).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 6, &genuine);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    register_scripted_peer(&dl, "origin", head, remote.clone(), genuine.clone());
-    register_scripted_peer(&dl, "supplier", head, remote, genuine.clone());
+    // The origin leaves the last momentum to the other peer.
+    let origin = dl.add("origin", 8, lists(&remote), serves(&genuine[..1]));
+    dl.add_serving("supplier", &remote, &genuine);
 
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    assert!(dropped.lock().is_empty());
-    assert!(quarantined.lock().is_empty());
+    dl.sync(&origin).await.expect("session");
+    dl.expect_blamed(&[], &[]);
     expect_frontier_at(&z.chain(), &genuine[1].momentum);
-    dl.terminate().await;
     z.stop_panic();
 }
 
+/// The supplier is out as soon as its altered momentum arrives, before anything is imported. The
+/// origin, whose list was sound, goes on.
 #[tokio::test]
 async fn test_download_altered_bytes_under_a_listed_hash_are_blamed_on_their_deliverer() {
     let z = new_mock_zenon();
@@ -3150,80 +3825,59 @@ async fn test_download_altered_bytes_under_a_listed_hash_are_blamed_on_their_del
         })
         .collect();
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
-    let (dl, dropped, quarantined) = make_download_harness(bridge).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 6, &genuine);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    register_scripted_peer(&dl, "origin", head, remote.clone(), genuine);
-    register_scripted_peer(&dl, "supplier", head, remote, changed);
 
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    assert_eq!(*dropped.lock(), vec!["supplier".to_string()]);
-    assert!(quarantined.lock().is_empty());
-    dl.terminate().await;
+    // The origin serves the last momentum only once the supplier was asked for it.
+    let supplier_asked = Arc::new(AtomicBool::new(false));
+    let (asked, have) = (Arc::clone(&supplier_asked), genuine.clone());
+    let origin_blocks: BlockScript = Box::new(move |hashes| {
+        let all = asked.load(Ordering::SeqCst);
+        Some(pick_blocks(hashes, if all { &have } else { &have[..1] }))
+    });
+    let asked = Arc::clone(&supplier_asked);
+    let supplier_blocks: BlockScript = Box::new(move |hashes| {
+        asked.store(true, Ordering::SeqCst);
+        Some(pick_blocks(hashes, &changed))
+    });
+    let origin = dl.add("origin", 8, lists(&remote), origin_blocks);
+    dl.add("supplier", 8, lists(&remote), supplier_blocks);
+
+    dl.sync(&origin).await.expect("session");
+    assert!(supplier_asked.load(Ordering::SeqCst));
+    dl.expect_blamed(&[], &["supplier"]);
+    expect_frontier_at(&z.chain(), &genuine[1].momentum);
     z.stop_panic();
 }
 
+/// The local chain grows while a fork 30 deep is downloaded, which makes it too deep. As in
+/// go-zenon-v1 that is held against the origin like any fork that can't be followed: it is
+/// disconnected, but not quarantined.
 #[tokio::test]
-async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_nobody() {
+async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_the_origin() {
     let z = new_mock_zenon();
     z.insert_momentums_to(40);
     let branch = build_fork(&z, 10, 42, 2);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
-    let (dl, dropped, quarantined) = make_download_harness(bridge).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 10, &branch);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    let grew = Arc::new(AtomicBool::new(false));
 
-    for id in ["origin", "supplier"] {
-        let dl_h = Arc::clone(&dl);
-        let id_h = id.to_string();
-        let rem = remote.clone();
-        let abs: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-            let dl = Arc::clone(&dl_h);
-            let id = id_h.clone();
-            let reply = advertise_hashes(&rem, from, count);
-            Box::pin(async move {
-                let _ = dl.deliver_hashes(&id, reply, None).await;
-                Ok(())
-            })
-        });
+    // The second request is for the whole fork: the first momentum above the head fitted nowhere.
+    let requests = AtomicUsize::new(0);
+    let (z_grow, have) = (Arc::clone(&z), branch.clone());
+    let origin_blocks: BlockScript = Box::new(move |hashes| {
+        if requests.fetch_add(1, Ordering::SeqCst) == 1 {
+            z_grow.insert_momentums_to(41);
+        }
+        Some(pick_blocks(hashes, &have))
+    });
+    let origin = dl.add("origin", remote.len(), lists(&remote), origin_blocks);
+    dl.add_serving("supplier", &remote, &branch);
 
-        let dl_b = Arc::clone(&dl);
-        let id_b = id.to_string();
-        let br = branch.clone();
-        let z_g = Arc::clone(&z);
-        let grew_b = Arc::clone(&grew);
-        let blk: BlockFetcherFn = Arc::new(move |hashes| {
-            let dl = Arc::clone(&dl_b);
-            let id = id_b.clone();
-            let br = br.clone();
-            let z_g = Arc::clone(&z_g);
-            let grew_b = Arc::clone(&grew_b);
-            Box::pin(async move {
-                if !grew_b.swap(true, Ordering::SeqCst) {
-                    z_g.insert_momentums_to(41);
-                }
-                let reply = pick_blocks(&hashes, &br);
-                let _ = dl.deliver_blocks(&id, reply, None).await;
-                Ok(())
-            })
-        });
-        let rel: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-        dl.register_peer(id, PROTOCOL_VERSIONS[0] as i32, head, rel, abs, blk)
-            .unwrap();
-    }
-
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    assert!(dropped.lock().is_empty());
-    assert!(quarantined.lock().is_empty());
+    let err = dl.sync(&origin).await.expect_err("too deep");
+    assert!(err.is_sync_origin_rejected(), "{err}");
+    dl.expect_blamed(&["origin"], &[]);
     assert_ne!(momentum_at(&z.chain(), 41).hash, branch[30].momentum.hash);
-    dl.terminate().await;
     z.stop_panic();
 }
 
@@ -3231,12 +3885,38 @@ async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_n
 // 11. zz_sec_descendant_gate_test.go
 // =============================================================================
 
+/// A bridge with its own supervisor for which the contract-receive rules start at `rule_height`.
+fn bridge_with_rule_height(z: &Arc<MockZenonImpl>, rule_height: u64) -> Arc<ChainBridgeImpl> {
+    let mut params = (*z.params()).clone();
+    params.contract_receive_rules_enforcement_height = rule_height;
+    let params = Arc::new(params);
+    let supervisor = Arc::new(new_supervisor_with_params(
+        Some(z.chain()),
+        Some(z.consensus()),
+        Arc::clone(&params),
+    ));
+    let verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
+        z.chain(),
+        Some(z.consensus()),
+        make_canonical_plasma_fn(Arc::clone(&params)),
+        params,
+    ));
+    Arc::new(new_chain_bridge_with_clock(
+        z.chain(),
+        Arc::new(ConsensusVerifierAdapter(z.consensus())),
+        verifier,
+        supervisor,
+        panic_fatal_handler(),
+        tokio_now(),
+    ))
+}
+
 #[test]
 fn test_sec_contract_receive_rules_across_rule_height() {
     let mut base_params = ProtocolParams::alphanet();
     base_params.epoch_duration = Duration::from_secs(3600);
     base_params.fuse_expiration = 10;
-    base_params.community_spork_address_renewal_start_height = 1u64 << 40;
+    base_params.contract_receive_rules_enforcement_height = 1u64 << 40;
 
     let z = new_mock_zenon_with_params(base_params.clone());
     let supervisor = z.supervisor();
@@ -3326,8 +4006,24 @@ fn test_sec_contract_receive_rules_across_rule_height() {
 
     // 1. Pool admission always refuses tampered contract receive (even below rule height).
     rollback_to(honest_momentum.previous());
-    assert!(bridge.add_account_blocks(&[tampered.clone()]).is_err());
+    assert!(bridge
+        .add_account_blocks(&[tampered.clone()], &CancellationToken::new())
+        .refusal
+        .is_some());
     assert!(!pool_holds(&tampered));
+
+    // go-zenon-v1 runs a receive on the predecessor of its first descendant, whatever an
+    // unchecked descendant nests below itself.
+    let mut nested = honest.clone();
+    nested.descendant_blocks[0].descendant_blocks = vec![AccountBlock {
+        height: 99,
+        previous_hash: Hash::new(b"elsewhere"),
+        ..AccountBlock::default()
+    }]
+    .into();
+    supervisor
+        .apply_block_in_momentum(&mut nested, honest_momentum.height)
+        .expect("nested descendant below the rule height");
 
     // 2. Build the tampered momentum as a pre-rule producer would.
     let mut tampered_mut = tampered.clone();
@@ -3360,34 +4056,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     );
     rollback_to(tampered_momentum.previous());
 
-    // Helper building a fresh bridge + supervisor with a custom per-instance rule height.
-    let bridge_with_rule_height = |rule_height: u64| -> Arc<ChainBridgeImpl> {
-        let mut p = (*z.params()).clone();
-        p.community_spork_address_renewal_start_height = rule_height;
-        let p = Arc::new(p);
-        let sup = Arc::new(new_supervisor_with_params(
-            Some(z.chain()),
-            Some(z.consensus()),
-            Arc::clone(&p),
-        ));
-        let ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-            z.chain(),
-            Some(z.consensus()),
-            make_canonical_plasma_fn(Arc::clone(&p)),
-            p,
-        ));
-        Arc::new(new_chain_bridge_with_clock(
-            z.chain(),
-            Arc::new(ConsensusVerifierAdapter(z.consensus())),
-            ver,
-            sup,
-            panic_fatal_handler(),
-            tokio_now(),
-        ))
-    };
-
     // 4. At the rule height -> rejected!
-    let at_rule = bridge_with_rule_height(tampered_momentum.height);
+    let at_rule = bridge_with_rule_height(&z, tampered_momentum.height);
     assert!(at_rule.insert_chain(&[Arc::clone(&detailed)]).1.is_some());
     assert_eq!(
         z.chain()
@@ -3399,9 +4069,12 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     );
 
     // 5. Offering tampered receive to pool first still fails and momentum is still rejected!
-    assert!(at_rule.add_account_blocks(&[tampered.clone()]).is_err());
+    assert!(at_rule
+        .add_account_blocks(&[tampered.clone()], &CancellationToken::new())
+        .refusal
+        .is_some());
     assert!(!pool_holds(&tampered));
-    let at_rule_fresh = bridge_with_rule_height(tampered_momentum.height);
+    let at_rule_fresh = bridge_with_rule_height(&z, tampered_momentum.height);
     assert!(at_rule_fresh
         .insert_chain(&[Arc::clone(&detailed)])
         .1
@@ -3416,7 +4089,7 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     );
 
     // 6. One below the rule height -> accepted again!
-    let below_rule = bridge_with_rule_height(tampered_momentum.height + 1);
+    let below_rule = bridge_with_rule_height(&z, tampered_momentum.height + 1);
     assert!(below_rule.insert_chain(&[detailed]).1.is_none());
     assert_eq!(
         z.chain()
@@ -3477,7 +4150,7 @@ fn build_signed_extension_momentum(
         .iter()
         .map(|h| by_id[&h.identifier()].clone())
         .collect();
-    let template = Momentum {
+    let mut template = Momentum {
         version: frontier.version,
         chain_identifier: frontier.chain_identifier,
         previous_hash: frontier.hash,
@@ -3486,6 +4159,13 @@ fn build_signed_extension_momentum(
         content,
         ..Momentum::default()
     };
+    if frontier.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION {
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let plasma = DynamicPlasma::new(&frontier, store.get_plasma_variables().unwrap());
+        let used = plasma.compute_total_base_plasma(&ordered);
+        template.next_fusion_price = plasma.next_fusion_price(used.fusion);
+        template.next_work_price = plasma.next_work_price(used.pow);
+    }
     let gen_sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
     let elected = elected_key(z, next_ts);
     let signer = kp_signer(&elected);
@@ -3516,25 +4196,32 @@ fn clone_detailed_with(
     Arc::new(copy)
 }
 
+/// Also with momentums in front that the chain already has (go-zenon-v1
+/// `TestReorgCanonicalLeadFrontierExtensionKeepsValidPrefix`).
 #[tokio::test]
 async fn test_insert_chain_extension_rejection_after_valid_prefix_keeps_the_prefix() {
-    let z = new_mock_zenon();
-    z.insert_momentums_to(6);
-    let extension = build_fork(&z, 6, 7, 1);
-    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    for known in [0, 2] {
+        let z = new_mock_zenon();
+        z.insert_momentums_to(6);
+        let extension = build_fork(&z, 6, 7, 1);
+        let (counting, _v, bridge) = new_side_chain_bridge(&z);
 
-    let invalid = producer_momentum(&z, &extension[0].momentum, 8);
-    let mut batch = extension.clone();
-    batch.extend(detailed_of(std::slice::from_ref(&invalid)));
+        let invalid = producer_momentum(&z, &extension[0].momentum, 8);
+        let mut batch = prefetch_above(&z, 6 - known, 6);
+        assert_eq!(batch.len() as u64, known);
+        batch.extend(extension.iter().cloned());
+        batch.extend(detailed_of(std::slice::from_ref(&invalid)));
 
-    let (idx, err) = bridge.insert_chain(&batch);
-    let err = err.expect("expected SideChainRejected");
-    let rejected = side_chain_rejected(&err).expect("SideChainRejected");
-    assert_eq!(idx, 1);
-    assert_eq!(rejected.momentum, invalid.identifier());
-    expect_frontier_at(&z.chain(), &extension[0].momentum);
-    expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
-    z.stop_panic();
+        let (idx, err) = bridge.insert_chain(&batch);
+        let err = err.expect("expected SideChainRejected");
+        let rejected = side_chain_rejected(&err).expect("SideChainRejected");
+        assert_eq!(idx as u64, known + 1);
+        assert_eq!(rejected.momentum, invalid.identifier());
+        assert_eq!(counting.rollbacks(), 0);
+        expect_frontier_at(&z.chain(), &extension[0].momentum);
+        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        z.stop_panic();
+    }
 }
 
 #[tokio::test]
@@ -3654,12 +4341,460 @@ fn test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_
         let err = err.expect("must reject unsigned/non-producer extension");
         assert!(side_chain_rejected(&err).is_some());
         assert!(err.to_string().contains(&want_cause), "got {err}");
-        assert_eq!(guarded.get_momentum_store_calls(), 0);
+        // Only the momentum it extends is looked up, to check the header.
+        assert_eq!(guarded.get_momentum_store_calls(), 1);
+        assert_eq!(guarded.get_momentum_store_count(frontier.identifier()), 1);
         assert!(guarded.force_added().is_empty());
-        assert_eq!(guarded.snapshots(), 0);
         expect_chain_equals(&z.chain(), &before);
         z.stop_panic();
     }
+}
+
+/// go-zenon-v1 `LegacyDposV1.VerifyMomentumProducer`: nobody is elected between two slots, so a
+/// momentum claiming such a time is invalid and counts against the peer that served it, also when
+/// the elected pillar signed it.
+#[tokio::test]
+async fn test_insert_chain_momentum_between_two_slots_is_held_against_the_peer() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let before = snapshot_chain(&z.chain());
+    let between_slots = |previous: &Momentum, height| {
+        let on_slot = unsigned_momentum(previous, height);
+        let producer = elected_key(&z, on_slot.timestamp_time());
+        let early = Momentum {
+            timestamp_unix: on_slot.timestamp_unix - 5,
+            ..on_slot
+        };
+        signed_by(early, &producer)
+    };
+
+    let extension = vec![between_slots(&momentum_at(&z.chain(), 6), 7)];
+    let head = between_slots(&momentum_at(&z.chain(), 5), 6);
+    let tail = attacker_momentum(&head, 7);
+    for batch in [extension, vec![head, tail]] {
+        let (counting, _v, bridge) = new_side_chain_bridge(&z);
+        let (_, err) = bridge.insert_chain(&detailed_of(&batch));
+        let err = err.expect("nobody is elected between two slots");
+        let rejected = side_chain_rejected(&err).unwrap_or_else(|| panic!("{err:?}"));
+        assert_eq!(rejected.momentum, batch[0].identifier());
+        assert!(
+            err.to_string()
+                .contains(&VerifierError::MProducerInvalid.to_string()),
+            "{err}"
+        );
+        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        assert_eq!(counting.rollbacks(), 0);
+        expect_chain_equals(&z.chain(), &before);
+    }
+    z.stop_panic();
+}
+
+/// go-zenon-v1 `verifyDetailedAccountBlockCommitments`: a ContractSend that no
+/// ContractReceive of the same momentum emits is refused before any block runs.
+#[tokio::test]
+async fn test_insert_chain_refuses_stray_contract_send_before_applying_blocks() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let frontier = momentum_at(&z.chain(), 6);
+    let before = snapshot_chain(&z.chain());
+
+    // A block that would run (and enter the pool) if execution came first.
+    let gen_sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
+    let mut template = AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: g::USER1.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(7_i64),
+        ..AccountBlock::default()
+    };
+    let user_send = gen_sup
+        .generate_from_template(&mut template, Some(&*kp_signer(&g::USER1)))
+        .unwrap()
+        .block;
+
+    for address in [STAKE_CONTRACT, g::USER3.address] {
+        // At a user address the send must extend the account's chain to pass the contiguity check.
+        let previous = z
+            .chain()
+            .get_frontier_momentum_store()
+            .unwrap()
+            .account_store(address)
+            .identifier()
+            .unwrap();
+        let mut stray = AccountBlock {
+            version: 1,
+            chain_identifier: frontier.chain_identifier,
+            block_type: BLOCK_TYPE_CONTRACT_SEND,
+            address,
+            to_address: g::USER2.address,
+            height: previous.height + 1,
+            previous_hash: previous.hash,
+            token_standard: ZNN_TOKEN_STANDARD,
+            ..AccountBlock::default()
+        };
+        stray.hash = stray.compute_hash();
+
+        let mut m = unsigned_momentum(&frontier, frontier.height + 1);
+        m.content = MomentumContent::new(&[user_send.clone(), stray.clone()]);
+        let by_id = HashMap::from([
+            (user_send.identifier(), user_send.clone()),
+            (stray.identifier(), stray),
+        ]);
+        let account_blocks = m
+            .content
+            .0
+            .iter()
+            .map(|h| by_id[&h.identifier()].clone())
+            .collect();
+        let producer = elected_key(&z, m.timestamp_time());
+        let m = signed_by(m, &producer);
+
+        let (guarded, _v, bridge) = new_side_chain_bridge(&z);
+        let candidate = Arc::new(DetailedMomentum {
+            momentum: m,
+            account_blocks,
+        });
+        // The verdict is not remembered, so a second delivery gets the same one.
+        for _ in 0..2 {
+            let (idx, err) = bridge.insert_chain(&[Arc::clone(&candidate)]);
+            let err = err.expect("stray contract send must be refused");
+            assert_eq!(idx, 0);
+            let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+            assert_eq!(rejected.momentum, candidate.momentum.identifier());
+            assert!(
+                err.to_string()
+                    .contains(&VerifierError::AbTypeInvalidExternal.to_string()),
+                "{err:?}"
+            );
+            assert!(guarded.force_added().is_empty());
+            expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+    z.stop_panic();
+}
+
+/// No hash covers a descendant's `changes_hash`, plasma, public key or signature, and a served
+/// descendant need not match its own hash. go-zenon-v1 blames the peer for such a body and never
+/// remembers it.
+#[tokio::test]
+async fn test_insert_chain_altered_descendant_under_its_hash_is_an_uncommitted_body() {
+    let mut params = ProtocolParams::alphanet();
+    params.epoch_duration = Duration::from_secs(3600);
+    params.fuse_expiration = 10;
+    params.contract_receive_rules_enforcement_height = 1;
+    let z = new_mock_zenon_with_params(params);
+    let fuse_send = z
+        .insert_send_block(
+            AccountBlock {
+                address: g::USER1.address,
+                to_address: PLASMA_CONTRACT,
+                data: ABI_PLASMA
+                    .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                    .unwrap(),
+                token_standard: QSR_TOKEN_STANDARD,
+                amount: WireInt::from(100 * g::ZEXP),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    z.insert_momentums_to(45);
+    z.insert_send_block(
+        AccountBlock {
+            address: g::USER1.address,
+            to_address: PLASMA_CONTRACT,
+            data: ABI_PLASMA
+                .pack_method(CANCEL_FUSE_METHOD_NAME, &[AbiValue::Hash(fuse_send.hash)])
+                .unwrap(),
+            ..AccountBlock::default()
+        },
+        None,
+        SKIP_VM_CHANGES,
+    )
+    .unwrap();
+    z.insert_new_momentum();
+    z.insert_new_momentum();
+
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    let momentum = store.get_frontier_momentum().unwrap().unwrap();
+    let honest = Arc::new(store.prefetch_momentum(&momentum).unwrap());
+    let receive = honest
+        .account_blocks
+        .iter()
+        .position(|b| b.block_type == BLOCK_TYPE_CONTRACT_RECEIVE)
+        .expect("contract receive");
+    assert_eq!(
+        honest.account_blocks[receive].descendant_blocks.len(),
+        1,
+        "the cancelled fusion is refunded"
+    );
+    {
+        let chain = z.chain();
+        let insert = chain.acquire_insert("test rollback");
+        fail_if_err(chain.rollback_to(&insert, momentum.previous()));
+        insert.unlock();
+    }
+    let before = snapshot_chain(&z.chain());
+
+    type Alter = fn(&mut AccountBlock);
+    let wrapped = |err| VerifierError::descendant_verify(err).to_string();
+    let cases: Vec<(&str, Alter, String)> = vec![
+        (
+            "changes hash",
+            |d| d.changes_hash = Hash::new(b"changes"),
+            wrapped(VerifierError::Other(
+                "account-block changes-hash must be zero".into(),
+            )),
+        ),
+        (
+            "base plasma",
+            |d| d.base_plasma = 1,
+            wrapped(VerifierError::AbPlasmaMustBeZero),
+        ),
+        (
+            "total plasma",
+            |d| d.total_plasma = 1,
+            wrapped(VerifierError::AbPlasmaMustBeZero),
+        ),
+        (
+            "public key",
+            |d| d.public_key = vec![1],
+            wrapped(VerifierError::AbPublicKeyMustBeZero),
+        ),
+        (
+            "signature",
+            |d| d.signature = vec![1],
+            wrapped(VerifierError::AbSignatureMustBeZero),
+        ),
+        (
+            "amount",
+            |d| d.amount = WireInt::from(1_i64),
+            wrapped(VerifierError::AbHashInvalid),
+        ),
+        (
+            "version",
+            |d| d.version = 99,
+            wrapped(VerifierError::AbVersionInvalid),
+        ),
+        (
+            "block type",
+            |d| d.block_type = BLOCK_TYPE_USER_SEND,
+            VerifierError::AbTypeInvalidExternal.to_string(),
+        ),
+        (
+            "momentum acknowledged",
+            |d| d.momentum_acknowledged.height += 1,
+            VerifierError::AbMaMustBeTheSame.to_string(),
+        ),
+    ];
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let mut wrong = Vec::new();
+    for (name, alter, want) in cases {
+        let altered = clone_detailed_with(&honest, |d| {
+            alter(&mut d.account_blocks[receive].descendant_blocks[0])
+        });
+        for delivery in 1..=2 {
+            let (_, err) = bridge.insert_chain(&[Arc::clone(&altered)]);
+            let err = err.unwrap_or_else(|| panic!("{name}: imported"));
+            if uncommitted_body(&err).is_none() || !err.to_string().contains(&want) {
+                wrong.push(format!("{name}, delivery {delivery}: {err:?}"));
+            } else {
+                expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true)
+                    .await;
+            }
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A descendant that does not link keeps its own verdict and is not remembered either.
+    let unlinked = clone_detailed_with(&honest, |d| {
+        d.account_blocks[receive].descendant_blocks[0].previous_hash = Hash::new(b"elsewhere");
+    });
+    let (_, err) = bridge.insert_chain(&[unlinked]);
+    let err = err.expect("unlinked descendant");
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbPreviousMissing.to_string()),
+        "{err:?}"
+    );
+    assert!(!err.poisons_candidate_hash(), "{err:?}");
+
+    let (_, err) = bridge.insert_chain(&[Arc::clone(&honest)]);
+    assert!(err.is_none(), "honest momentum refused: {err:?}");
+    expect_frontier_at(&z.chain(), &honest.momentum);
+    z.stop_panic();
+}
+
+/// `m` extending `previous` with `blocks` as its content, signed by the elected producer.
+fn producer_candidate(
+    z: &Arc<MockZenonImpl>,
+    previous: &Momentum,
+    blocks: &[AccountBlock],
+) -> Arc<DetailedMomentum> {
+    let mut m = unsigned_momentum(previous, previous.height + 1);
+    m.content = MomentumContent::new(blocks);
+    let by_id: HashMap<HashHeight, &AccountBlock> =
+        blocks.iter().map(|b| (b.identifier(), b)).collect();
+    let account_blocks = m
+        .content
+        .0
+        .iter()
+        .map(|h| by_id[&h.identifier()].clone())
+        .collect();
+    let producer = elected_key(z, m.timestamp_time());
+    Arc::new(DetailedMomentum {
+        momentum: signed_by(m, &producer),
+        account_blocks,
+    })
+}
+
+/// go-zenon-v1 checks per-address contiguity before any block runs. Two blocks of one height must
+/// not make the node rebuild an old contract receive and then defer an honest peer's copy of it.
+#[test]
+fn test_insert_chain_refuses_height_conflict_before_rebuilding_a_far_receive() {
+    let z = new_mock_zenon();
+    z.hold_inserts_for(Some(PILLAR_CONTRACT));
+    let send = z
+        .insert_send_block(
+            AccountBlock {
+                address: g::PILLAR4.address,
+                to_address: PILLAR_CONTRACT,
+                data: ABI_PILLARS
+                    .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
+                    .unwrap(),
+                token_standard: QSR_TOKEN_STANDARD,
+                amount: WireInt::from_u256(PILLAR_QSR_STAKE_BASE_AMOUNT),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    z.insert_new_momentum();
+    let confirm_h = z
+        .chain()
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_block_confirmation_height(send.hash)
+        .unwrap();
+    let confirm_m = momentum_at(&z.chain(), confirm_h);
+    z.insert_momentums_to(confirm_h + 360);
+    let frontier = momentum_at(&z.chain(), confirm_h + 360);
+
+    let gen_sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
+    let receive = gen_sup.generate_auto_receive(&send).unwrap().transaction;
+    let user_send = |amount: i64| {
+        let mut template = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: g::USER1.address,
+            to_address: g::USER2.address,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from(amount),
+            ..AccountBlock::default()
+        };
+        gen_sup
+            .generate_from_template(&mut template, Some(&*kp_signer(&g::USER1)))
+            .unwrap()
+            .block
+    };
+    let conflict = producer_candidate(
+        &z,
+        &frontier,
+        &[receive.block.clone(), user_send(3), user_send(4)],
+    );
+    let honest = build_signed_extension_momentum(&z, vec![receive]);
+    let before = snapshot_chain(&z.chain());
+
+    let (guarded, _v, bridge) = new_side_chain_bridge(&z);
+    bridge.configure_embedded_receive_cache_for_test(1, Duration::from_secs(30), tokio_now());
+
+    guarded.reset_counts();
+    let (idx, err) = bridge.insert_chain(&[conflict]);
+    let err = err.expect("two blocks of one height must be refused");
+    assert_eq!(idx, 0);
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbPreviousMissing.to_string()),
+        "{err:?}"
+    );
+    assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
+    assert!(guarded.force_added().is_empty());
+    expect_chain_equals(&z.chain(), &before);
+    assert!(!err.poisons_candidate_hash(), "{err:?}");
+
+    let (_, err) = bridge.insert_chain(&[Arc::clone(&honest)]);
+    assert!(err.is_none(), "honest momentum refused: {err:?}");
+    expect_frontier_at(&z.chain(), &honest.momentum);
+    z.stop_panic();
+}
+
+/// go-zenon-v1 refuses descendants on anything but a contract receive while checking the head of
+/// a side chain, so such a head never costs a rollback.
+#[tokio::test]
+async fn test_insert_chain_side_chain_head_with_user_send_descendant_is_rejected_before_rollback() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let before = snapshot_chain(&z.chain());
+    let target = momentum_at(&z.chain(), 5);
+    let account = g::ALL_KEY_PAIRS
+        .iter()
+        .find(|kp| {
+            z.chain()
+                .get_frontier_momentum_store()
+                .unwrap()
+                .get_frontier_account_block(kp.address)
+                .unwrap()
+                .is_none()
+        })
+        .expect("a key without account blocks");
+
+    let sign = |mut block: AccountBlock| {
+        block.hash = block.compute_hash();
+        block.public_key = account.public.to_vec();
+        block.signature = account.sign(block.hash.bytes()).to_vec();
+        block
+    };
+    let descendant = sign(AccountBlock {
+        version: 1,
+        chain_identifier: target.chain_identifier,
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: account.address,
+        to_address: g::USER2.address,
+        height: 1,
+        momentum_acknowledged: target.identifier(),
+        fused_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
+        ..AccountBlock::default()
+    });
+    let block = sign(AccountBlock {
+        height: 2,
+        previous_hash: descendant.hash,
+        descendant_blocks: vec![descendant.clone()].into(),
+        public_key: Vec::new(),
+        signature: Vec::new(),
+        ..descendant
+    });
+    let head = producer_candidate(&z, &target, &[block]);
+    let tail = attacker_momentum(&head.momentum, 7);
+    let mut batch = vec![head];
+    batch.extend(detailed_of(&[tail]));
+
+    let (counting, _v, bridge) = new_side_chain_bridge(&z);
+    let (idx, err) = bridge.insert_chain(&batch);
+    let err = err.expect("descendant on a user send must be refused");
+    assert_eq!(idx, 0);
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbDescendantMustBeZero.to_string()),
+        "{err:?}"
+    );
+    assert_eq!(counting.rollbacks(), 0);
+    expect_chain_equals(&z.chain(), &before);
+    expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+    z.stop_panic();
 }
 
 #[test]
@@ -3919,6 +5054,255 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
     z.stop_panic();
 }
 
+/// A chain on which the two embedded receives of `carrier`, the momentum after the frontier, are
+/// cooling down for `bridge`, but not for `other`.
+struct CoolingReceive {
+    z: Arc<MockZenonImpl>,
+    clock: Arc<SteppedClock>,
+    hooks: Arc<ChainTestHooks>,
+    bridge: ChainBridgeImpl,
+    other: ChainBridgeImpl,
+    carrier: Arc<DetailedMomentum>,
+}
+
+/// Patches of up to `limit` bytes are kept, which spares executing a receive again. It is given
+/// the sizes of both.
+fn new_cooling_receive(limit: impl FnOnce([usize; 2]) -> usize) -> CoolingReceive {
+    let z = new_mock_zenon();
+    z.hold_inserts_for(Some(PILLAR_CONTRACT));
+    // The second one changes more.
+    let calls = [
+        (DEPOSIT_QSR_METHOD_NAME, vec![], 10 * g::ZEXP),
+        (
+            DELEGATE_METHOD_NAME,
+            vec![AbiValue::String(g::PILLAR1_NAME.into())],
+            0,
+        ),
+    ];
+    let sends = calls.map(|(method, arguments, amount)| {
+        z.insert_send_block(
+            AccountBlock {
+                address: g::PILLAR4.address,
+                to_address: PILLAR_CONTRACT,
+                data: ABI_PILLARS.pack_method(method, &arguments).unwrap(),
+                token_standard: QSR_TOKEN_STANDARD,
+                amount: WireInt::from(amount),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap()
+    });
+    z.insert_new_momentum();
+    let confirmed_at = z
+        .chain()
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_block_confirmation_height(sends[1].hash)
+        .unwrap();
+    z.insert_momentums_to(confirmed_at + 360);
+
+    let supervisor = Arc::new(new_supervisor_with_params(
+        Some(z.chain()),
+        Some(z.consensus()),
+        z.params(),
+    ));
+    let ([first, second], sizes) = {
+        let chain = z.chain();
+        let insert = chain.acquire_insert("generate the receives");
+        let pool = chain.snapshot_uncommitted(&insert, &[PILLAR_CONTRACT]);
+        let receives = sends.map(|send| {
+            let receive = supervisor.generate_auto_receive(&send).unwrap().transaction;
+            fail_if_err(chain.force_add_account_block_transaction(&insert, receive.clone()));
+            receive
+        });
+        fail_if_err(chain.restore_uncommitted(&insert, Some(pool)));
+        insert.unlock();
+        let size = |r: &AccountBlockTransaction| r.changes.as_ref().unwrap().dump().len();
+        let sizes = [size(&receives[0]), size(&receives[1])];
+        (receives, sizes)
+    };
+    let patch_bytes = limit(sizes);
+    let mut template = AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: g::USER1.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(3_i64),
+        ..AccountBlock::default()
+    };
+    let signer = kp_signer(&g::USER1);
+    let user_send = supervisor
+        .generate_from_template(&mut template, Some(&*signer))
+        .unwrap();
+    let carrier = build_signed_extension_momentum(&z, vec![first, second, user_send]);
+
+    let hooks = chain_hooks(&z.chain());
+    let clock = SteppedClock::new();
+    let new_bridge = || {
+        let bridge = new_chain_bridge_with_clock(
+            z.chain(),
+            z.consensus() as Arc<dyn ConsensusVerifier>,
+            Arc::new(new_verifier_with_params(
+                z.chain(),
+                Some(z.consensus()),
+                make_canonical_plasma_fn(z.params()),
+                z.params(),
+            )),
+            Arc::clone(&supervisor),
+            panic_fatal_handler(),
+            clock.now_fn(),
+        );
+        bridge.configure_embedded_receive_cache_for_test(
+            patch_bytes,
+            Duration::from_secs(30),
+            clock.now_fn(),
+        );
+        bridge
+    };
+    let bridge = new_bridge();
+    let other = new_bridge();
+
+    let spoiled = clone_detailed_with(&carrier, |d| {
+        let user = g::USER1.address;
+        for block in d.account_blocks.iter_mut().filter(|b| b.address == user) {
+            block.changes_hash = Hash::new(b"not what the send changes");
+        }
+    });
+    let (_, err) = bridge.insert_chain(&[spoiled]);
+    assert!(uncommitted_body(&err.unwrap()).is_some());
+
+    CoolingReceive {
+        z,
+        clock,
+        hooks,
+        bridge,
+        other,
+        carrier,
+    }
+}
+
+impl CoolingReceive {
+    /// `carrier` with a momentum behind it that claims a state it does not lead to.
+    fn side_chain(&self) -> Vec<Arc<DetailedMomentum>> {
+        let head = &self.carrier.momentum;
+        let tail = producer_momentum(&self.z, head, head.height + 1);
+        let mut side = vec![Arc::clone(&self.carrier)];
+        side.extend(detailed_of(&[tail]));
+        side
+    }
+}
+
+/// go-zenon-v1 `TestReorgDeferredCooldownSideChainRejectedBeforeRollback`: neither a signature nor
+/// the current branch is touched for a side chain that has to wait.
+#[test]
+fn test_insert_chain_side_chain_that_has_to_wait_does_not_roll_back() {
+    let f = new_cooling_receive(|_| 1);
+    let height = f.carrier.momentum.height;
+    f.z.insert_momentums_to(height);
+    assert_ne!(
+        momentum_at(&f.z.chain(), height).hash,
+        f.carrier.momentum.hash
+    );
+    let before = snapshot_chain(&f.z.chain());
+    let side = f.side_chain();
+    let mut unsigned_tail = side.clone();
+    unsigned_tail[1] = altered(&side[1], |m| m.signature[0] ^= 0xff);
+
+    f.hooks.reset_counts();
+    for side in [&side, &unsigned_tail] {
+        let (idx, err) = f.bridge.insert_chain(side);
+        let err = err.expect("the receives are cooling down");
+        assert_eq!(idx, 0);
+        assert!(err.is_import_deferred(), "{err:?}");
+        assert_eq!(blamed_for(side, idx, &err), "nobody");
+        assert_eq!(f.hooks.rollbacks(), 0);
+        expect_chain_equals(&f.z.chain(), &before);
+    }
+
+    // A receive known to have another result has nothing to wait for.
+    let mut wrong = side.clone();
+    wrong[0] = clone_detailed_with(&f.carrier, |d| {
+        let receives = d
+            .account_blocks
+            .iter_mut()
+            .filter(|b| b.address == PILLAR_CONTRACT);
+        for block in receives {
+            block.changes_hash = Hash::new(b"not what the receive changes");
+        }
+    });
+    let (idx, err) = f.bridge.insert_chain(&wrong);
+    let err = err.expect("another result");
+    assert!(uncommitted_body(&err).is_some(), "{err:?}");
+    assert_eq!(blamed_for(&wrong, idx, &err), "0");
+    expect_chain_equals(&f.z.chain(), &before);
+
+    // The branch is tried once the receives may be executed again.
+    f.clock.advance(Duration::from_secs(31));
+    f.hooks.reset_counts();
+    let (idx, err) = f.bridge.insert_chain(&side);
+    let err = err.expect("the tail claims another state");
+    assert_eq!(idx, 1, "{err:?}");
+    assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+    assert_eq!(f.hooks.rollbacks(), 2);
+    expect_chain_equals(&f.z.chain(), &before);
+    f.z.stop_panic();
+}
+
+/// Receives whose results are at hand are not executed again, so their branch need not wait.
+#[test]
+fn test_insert_chain_side_chain_with_the_patches_at_hand_does_not_wait() {
+    let f = new_cooling_receive(|_| 64 * 1024);
+    f.z.insert_momentums_to(f.carrier.momentum.height);
+    let (idx, err) = f.bridge.insert_chain(&f.side_chain());
+    let err = err.expect("the tail claims another state");
+    assert_eq!(idx, 1, "{err:?}");
+    assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+    f.z.stop_panic();
+}
+
+/// The result of the first receive does not spare executing the one behind it.
+#[test]
+fn test_insert_chain_side_chain_with_one_patch_at_hand_waits() {
+    let f = new_cooling_receive(|[first, second]| {
+        assert!(first < second, "{first} {second}");
+        first
+    });
+    f.z.insert_momentums_to(f.carrier.momentum.height);
+    let before = snapshot_chain(&f.z.chain());
+    f.hooks.reset_counts();
+    let (idx, err) = f.bridge.insert_chain(&f.side_chain());
+    let err = err.expect("the second receive is cooling down");
+    assert_eq!(idx, 0);
+    assert!(err.is_import_deferred(), "{err:?}");
+    assert_eq!(f.hooks.rollbacks(), 0);
+    expect_chain_equals(&f.z.chain(), &before);
+    f.z.stop_panic();
+}
+
+/// go-zenon-v1 `TestReorgDeferredCooldownOnCanonicalLeadDoesNotBlockReorg`: what is on the chain
+/// already is not executed again.
+#[test]
+fn test_insert_chain_cooldown_on_the_canonical_lead_does_not_hold_back_a_side_chain() {
+    let f = new_cooling_receive(|_| 1);
+    let height = f.carrier.momentum.height;
+    assert!(f.other.insert_chain(&[Arc::clone(&f.carrier)]).1.is_none());
+    f.z.insert_momentums_to(height + 1);
+    let before = snapshot_chain(&f.z.chain());
+
+    let mut batch = f.side_chain();
+    let head = batch[1].momentum.clone();
+    let tail = producer_momentum(&f.z, &head, height + 2);
+    batch.extend(detailed_of(&[tail]));
+    let (idx, err) = f.bridge.insert_chain(&batch);
+    let err = err.expect("the head claims another state");
+    assert_eq!(idx, 1, "{err:?}");
+    assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+    expect_chain_equals(&f.z.chain(), &before);
+    f.z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_bounds() {
     // Subtest 1: oversized patch cooldown -> ImportDeferredError during cooldown, commits after expiry.
@@ -4139,7 +5523,9 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// An origin that lists momentums which do not chain is quarantined for it, not the peer that
+/// serves them. So is one that lists a hash and serves other bytes under it.
+#[tokio::test]
 async fn test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_supplier() {
     for use_own_momentum in [false, true] {
         let z = new_mock_zenon();
@@ -4156,270 +5542,91 @@ async fn test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_sup
         let garbage = detailed_of(std::slice::from_ref(&garbage_m))[0].clone();
         let (_c, _v, bridge) = new_side_chain_bridge(&z);
         let before = snapshot_chain(&z.chain());
-        let (dl, dropped, quarantined) =
-            make_download_harness(Arc::clone(&bridge) as Arc<dyn ChainBridge>).await;
+        let dl = DownloadHarness::new(bridge);
 
-        let local = local_hashes(&z);
-        let head = genuine[1].momentum.hash;
-        let height = 8u64;
-        let asked_for_garbage = Arc::new(tokio::sync::Notify::new());
-        let asked_flag = Arc::new(AtomicBool::new(false));
-        let genuine_delivered = Arc::new(tokio::sync::Notify::new());
-        let delivered_flag = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(tokio::sync::Notify::new());
+        let mut listed = local_hashes(&z);
+        listed.extend([garbage.momentum.hash, genuine[1].momentum.hash]);
+        let served = [garbage, Arc::clone(&genuine[1])];
+        let origin = dl.add_serving("origin", &listed, &served);
+        let remote = with_branch(&local_hashes(&z), 6, &genuine);
+        dl.add_serving("supplier", &remote, &genuine);
 
-        let dl_o1 = Arc::clone(&dl);
-        let local_o = local.clone();
-        let g_hash = garbage.momentum.hash;
-        let gen8_hash = genuine[1].momentum.hash;
-        let asked_n = Arc::clone(&asked_for_garbage);
-        let asked_f = Arc::clone(&asked_flag);
-        let stop_o1 = Arc::clone(&stop);
-        let abs_o: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-            let dl_i = Arc::clone(&dl_o1);
-            let local_i = local_o.clone();
-            let asked_ni = Arc::clone(&asked_n);
-            let asked_fi = Arc::clone(&asked_f);
-            let stop_i = Arc::clone(&stop_o1);
-            Box::pin(async move {
-                let reply = if from <= 6 {
-                    advertise_hashes(&local_i, from, count)
-                } else if from == 7 {
-                    vec![g_hash]
-                } else if from == 8 {
-                    if !asked_fi.load(Ordering::SeqCst) {
-                        tokio::select! {
-                            _ = asked_ni.notified() => {}
-                            _ = stop_i.notified() => return Ok(()),
-                        }
-                    }
-                    vec![gen8_hash]
-                } else {
-                    vec![]
-                };
-                let _ = dl_i.deliver_hashes("origin", reply, None).await;
-                Ok(())
-            })
-        });
-
-        let dl_o2 = Arc::clone(&dl);
-        let garbage_o = Arc::clone(&garbage);
-        let asked_n2 = Arc::clone(&asked_for_garbage);
-        let asked_f2 = Arc::clone(&asked_flag);
-        let deliv_n = Arc::clone(&genuine_delivered);
-        let deliv_f = Arc::clone(&delivered_flag);
-        let stop_o2 = Arc::clone(&stop);
-        let blk_o: BlockFetcherFn = Arc::new(move |hashes| {
-            let dl_i = Arc::clone(&dl_o2);
-            let g_i = Arc::clone(&garbage_o);
-            let asked_ni = Arc::clone(&asked_n2);
-            let asked_fi = Arc::clone(&asked_f2);
-            let deliv_ni = Arc::clone(&deliv_n);
-            let deliv_fi = Arc::clone(&deliv_f);
-            let stop_i = Arc::clone(&stop_o2);
-            Box::pin(async move {
-                asked_fi.store(true, Ordering::SeqCst);
-                asked_ni.notify_waiters();
-                if !deliv_fi.load(Ordering::SeqCst) {
-                    tokio::select! {
-                        _ = deliv_ni.notified() => {}
-                        _ = stop_i.notified() => return Ok(()),
-                    }
-                }
-                let _ = dl_i
-                    .deliver_blocks("origin", pick_blocks(&hashes, &[g_i]), None)
-                    .await;
-                Ok(())
-            })
-        });
-        let rel_o: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-        dl.register_peer(
-            "origin",
-            PROTOCOL_VERSIONS[0] as i32,
-            head,
-            rel_o,
-            abs_o,
-            blk_o,
-        )
-        .unwrap();
-
-        let remote_s = with_branch(&local, 6, &genuine);
-        let dl_s1 = Arc::clone(&dl);
-        let abs_s: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-            let dl_i = Arc::clone(&dl_s1);
-            let reply = advertise_hashes(&remote_s, from, count);
-            Box::pin(async move {
-                let _ = dl_i.deliver_hashes("supplier", reply, None).await;
-                Ok(())
-            })
-        });
-        let dl_s2 = Arc::clone(&dl);
-        let gen_s = genuine.clone();
-        let deliv_n2 = Arc::clone(&genuine_delivered);
-        let deliv_f2 = Arc::clone(&delivered_flag);
-        let blk_s: BlockFetcherFn = Arc::new(move |hashes| {
-            let dl_i = Arc::clone(&dl_s2);
-            let reply = pick_blocks(&hashes, &gen_s);
-            let non_empty = !reply.is_empty();
-            let deliv_ni = Arc::clone(&deliv_n2);
-            let deliv_fi = Arc::clone(&deliv_f2);
-            Box::pin(async move {
-                let _ = dl_i.deliver_blocks("supplier", reply, None).await;
-                if non_empty {
-                    deliv_fi.store(true, Ordering::SeqCst);
-                    deliv_ni.notify_waiters();
-                }
-                Ok(())
-            })
-        });
-        let rel_s: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-        dl.register_peer(
-            "supplier",
-            PROTOCOL_VERSIONS[0] as i32,
-            head,
-            rel_s,
-            abs_s,
-            blk_s,
-        )
-        .unwrap();
-
-        let _ = dl.synchronise("origin", head, height).await;
-        wait_downloader_idle(&dl).await;
-        stop.notify_waiters();
-
-        let dr = dropped.lock().clone();
-        assert!(
-            !dr.contains(&"supplier".to_string()),
-            "honest supplier must not be dropped: {dr:?}"
-        );
-        assert_eq!(dr, vec!["origin".to_string()]);
-        assert!(quarantined.lock().is_empty());
+        let err = dl.sync(&origin).await.expect_err("does not chain");
+        assert!(err.is_sync_origin_rejected(), "{err}");
+        // Other bytes than the listed ones are refused on delivery, before any import can fail.
+        let dropped: &[&str] = if use_own_momentum { &["origin"] } else { &[] };
+        dl.expect_blamed(dropped, &["origin"]);
         expect_chain_equals(&z.chain(), &before);
-        dl.terminate().await;
         z.stop_panic();
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The start of a fork is not longer than the local branch before the rest of it arrived. It
+/// waits for that instead of being refused, and the fork is adopted in the same session.
+#[tokio::test]
 async fn test_download_prefix_that_is_not_yet_longer_drops_nobody() {
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let branch = build_fork(&z, 5, 7, 2);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
-    let (dl, dropped, quarantined) =
-        make_download_harness(Arc::clone(&bridge) as Arc<dyn ChainBridge>).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 5, &branch);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    let stop = Arc::new(tokio::sync::Notify::new());
 
-    let dl_o1 = Arc::clone(&dl);
-    let prefix6 = remote[..6].to_vec();
-    let stop_o = Arc::clone(&stop);
-    let abs_o: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl_i = Arc::clone(&dl_o1);
-        let prefix_i = prefix6.clone();
-        let stop_i = Arc::clone(&stop_o);
-        Box::pin(async move {
-            if from == 7 {
-                stop_i.notified().await;
-                return Ok(());
-            }
-            let _ = dl_i
-                .deliver_hashes("origin", advertise_hashes(&prefix_i, from, count), None)
-                .await;
-            Ok(())
+    // The peers serve the last momentum on its own at first, which makes the session look for the
+    // fork, and then hold it back.
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let held_back = Arc::new(AtomicBool::new(true));
+    let script = || -> BlockScript {
+        let (requests, held_back) = (Arc::clone(&requests), Arc::clone(&held_back));
+        let have = branch.clone();
+        Box::new(move |hashes| {
+            requests.lock().push(hashes.to_vec());
+            let first = requests.lock().len() == 1;
+            let all = first || !held_back.load(Ordering::SeqCst);
+            Some(pick_blocks(hashes, if all { &have } else { &have[..1] }))
         })
-    });
-    let dl_o2 = Arc::clone(&dl);
-    let br_o = branch.clone();
-    let blk_o: BlockFetcherFn = Arc::new(move |hashes| {
-        let dl_i = Arc::clone(&dl_o2);
-        let reply = pick_blocks(&hashes, &br_o);
-        Box::pin(async move {
-            let _ = dl_i.deliver_blocks("origin", reply, None).await;
-            Ok(())
-        })
-    });
-    dl.register_peer(
-        "origin",
-        PROTOCOL_VERSIONS[0] as i32,
-        head,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        abs_o,
-        blk_o,
-    )
-    .unwrap();
+    };
+    let origin = dl.add("origin", 7, lists(&remote), script());
+    dl.add("supplier", 7, lists(&remote), script());
 
-    register_scripted_peer(&dl, "supplier", head, remote.clone(), branch.clone());
-
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    stop.notify_waiters();
-    assert!(dropped.lock().is_empty());
-    assert!(quarantined.lock().is_empty());
+    let session = {
+        let downloader = Arc::clone(&dl.downloader);
+        let origin = Arc::clone(&origin) as Arc<dyn SyncPeer>;
+        tokio::spawn(async move { downloader.synchronise_with(origin).await })
+    };
+    // Asked for the last one again and again: the start of the fork has arrived and waits.
+    let last = vec![branch[1].momentum.hash];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while requests.lock().iter().filter(|r| **r == last).count() < 3 {
+        assert!(!session.is_finished(), "session ended early");
+        assert!(tokio::time::Instant::now() < deadline, "fork not requested");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     expect_chain_equals(&z.chain(), &before);
-
-    assert!(bridge.insert_chain(&branch).1.is_none());
+    held_back.store(false, Ordering::SeqCst);
+    session.await.expect("session task").expect("session");
+    dl.expect_blamed(&[], &[]);
     expect_frontier_at(&z.chain(), &branch[1].momentum);
-    dl.terminate().await;
     z.stop_panic();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn test_download_branch_too_deep_is_blamed_on_the_origin() {
     let z = new_mock_zenon();
     z.insert_momentums_to(40);
     let branch = build_fork(&z, 5, 41, 2);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
-    let (dl, dropped, quarantined) =
-        make_download_harness(Arc::clone(&bridge) as Arc<dyn ChainBridge>).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 5, &branch);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    let stop = Arc::new(tokio::sync::Notify::new());
+    let origin = dl.add_serving("origin", &remote, &branch);
+    dl.add_serving("supplier", &remote, &branch);
 
-    let dl_o1 = Arc::clone(&dl);
-    let rem_o = remote.clone();
-    let abs_o: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl_i = Arc::clone(&dl_o1);
-        let reply = advertise_hashes(&rem_o, from, count);
-        Box::pin(async move {
-            let _ = dl_i.deliver_hashes("origin", reply, None).await;
-            Ok(())
-        })
-    });
-    let stop_o = Arc::clone(&stop);
-    let blk_o: BlockFetcherFn = Arc::new(move |_| {
-        let stop_i = Arc::clone(&stop_o);
-        Box::pin(async move {
-            stop_i.notified().await;
-            Ok(())
-        })
-    });
-    dl.register_peer(
-        "origin",
-        PROTOCOL_VERSIONS[0] as i32,
-        head,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        abs_o,
-        blk_o,
-    )
-    .unwrap();
-
-    register_scripted_peer(&dl, "supplier", head, remote.clone(), branch.clone());
-
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    stop.notify_waiters();
-    assert_eq!(*dropped.lock(), vec!["origin".to_string()]);
-    assert!(quarantined.lock().is_empty());
+    let err = dl.sync(&origin).await.expect_err("too deep");
+    assert!(err.is_sync_origin_rejected(), "{err}");
+    dl.expect_blamed(&["origin"], &[]);
     expect_chain_equals(&z.chain(), &before);
-    dl.terminate().await;
     z.stop_panic();
 }
 
@@ -4484,7 +5691,9 @@ fn test_insert_chain_does_not_mutate_caller_detailed_momentum() {
     let f = new_restore_fixture(false);
     let pool_copy = byte_different_copy(&f.receive.block);
     f.bridge
-        .add_account_blocks(std::slice::from_ref(&pool_copy))
+        .add_account_blocks(std::slice::from_ref(&pool_copy), &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
 
     let supplied = Arc::new(DetailedMomentum {
@@ -4506,7 +5715,9 @@ fn test_insert_chain_does_not_write_to_caller_account_blocks() {
     let f = new_restore_fixture(false);
     let pool_copy = byte_different_copy(&f.receive.block);
     f.bridge
-        .add_account_blocks(std::slice::from_ref(&pool_copy))
+        .add_account_blocks(std::slice::from_ref(&pool_copy), &CancellationToken::new())
+        .refusal
+        .map_or(Ok(()), Err)
         .unwrap();
 
     let mut supplied_block = f.detailed.account_blocks[0].clone();
@@ -4811,6 +6022,55 @@ fn test_insert_chain_pending_pool_after_restore() {
     }
 }
 
+/// The branch that wins confirms the same block of USER1, so what USER1 has pending on top of it
+/// stays, up to the first block that rests on the branch that lost (go-zenon-v1
+/// `AccountPool.planPruneAfterRollbackLocked`).
+#[test]
+fn test_insert_chain_side_chain_cuts_pending_blocks_only_where_they_became_invalid() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(5);
+    let fork_point = momentum_at(&z.chain(), 5).identifier();
+    let send = |from: Address, amount: i64, acknowledged: HashHeight| {
+        z.insert_send_block(
+            AccountBlock {
+                address: from,
+                to_address: g::USER2.address,
+                momentum_acknowledged: acknowledged,
+                token_standard: ZNN_TOKEN_STANDARD,
+                amount: WireInt::from(amount),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap()
+    };
+    let shared = send(g::USER1.address, 1, fork_point);
+    send(g::USER3.address, 1, fork_point);
+    z.insert_momentums_to(6);
+    let fork = build_fork(&z, 5, 7, 1);
+    assert_eq!(fork[0].account_blocks[0].hash, shared.hash);
+
+    let replaced = momentum_at(&z.chain(), 6).identifier();
+    let kept = send(g::USER1.address, 2, fork_point);
+    send(g::USER1.address, 3, replaced);
+    let bystander = send(g::USER4.address, 4, fork_point);
+
+    let (counting, _v, bridge) = new_side_chain_bridge(&z);
+    let (_, err) = bridge.insert_chain(&fork);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(counting.rollbacks(), 1);
+    expect_frontier_at(&z.chain(), &fork[1].momentum);
+
+    let pending = |address| -> Vec<Hash> {
+        let blocks = z.chain().get_uncommitted_account_blocks_by_address(address);
+        blocks.iter().map(|block| block.hash).collect()
+    };
+    assert_eq!(pending(g::USER1.address), [kept.hash]);
+    assert_eq!(pending(g::USER4.address), [bystander.hash]);
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_kept_prefix_does_not_resurrect_pending() {
     let f = new_fork_fixture(6, 8);
@@ -4878,4 +6138,882 @@ fn test_insert_chain_post_commit_failure_counts_committed_prefix() {
         expect_frontier_at(&f.z.chain(), &f.fork.last().unwrap().momentum);
         f.z.stop_panic();
     }
+}
+
+// =============================================================================
+// 13. The pending pool and the import of a peer's momentums together
+//     (go-zenon-v1 #101, #107, #151, #156)
+// =============================================================================
+
+/// The sends of the spork address that create a spork and activate it.
+fn create_spork(z: &MockZenonImpl, name: &str) -> Hash {
+    spork_call(
+        z,
+        SPORK_CREATE_METHOD_NAME,
+        &[name.into(), "a description".into()],
+    )
+}
+
+fn activate_spork(z: &MockZenonImpl, id: Hash) {
+    spork_call(z, SPORK_ACTIVATE_METHOD_NAME, &[id.into()]);
+}
+
+fn spork_call(z: &MockZenonImpl, method: &str, args: &[AbiValue]) -> Hash {
+    let call = AccountBlock {
+        address: g::SPORK.address,
+        to_address: SPORK_CONTRACT,
+        data: ABI_SPORK.pack_method(method, args).unwrap(),
+        ..AccountBlock::default()
+    };
+    z.insert_send_block(call, None, SKIP_VM_CHANGES)
+        .unwrap()
+        .hash
+}
+
+fn frontier_momentum(z: &MockZenonImpl) -> Momentum {
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    store.get_frontier_momentum().unwrap().unwrap()
+}
+
+/// A chain under dynamic plasma with the least room in a momentum. `fused_target` and
+/// `work_target` are what a momentum may use before prices rise, up to twofold each time. One that
+/// uses nothing brings them back to the minimum.
+fn setup_volatile_prices(fused_target: u64, work_target: u64) -> Arc<MockZenonImpl> {
+    let (z, _) = setup_dynamic_plasma_chain();
+    let call = z.call_contract(AccountBlock {
+        address: g::SPORK.address,
+        to_address: PLASMA_CONTRACT,
+        data: ABI_PLASMA
+            .pack_method(
+                SET_VARIABLES_METHOD_NAME,
+                &[
+                    AbiValue::Uint64(MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT),
+                    AbiValue::Uint64(fused_target),
+                    AbiValue::Uint64(work_target),
+                    AbiValue::Uint8(100),
+                    AbiValue::Uint8(1),
+                ],
+            )
+            .unwrap(),
+        ..AccountBlock::default()
+    });
+    for _ in 0..4 {
+        z.insert_new_momentum();
+    }
+    call.expect_error(None);
+    let frontier = frontier_momentum(&z);
+    assert_eq!(
+        (frontier.next_fusion_price, frontier.next_work_price),
+        (MIN_RESOURCE_PRICE, MIN_RESOURCE_PRICE)
+    );
+    z
+}
+
+/// A transfer of one ZNN unit to USER2.
+fn transfer(from: &KeyPair) -> AccountBlock {
+    AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: from.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(1_i64),
+        ..AccountBlock::default()
+    }
+}
+
+fn generate(
+    z: &MockZenonImpl,
+    from: &KeyPair,
+    mut template: AccountBlock,
+) -> Result<AccountBlockTransaction, VmExecError> {
+    z.supervisor()
+        .generate_from_template(&mut template, Some(&*kp_signer(from)))
+}
+
+fn insert_pending(z: &MockZenonImpl, tx: AccountBlockTransaction) -> Result<(), ChainError> {
+    let chain = z.chain();
+    let insert = chain.acquire_insert("test pending block");
+    chain.add_account_block_transaction(&insert, tx)
+}
+
+/// The pool holds exactly `blocks`, with these bytes.
+fn expect_pending(z: &MockZenonImpl, blocks: &[&AccountBlock]) {
+    let pending = z.chain().get_all_uncommitted_account_blocks();
+    assert_eq!(pending.len(), blocks.len());
+    for block in blocks {
+        assert!(
+            pending.iter().any(|pending| pending.equal_bytes(block)),
+            "{block:?} is not among {pending:?}"
+        );
+    }
+}
+
+fn confirmed(z: &MockZenonImpl, block: &AccountBlock) -> AccountBlock {
+    assert_eq!(
+        z.chain()
+            .get_patch(block.address, block.identifier())
+            .map(|_| "pending"),
+        None
+    );
+    let store = z.chain().get_frontier_account_store(block.address);
+    store.by_height(block.height).unwrap().expect("confirmed")
+}
+
+fn roll_back_to(z: &MockZenonImpl, id: HashHeight) {
+    let chain = z.chain();
+    let insert = chain.acquire_insert("test rollback");
+    chain.rollback_to(&insert, id).unwrap();
+    chain.rollback_cache_to(&insert, id).unwrap();
+}
+
+/// The elected producer's momentum on top of the frontier with one block it was never executed
+/// with, which is all a check before execution needs.
+fn momentum_listing(z: &Arc<MockZenonImpl>, block: &AccountBlock) -> Arc<DetailedMomentum> {
+    let previous = frontier_momentum(z);
+    let mut momentum = unsigned_momentum(&previous, previous.height + 1);
+    momentum.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
+    momentum.next_fusion_price = MIN_RESOURCE_PRICE;
+    momentum.next_work_price = MIN_RESOURCE_PRICE;
+    momentum.content = MomentumContent::new(std::slice::from_ref(block));
+    let producer = elected_key(z, momentum.timestamp_time());
+    Arc::new(DetailedMomentum {
+        momentum: signed_by(momentum, &producer),
+        account_blocks: vec![block.clone()],
+    })
+}
+
+/// The pool may keep a block that does not pay the current price, because the price rose or
+/// because the block was made one momentum ago. A momentum may not list it all the same.
+#[test]
+fn test_insert_chain_refuses_an_underpriced_block_the_pool_holds() {
+    let too_cheap = VerifierError::MBlockPriceTooSmall.to_string();
+    for price_grace in [false, true] {
+        let z = setup_volatile_prices(1, MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT - 1);
+        let cheap = generate(&z, &g::USER3, transfer(&g::USER3)).unwrap();
+        let block = cheap.block.clone();
+        if price_grace {
+            z.insert_send_block(transfer(&g::USER1), None, SKIP_VM_CHANGES);
+            z.insert_new_momentum();
+            insert_pending(&z, cheap).unwrap();
+        } else {
+            // Better paid blocks fill the momentum.
+            insert_pending(&z, cheap).unwrap();
+            for _ in 0..MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT / ACCOUNT_BLOCK_BASE_PLASMA {
+                let well_paid = AccountBlock {
+                    fused_plasma: 2 * ACCOUNT_BLOCK_BASE_PLASMA,
+                    ..transfer(&g::USER1)
+                };
+                z.insert_send_block(well_paid, None, SKIP_VM_CHANGES);
+            }
+            z.insert_new_momentum();
+        }
+        assert_eq!(
+            frontier_momentum(&z).next_fusion_price,
+            2 * MIN_RESOURCE_PRICE
+        );
+        expect_pending(&z, &[&block]);
+        let before = snapshot_chain(&z.chain());
+
+        let detailed = momentum_listing(&z, &block);
+        let altered = clone_detailed_with(&detailed, |d| {
+            d.account_blocks[0].amount = WireInt::from(2_i64);
+        });
+        let (counting, _, bridge) = new_side_chain_bridge(&z);
+        let insert = |d: &Arc<DetailedMomentum>| {
+            let (_, err) = bridge.insert_chain(&[Arc::clone(d)]);
+            assert_eq!(counting.rollbacks(), 0);
+            assert!(counting.force_added().is_empty());
+            expect_chain_equals(&z.chain(), &before);
+            expect_pending(&z, &[&block]);
+            let err = err.expect("an underpriced block");
+            assert!(err.quarantines_peer(), "got {err}");
+            err
+        };
+
+        // It is a verdict on a block and not on the header, so it is given anew every time.
+        for _ in 0..2 {
+            let err = insert(&altered);
+            assert!(uncommitted_body(&err).is_some(), "got {err}");
+            assert!(err.to_string().contains(&too_cheap), "got {err}");
+            let err = insert(&detailed);
+            assert!(side_chain_rejected(&err).is_some(), "got {err}");
+            assert!(err.to_string().contains(&too_cheap), "got {err}");
+            assert!(bridge.rejected_candidates().is_empty());
+        }
+        z.stop_panic();
+    }
+}
+
+/// No hash covers the plasma fields of a block, so a peer can put anything there. What is stored
+/// is what the block used, whether the pool holds the block or not.
+#[test]
+fn test_insert_chain_stores_the_real_plasma_of_a_block_served_with_forged_plasma() {
+    for z in [new_mock_zenon(), setup_dynamic_plasma_chain().0] {
+        let parent = frontier_momentum(&z).identifier();
+        let sends = [&*g::USER1, &*g::USER3]
+            .map(|from| generate(&z, from, transfer(from)).expect("generate a transfer"));
+        let detailed = build_signed_extension_momentum(&z, sends.to_vec());
+        let (_, _, bridge) = new_side_chain_bridge(&z);
+        for held_by_the_pool in [true, false] {
+            for forged in [0, 1, u64::MAX] {
+                expect_pending(&z, &[]);
+                if held_by_the_pool {
+                    for send in &sends {
+                        insert_pending(&z, send.clone()).unwrap();
+                    }
+                }
+                let served = clone_detailed_with(&detailed, |d| {
+                    for block in &mut d.account_blocks {
+                        (block.base_plasma, block.total_plasma) = (forged, forged);
+                    }
+                });
+                let (_, err) = bridge.insert_chain(&[served]);
+                assert!(err.is_none(), "{err:?}");
+                expect_frontier_at(&z.chain(), &detailed.momentum);
+                for AccountBlockTransaction { block, .. } in &sends {
+                    assert_eq!(block.base_plasma, ACCOUNT_BLOCK_BASE_PLASMA);
+                    assert!(confirmed(&z, block).equal_bytes(block));
+                }
+                roll_back_to(&z, parent);
+            }
+        }
+        z.stop_panic();
+    }
+}
+
+/// `SetVariables` accepts parameters under which blocks that pay in fused plasma and carry a little
+/// work double the price of work up to `u64::MAX` (`zenon_pow::dp`). The chain goes on there.
+#[test]
+fn test_insert_chain_work_price_at_its_limit() {
+    // Two units of plasma, twice of what a momentum may use.
+    const WORK: u64 = 3_000;
+    let z = setup_volatile_prices(MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT - 1, 1);
+    let send = |from: &KeyPair, fused_plasma: u64, difficulty: u64| {
+        let store = z.chain().get_frontier_account_store(from.address);
+        let previous = store.identifier().unwrap();
+        let nonce = match difficulty {
+            0 => Nonce::ZERO,
+            _ => get_pow_nonce(difficulty, get_data_hash(from.address, previous.hash)),
+        };
+        let template = AccountBlock {
+            fused_plasma,
+            difficulty,
+            nonce,
+            ..transfer(from)
+        };
+        generate(&z, from, template).unwrap()
+    };
+    let base = ACCOUNT_BLOCK_BASE_PLASMA;
+    let work_price = || frontier_momentum(&z).next_work_price;
+    let produce = || {
+        for from in [&*g::USER1, &*g::USER2] {
+            insert_pending(&z, send(from, base, WORK)).unwrap();
+        }
+        z.insert_new_momentum();
+    };
+    let start = frontier_momentum(&z).height;
+    while work_price() < u64::MAX {
+        let before = work_price();
+        produce();
+        assert_eq!(work_price(), before.saturating_mul(2));
+    }
+    produce();
+    assert_eq!(work_price(), u64::MAX);
+    let at_limit = frontier_momentum(&z);
+    assert_eq!(at_limit.next_fusion_price, MIN_RESOURCE_PRICE);
+
+    // The pool: work is worth next to nothing, so it can't stand in for one unit of fused plasma.
+    let cheap = send(&g::USER3, base - 1, WORK);
+    let listing_cheap = momentum_listing(&z, &cheap.block);
+    let err = insert_pending(&z, cheap).unwrap_err();
+    assert!(matches!(err, ChainError::BlockPriceTooSmall), "got {err}");
+    let paid = [&*g::USER3, &*g::USER4, &*g::USER5].map(|from| send(from, base, 0));
+    for transaction in &paid {
+        insert_pending(&z, transaction.clone()).unwrap();
+    }
+
+    // The selector takes them, and without work the price falls again.
+    z.insert_new_momentum();
+    let after = frontier_momentum(&z);
+    assert_eq!(after.content.len(), paid.len());
+    assert_eq!(after.next_work_price, MIN_RESOURCE_PRICE);
+
+    // The verifier: the same momentums again, as a peer serves them.
+    let produced = snapshot_chain(&z.chain());
+    let branch = prefetch_above(&z, start, after.height);
+    roll_back_to(&z, momentum_at(&z.chain(), start).identifier());
+    let (_, _, bridge) = new_side_chain_bridge(&z);
+    let import = |detailed: &[Arc<DetailedMomentum>]| {
+        let (_, err) = bridge.insert_chain(detailed);
+        assert!(err.is_none(), "{err:?}");
+    };
+    let refused = |detailed: Arc<DetailedMomentum>, verdict: VerifierError| {
+        let err = bridge.insert_chain(&[detailed]).1.expect("refusal");
+        assert!(side_chain_rejected(&err).is_some(), "got {err}");
+        assert!(err.to_string().contains(&verdict.to_string()), "got {err}");
+    };
+    let [below_limit @ .., last_at_limit, after] = &branch[..] else {
+        panic!("got {} momentums", branch.len());
+    };
+    import(below_limit);
+    let mut one_less = at_limit.clone();
+    one_less.next_work_price -= 1;
+    let one_less = signed_by(one_less, &pillar_key(at_limit.producer()));
+    refused(
+        clone_detailed_with(last_at_limit, |d| d.momentum = one_less),
+        VerifierError::MWorkPriceMismatch {
+            have: u64::MAX,
+            want: u64::MAX - 1,
+        },
+    );
+    import(std::slice::from_ref(last_at_limit));
+    refused(listing_cheap, VerifierError::MBlockPriceTooSmall);
+    import(std::slice::from_ref(after));
+    expect_chain_equals(&z.chain(), &produced);
+    z.stop_panic();
+}
+
+/// Starts publishes in the middle of the next reorg and holds the reorg up until all of them wait
+/// for it to end.
+struct PublishDuringReorg {
+    chain: Weak<Chain>,
+    publishes: Mutex<Vec<Publish>>,
+    publishers: Mutex<Vec<JoinHandle<PublishResult>>>,
+}
+
+type Publish = Box<dyn FnOnce() -> PublishResult + Send>;
+type PublishResult = Result<AccountBlock, VmExecError>;
+
+impl PublishDuringReorg {
+    fn attach(z: &MockZenonImpl, publishes: Vec<Publish>) -> Arc<Self> {
+        let listener = Arc::new(Self {
+            chain: Arc::downgrade(&z.chain()),
+            publishes: Mutex::new(publishes),
+            publishers: Mutex::new(Vec::new()),
+        });
+        let registered: Arc<dyn MomentumEventListener> = listener.clone();
+        z.chain().register(registered);
+        listener
+    }
+
+    fn results(&self) -> Vec<PublishResult> {
+        let publishers = std::mem::take(&mut *self.publishers.lock());
+        assert!(!publishers.is_empty(), "no reorg took place");
+        let join = |publisher: JoinHandle<_>| publisher.join().expect("publisher");
+        publishers.into_iter().map(join).collect()
+    }
+}
+
+impl MomentumEventListener for PublishDuringReorg {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        if publishes.is_empty() {
+            return;
+        }
+        let publishers: Vec<_> = publishes.into_iter().map(thread::spawn).collect();
+        let pool = self.chain.upgrade().expect("chain").account_pool();
+        while pool.admissions_waiting_on_reorg() < publishers.len() {
+            let early = publishers.iter().any(JoinHandle::is_finished);
+            assert!(!early, "a publish did not wait for the reorg");
+            thread::yield_now();
+        }
+        self.publishers.lock().extend(publishers);
+    }
+}
+
+/// Admits the block `make` returns, as `ledger.publishRawTransaction` does: everything it is
+/// checked against is read again in each attempt.
+fn publish(
+    z: &Arc<MockZenonImpl>,
+    make: impl Fn(&MockZenonImpl) -> Result<AccountBlockTransaction, VmExecError> + Send + 'static,
+) -> Publish {
+    let z = Arc::clone(z);
+    let policy = AdmissionWaitPolicy {
+        max_wait: Duration::from_secs(60),
+        ..AdmissionWaitPolicy::default()
+    };
+    Box::new(move || {
+        z.chain().admit_account_block(policy, |attempt| {
+            let transaction = make(&z)?;
+            let block = transaction.block.clone();
+            attempt.insert("test publish", transaction, PriceGrace::Strict)?;
+            Ok(block)
+        })
+    })
+}
+
+/// A side chain that fails half-way leaves the pool as it was, and a publish that came in meanwhile
+/// succeeds. The pool is full, so the publish takes the place of the account that came first.
+#[test]
+fn test_insert_chain_publish_waits_for_a_failing_side_chain_and_succeeds() {
+    let z = new_mock_zenon_with_params(
+        ProtocolParams::alphanet().with_uncommitted_pool_limits(3, 100, 0),
+    );
+    z.insert_momentums_to(7);
+    let original = snapshot_chain(&z.chain());
+    let fork = build_fork(&z, 5, 6, 1);
+    let pending = [&*g::USER4, &*g::USER3, &*g::USER4, &*g::USER1, &*g::USER3]
+        .map(|from| z.insert_send_block(transfer(from), None, SKIP_VM_CHANGES));
+    let pending = pending.map(Option::unwrap);
+    let sent = generate(&z, &g::USER5, transfer(&g::USER5)).unwrap().block;
+
+    // Fails on its second momentum, when the first one is on the chain already.
+    let mut candidates = fork.clone();
+    candidates.extend(invalid_tail(fork[0].momentum.clone(), 8));
+    let (counting, _, bridge) = new_side_chain_bridge(&z);
+    let block = sent.clone();
+    let publish = publish(&z, move |z| z.supervisor().apply_block(&mut block.clone()));
+    let publisher = PublishDuringReorg::attach(&z, vec![publish]);
+    let (failed, err) = bridge.insert_chain(&candidates);
+    assert!(err.is_some());
+    assert_eq!((failed, counting.rollbacks()), (1, 2));
+    expect_chain_equals(&z.chain(), &original);
+
+    let [published] = &publisher.results()[..] else {
+        panic!("one publish");
+    };
+    assert_eq!(published.as_ref().unwrap().hash, sent.hash);
+    expect_pending(&z, &[&pending[1], &pending[3], &pending[4], &sent]);
+    let of_user3 = z
+        .chain()
+        .get_uncommitted_account_blocks_by_address(g::USER3.address);
+    assert_eq!(of_user3[1].hash, pending[4].hash);
+    z.stop_panic();
+}
+
+/// The side chain that wins puts dynamic plasma in force. Sends its stricter rules forbid are not
+/// left over from before, and a publish that waited is checked under those rules.
+#[test]
+fn test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_rules() {
+    const FORK_POINT: u64 = 12;
+    let create_both = |z: &MockZenonImpl| {
+        let ids = ["bridge", "dynamic-plasma"].map(|name| create_spork(z, name));
+        z.insert_new_momentum();
+        ids
+    };
+    let (bridge_id, dynamic_plasma_id) = {
+        let probe = new_mock_zenon();
+        let [bridge, dynamic_plasma] = create_both(&probe);
+        probe.stop_panic();
+        (bridge, dynamic_plasma)
+    };
+    let params = ProtocolParams::alphanet()
+        .with_spork_override(SporkKind::BridgeAndLiquidity, bridge_id)
+        .with_spork_override(SporkKind::DynamicPlasma, dynamic_plasma_id);
+    let dynamic_plasma = params.spork_ids.dynamic_plasma;
+    let [z, other] = [(); 2].map(|()| {
+        let z = new_mock_zenon_with_params(params.clone());
+        assert_eq!(create_both(&z), [bridge_id, dynamic_plasma_id]);
+        activate_spork(&z, bridge_id);
+        z.insert_momentums_to(FORK_POINT);
+        z
+    });
+    let fork_point = frontier_momentum(&z).identifier();
+    assert_eq!(frontier_momentum(&other).identifier(), fork_point);
+    activate_spork(&other, dynamic_plasma_id);
+    other.insert_momentums_to(FORK_POINT + 10);
+    let fork = prefetch_above(&other, FORK_POINT, FORK_POINT + 10);
+    other.stop_panic();
+    z.insert_momentums_to(FORK_POINT + 2);
+
+    let to_bridge = |from: &KeyPair, method, args: &[AbiValue]| AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: from.address,
+        to_address: BRIDGE_CONTRACT,
+        data: ABI_BRIDGE.pack_method(method, args).unwrap(),
+        ..AccountBlock::default()
+    };
+    let remove_zero_token = |from: &KeyPair| {
+        let token_address = "0x1111111111111111111111111111111111111111";
+        let args = [
+            1u32.into(),
+            1u32.into(),
+            ZERO_TOKEN_STANDARD.into(),
+            token_address.into(),
+        ];
+        to_bridge(from, REMOVE_TOKEN_PAIR_METHOD_NAME, &args)
+    };
+    // 65 zero bytes in base64, and line feeds that decoding skips.
+    let long_signature = format!("{}={}", "A".repeat(87), "\n".repeat(8));
+    let oversized_signature = |from: &KeyPair| {
+        let args = [Hash::new(b"request").into(), long_signature.as_str().into()];
+        to_bridge(from, UPDATE_WRAP_REQUEST_METHOD_NAME, &args)
+    };
+
+    // All of them are fine so far, whichever momentum they acknowledge.
+    for acknowledged in [fork_point, frontier_momentum(&z).identifier()] {
+        for (from, send) in [
+            (&*g::USER1, remove_zero_token(&g::USER1)),
+            (&*g::USER3, oversized_signature(&g::USER3)),
+        ] {
+            let send = AccountBlock {
+                momentum_acknowledged: acknowledged,
+                ..send
+            };
+            let transaction = generate(&z, from, send).unwrap();
+            insert_pending(&z, transaction).unwrap();
+        }
+    }
+    assert_eq!(z.chain().get_all_uncommitted_account_blocks().len(), 4);
+    let signed_before = |momentum_acknowledged| {
+        let send = AccountBlock {
+            momentum_acknowledged,
+            ..transfer(&g::USER4)
+        };
+        let block = generate(&z, &g::USER4, send).unwrap().block;
+        publish(&z, move |z| z.supervisor().apply_block(&mut block.clone()))
+    };
+    let new_send = |from: &'static KeyPair, send: AccountBlock| {
+        generate(&z, from, send.clone()).expect("allowed so far");
+        publish(&z, move |z| generate(z, from, send.clone()))
+    };
+    let publishes = vec![
+        new_send(&g::USER4, remove_zero_token(&g::USER4)),
+        new_send(&g::USER4, oversized_signature(&g::USER4)),
+        signed_before(fork_point),
+        signed_before(frontier_momentum(&z).identifier()),
+        new_send(&g::USER5, transfer(&g::USER5)),
+    ];
+
+    let (counting, _, bridge) = new_side_chain_bridge(&z);
+    let publisher = PublishDuringReorg::attach(&z, publishes);
+    let (_, err) = bridge.insert_chain(&fork);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(counting.rollbacks(), 1);
+    expect_frontier_at(&z.chain(), &fork.last().unwrap().momentum);
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    assert!(store.is_spork_active(&dynamic_plasma).unwrap());
+
+    let [zero_token, signature, stale, replaced, allowed] = &publisher.results()[..] else {
+        panic!("five publishes");
+    };
+    let refusal = |res: &PublishResult| res.as_ref().unwrap_err().to_string();
+    assert_eq!(refusal(zero_token), VmError::ForbiddenParam.to_string());
+    assert_eq!(
+        refusal(signature),
+        VmError::InvalidEcdsaSignature.to_string()
+    );
+    let verdict = |res: &PublishResult| match res {
+        Err(VmExecError::Verifier(verdict)) => verdict.clone(),
+        res => panic!("got {res:?}"),
+    };
+    assert!(matches!(verdict(stale), VerifierError::AbMaStale));
+    assert_eq!(verdict(replaced), VerifierError::AbMaMissing);
+    expect_pending(&z, &[allowed.as_ref().unwrap()]);
+    z.stop_panic();
+}
+
+/// Below the rule height a contract receive may carry plasma, and is stored as it was served, if
+/// the momentum was made with it (go-zenon-v1 `ApplyBlock`). The copy in the pool has none.
+#[test]
+fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one() {
+    let mut params = ProtocolParams::alphanet();
+    params.contract_receive_rules_enforcement_height = 1 << 40;
+    let z = new_mock_zenon_with_params(params);
+    let fuse = AccountBlock {
+        address: g::USER1.address,
+        to_address: PLASMA_CONTRACT,
+        data: ABI_PLASMA
+            .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+            .unwrap(),
+        token_standard: QSR_TOKEN_STANDARD,
+        amount: WireInt::from(100 * g::ZEXP),
+        ..AccountBlock::default()
+    };
+    z.insert_send_block(fuse, None, SKIP_VM_CHANGES);
+    z.insert_new_momentum();
+    z.insert_receives();
+    let pending = z.chain().get_all_uncommitted_account_blocks();
+    let [receive] = &pending[..] else {
+        panic!("the receive is pending, got {pending:?}");
+    };
+    assert_eq!(receive.address, PLASMA_CONTRACT);
+    let changes = z.chain().get_patch(receive.address, receive.identifier());
+    let real = AccountBlockTransaction::new(receive.clone(), changes.unwrap());
+    let mut with_plasma = real.clone();
+    with_plasma.block.base_plasma = 1;
+    with_plasma.block.total_plasma = 1;
+    let with_plasma = with_plasma;
+
+    let honest = build_signed_extension_momentum(&z, vec![real.clone()]);
+    let forged_on_the_way = clone_detailed_with(&honest, |d| {
+        d.account_blocks = vec![with_plasma.block.clone()];
+    });
+    let made_with_plasma = build_signed_extension_momentum(&z, vec![with_plasma.clone()]);
+    assert_ne!(honest.momentum.hash, made_with_plasma.momentum.hash);
+    expect_pending(&z, &[receive]);
+    let before = snapshot_chain(&z.chain());
+    let height = honest.momentum.height;
+
+    let below_rule = bridge_with_rule_height(&z, height + 1);
+    let at_rule = bridge_with_rule_height(&z, height);
+    let must_be_zero = VerifierError::AbPlasmaMustBeZero;
+    for (bridge, served, refusal) in [
+        (
+            &below_rule,
+            &forged_on_the_way,
+            VerifierError::MChangesHashInvalid,
+        ),
+        (&at_rule, &forged_on_the_way, must_be_zero.clone()),
+        (&at_rule, &made_with_plasma, must_be_zero),
+    ] {
+        // Never remembered, so the reason stays the same.
+        for _ in 0..2 {
+            let (_, err) = bridge.insert_chain(std::slice::from_ref(served));
+            let err = err.expect("plasma on a contract receive");
+            assert!(uncommitted_body(&err).is_some(), "got {err}");
+            assert!(err.to_string().contains(&refusal.to_string()), "got {err}");
+            expect_chain_equals(&z.chain(), &before);
+            expect_pending(&z, &[receive]);
+        }
+    }
+
+    for (bridge, served, stored) in [
+        (&below_rule, &made_with_plasma, &with_plasma.block),
+        (&below_rule, &honest, receive),
+        (&at_rule, &honest, receive),
+    ] {
+        let (_, err) = bridge.insert_chain(std::slice::from_ref(served));
+        assert!(err.is_none(), "{err:?}");
+        expect_frontier_at(&z.chain(), &served.momentum);
+        assert!(confirmed(&z, stored).equal_bytes(stored));
+        roll_back_to(&z, served.momentum.previous());
+        insert_pending(&z, real.clone()).unwrap();
+        expect_chain_equals(&z.chain(), &before);
+    }
+    z.stop_panic();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlasmaReceive {
+    /// Its momentum is refused by a node that has the real receive in its pool.
+    RefusedWithOwnCopy,
+    /// Its momentum is refused by a node without the receive.
+    Refused,
+    /// Its momentum is accepted, and replaced by a longer branch.
+    Replaced,
+}
+
+/// Below the rule height a momentum may bring a contract receive with plasma. A node that puts one
+/// into a momentum of its own above that height makes a momentum that others refuse.
+#[test]
+fn test_no_own_momentum_has_a_contract_receive_that_came_with_plasma() {
+    for case in [
+        PlasmaReceive::RefusedWithOwnCopy,
+        PlasmaReceive::Refused,
+        PlasmaReceive::Replaced,
+    ] {
+        let mut params = ProtocolParams::alphanet();
+        params.contract_receive_rules_enforcement_height = 4;
+        let [maker, other, observer] = [(); 3].map(|()| new_mock_zenon_with_params(params.clone()));
+        let fuse = AccountBlock {
+            address: g::USER1.address,
+            to_address: PLASMA_CONTRACT,
+            data: ABI_PLASMA
+                .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                .unwrap(),
+            token_standard: QSR_TOKEN_STANDARD,
+            amount: WireInt::from(100 * g::ZEXP),
+            ..AccountBlock::default()
+        };
+        maker.insert_send_block(fuse, None, SKIP_VM_CHANGES);
+        let found = (0..5).find_map(|_| {
+            maker.insert_new_momentum();
+            maker.insert_receives();
+            let pending = maker.chain().get_all_uncommitted_account_blocks();
+            pending.into_iter().find_map(|block| {
+                let changes = maker.chain().get_patch(block.address, block.identifier());
+                (block.address == PLASMA_CONTRACT).then_some((block, changes))
+            })
+        });
+        let (receive, changes) = found.expect("a pending receive within five momentums");
+        let shared = frontier_momentum(&maker).height;
+        assert_eq!(shared, 2, "the next momentum is the last below the rule");
+        assert!(bridge_on(&other)
+            .1
+            .insert_chain(&prefetch_above(&maker, 1, shared))
+            .1
+            .is_none());
+
+        let mut with_plasma = AccountBlockTransaction::new(receive.clone(), changes.unwrap());
+        with_plasma.block.base_plasma = 1;
+        with_plasma.block.total_plasma = 1;
+        let made = build_signed_extension_momentum(&maker, vec![with_plasma]);
+        let node = match case {
+            PlasmaReceive::RefusedWithOwnCopy => &maker,
+            PlasmaReceive::Refused | PlasmaReceive::Replaced => &other,
+        };
+        let (counting, _, bridge) = new_side_chain_bridge(node);
+        if case == PlasmaReceive::Replaced {
+            assert!(bridge.insert_chain(&[made]).1.is_none());
+            let maker_bridge = bridge_on(&maker).1;
+            for _ in 0..2 {
+                let empty = build_signed_extension_momentum(&maker, vec![]);
+                assert!(maker_bridge.insert_chain(&[empty]).1.is_none());
+            }
+            let branch = prefetch_above(&maker, shared, shared + 2);
+            let (_, err) = bridge.insert_chain(&branch);
+            assert!(err.is_none(), "{err:?}");
+            assert_eq!(counting.rollbacks(), 1);
+            expect_frontier_at(&node.chain(), &branch[1].momentum);
+        } else {
+            let refused = clone_detailed_with(&made, |d| {
+                d.momentum.changes_hash = Hash::new(b"another state");
+                let producer = elected_key(&maker, d.momentum.timestamp_time());
+                d.momentum = signed_by(d.momentum.clone(), &producer);
+            });
+            assert!(bridge.insert_chain(&[refused]).1.is_some());
+            let empty = build_signed_extension_momentum(&maker, vec![]);
+            assert!(bridge.insert_chain(&[empty]).1.is_none());
+        }
+        assert_eq!(
+            counting.force_added().len(),
+            1,
+            "{case:?}: it was in the pool"
+        );
+
+        let (_, observing) = bridge_on(&observer);
+        for _ in 0..4 {
+            node.insert_new_momentum();
+        }
+        let top = frontier_momentum(node).height;
+        let (_, err) = observing.insert_chain(&prefetch_above(node, 1, top));
+        assert!(err.is_none(), "{case:?}: {err:?}");
+        let stored = confirmed(node, &receive);
+        assert_eq!((stored.base_plasma, stored.total_plasma), (0, 0));
+        for z in [maker, other, observer] {
+            z.stop_panic();
+        }
+    }
+}
+
+/// go-zenon-v1 `MomentumVM.ApplyMomentum` executes every block of a momentum, whatever the own pool
+/// has: a pending block may have become invalid. So a node with the block in its pool refuses the
+/// momentum like one without it.
+#[test]
+fn test_insert_chain_checks_a_block_that_is_in_the_pool_again() {
+    let mut params = ProtocolParams::alphanet();
+    params.receiver_mismatch_enforcement_height = 4;
+    let mut mainnet = g::EMBEDDED_GENESIS.clone();
+    mainnet.chain_identifier = MAINNET_CHAIN_IDENTIFIER;
+    let [with_it, without_it] =
+        [(); 2].map(|()| new_mock_zenon_with_genesis(&mainnet, params.clone()));
+    let send = AccountBlock {
+        address: g::USER1.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(1_i64),
+        ..AccountBlock::default()
+    };
+    let send = with_it.insert_send_block(send, None, SKIP_VM_CHANGES);
+    with_it.insert_momentums_to(3);
+    let by_another = AccountBlock {
+        address: g::USER3.address,
+        ..AccountBlock::default()
+    };
+    let receive = with_it
+        .insert_receive_block(
+            send.unwrap().header(),
+            Some(by_another),
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    let [(_, importing), (_, observing)] = [&with_it, &without_it].map(bridge_on);
+    assert!(observing
+        .insert_chain(&prefetch_above(&with_it, 1, 3))
+        .1
+        .is_none());
+    let next = build_signed_extension_momentum(&without_it, vec![]);
+    for bridge in [&importing, &observing] {
+        assert!(bridge.insert_chain(&[Arc::clone(&next)]).1.is_none());
+    }
+
+    let changes = with_it
+        .chain()
+        .get_patch(receive.address, receive.identifier());
+    let changes = changes.expect("the receive is still pending");
+    let transaction = AccountBlockTransaction::new(receive.clone(), changes);
+    let made = build_signed_extension_momentum(&with_it, vec![transaction]);
+    for (z, bridge) in [(&without_it, &observing), (&with_it, &importing)] {
+        let before = snapshot_chain(&z.chain());
+        let (_, err) = bridge.insert_chain(&[Arc::clone(&made)]);
+        let err = err.expect("the momentum is invalid");
+        let refused = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+        let cause = refused.cause.to_string();
+        assert!(
+            cause.contains(&VerifierError::AbFromBlockReceiverMismatch.to_string()),
+            "{cause}"
+        );
+        expect_chain_equals(&z.chain(), &before);
+    }
+    for z in [with_it, without_it] {
+        z.stop_panic();
+    }
+}
+
+// =============================================================================
+// Serving the mainnet genesis
+// =============================================================================
+
+/// Counts the reads that reach an in-memory store.
+struct CountedKv {
+    inner: MemKv,
+    account_reads: Cell<usize>,
+}
+
+impl KvRead for CountedKv {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        if key.starts_with(ACCOUNT_STORE_PREFIX) {
+            self.account_reads.set(self.account_reads.get() + 1);
+        }
+        self.inner.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        panic!("serving genesis needs no iterator")
+    }
+}
+
+/// Port of go-zenon-v1 `test/protocolgenesis` `TestBuildBlocksResponseMainnetGenesis`, which has
+/// the length and SHA-256 of the reply: none of the 14,094 genesis account-blocks is read for it.
+#[test]
+fn test_mainnet_genesis_is_served_without_its_blocks() {
+    let genesis = make_embedded_genesis_config();
+    let transaction = genesis.get_genesis_transaction();
+    let momentum = &transaction.momentum;
+    assert_eq!(momentum.content.len(), 14_094);
+    let mut inner = MemKv::new();
+    apply_patch(&mut inner, transaction.changes.as_ref().expect("changes")).unwrap();
+    let entry = momentum.serialize().unwrap();
+    write_frontier_entry(&mut inner, momentum.identifier(), &entry).unwrap();
+    let store = MomentumStore::new(
+        None,
+        CountedKv {
+            inner,
+            account_reads: Cell::new(0),
+        },
+    );
+    let account_reads = || store.kv().account_reads.replace(0);
+
+    store
+        .prefetch_momentum(momentum)
+        .expect("every block is there");
+    assert_eq!(account_reads(), 14_094, "the counter sees account-blocks");
+
+    let get_block = |hash| Ok(read_served_momentum(&store, hash)?.map(Arc::new));
+    let reply = build_blocks_reply(&[momentum.hash], get_block).expect("genesis reply");
+    assert_eq!((reply.momentums, reply.lookups, reply.misses), (1, 1, 0));
+    assert_eq!(account_reads(), 0);
+    assert_eq!(reply.payload.len(), 222);
+    let sha256: String = Sha256::digest(&reply.payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        sha256,
+        "2d3914ee317094e6b594ee2435629eb76b94298b86861e55cf50cd7f79c081c3"
+    );
 }

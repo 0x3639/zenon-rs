@@ -1,0 +1,29 @@
+# The zenon-rs side of the execution differential. A workspace of its own: it is not a member of the
+# product workspace, so it is in no release build and not in the crate DAG. ../build.sh builds it with
+# the product's Cargo.lock.
+[workspace]
+
+[package]
+name = "execdiff-rsnode"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync"] }
+zenon-chain = { path = "../../../../crates/zenon-chain" }
+zenon-common = { path = "../../../../crates/zenon-common" }
+zenon-consensus = { path = "../../../../crates/zenon-consensus" }
+zenon-genesis = { path = "../../../../crates/zenon-genesis" }
+zenon-node = { path = "../../../../crates/zenon-node" }
+zenon-nom = { path = "../../../../crates/zenon-nom" }
+zenon-pillar = { path = "../../../../crates/zenon-pillar" }
+zenon-protocol = { path = "../../../../crates/zenon-protocol" }
+zenon-store = { path = "../../../../crates/zenon-store" }
+zenon-vm = { path = "../../../../crates/zenon-vm" }
+zenon-wallet = { path = "../../../../crates/zenon-wallet" }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

@@ -137,8 +137,8 @@
   {
     "name": "indexed_frontier_skips_hash_guard",
     "file": "crates/zenon-consensus/src/chain_ticker.rs",
-    "find": "            if let Some(details) = self\n                .delegations\n                .compute_pillar_delegations_if_frontier(pinned_id)",
-    "replace": "            if let Some(details) = Some(self.delegations.compute_pillar_delegations())",
+    "find": "            if let Some(details) = self\n                .pool\n                .delegation_index()\n                .compute_pillar_delegations_if_frontier(pinned_id)",
+    "replace": "            if let Some(details) = Some(self.pool.delegation_index().compute_pillar_delegations())",
     "package": "zenon-consensus",
     "lib": true,
     "test": "chain_ticker::tests::indexed_frontier_store_rejects_sibling_reorg_aba_on_delegations_and_timestamps"
@@ -178,5 +178,14 @@
     "package": "zenon-consensus",
     "lib": true,
     "test": "consensus::tests::stop_waits_for_in_flight_producer_event_inside_tokio_runtime"
+  },
+  {
+    "name": "consensus_start_decodes_the_period_points",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "match db.has_point(PREFIX_PERIOD_POINT, now as u64) {",
+    "replace": "match db\n                .get_point_by_height(PREFIX_PERIOD_POINT, now as u64)\n                .map(|p| p.is_some())\n            {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "a_corrupt_point_does_not_stop_the_start"
   }
 ]

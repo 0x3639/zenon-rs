@@ -26,7 +26,7 @@ use zenon_p2p::discover::udp::{
     decode_packet, encode_packet, Findnode, Neighbors, Packet, Ping, Pong, RpcEndpoint, RpcNode,
     FINDNODE_PACKET, NEIGHBORS_PACKET, PING_PACKET, PONG_PACKET,
 };
-use zenon_p2p::discover::{hex_id, parse_node, privkey_id, Node, NodeId};
+use zenon_p2p::discover::{parse_node, privkey_id, Node, NodeId};
 use zenon_p2p::legacy::rlpx::{
     decrypt, derive_initiator_secrets_from_transcript, derive_responder_secrets_from_transcript,
     split_rlpx_frame_rw,
@@ -431,7 +431,6 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
         name: "legacy-oracle-a".to_owned(),
         max_peers: 10,
         listen_addr: "127.0.0.1:0".to_owned(),
-        no_dial: true,
         protocols: vec![proto_a],
         ..LegacyServerConfig::default()
     });
@@ -443,7 +442,7 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
         name: "legacy-oracle-b".to_owned(),
         max_peers: 10,
         listen_addr: "127.0.0.1:0".to_owned(),
-        static_nodes: vec![node_a],
+        bootstrap_nodes: vec![node_a],
         protocols: vec![proto_b],
         ..LegacyServerConfig::default()
     });
@@ -658,8 +657,10 @@ fn signing_key_from_hex(s: &str) -> SigningKey {
     SigningKey::from_slice(&b).expect("valid secp256k1 signing key")
 }
 
+/// The raw bytes, not `hex_id`: the nodeDB key vectors use an identity that is not a point on the
+/// curve.
 fn node_id_from_hex(s: &str) -> NodeId {
-    hex_id(s).expect("valid 64-byte NodeId hex")
+    NodeId(decode_hex(s).unwrap().try_into().expect("64 bytes"))
 }
 
 #[test]
@@ -1344,7 +1345,7 @@ fn p2p_a_noise_handshake_payload_matches_go_libp2p() {
 
 /// P2P-A's `/znn/kad/1.0.0` messages match go-libp2p-kad-dht: Go's `FIND_NODE` / `PING`
 /// encodings decode to the right message types, keys and closer peers, and P2P-A's encoding of
-/// the same message is Go's bytes up to Go's trailing `clusterLevelRaw` (field 10).
+/// the same message is Go's bytes.
 #[test]
 fn p2p_a_kademlia_messages_match_go_libp2p_kad_dht() {
     use zenon_p2p::modern::protocols::{KadMessage, KAD_MSG_FIND_NODE, KAD_MSG_PING};
@@ -1384,21 +1385,12 @@ fn p2p_a_kademlia_messages_match_go_libp2p_kad_dht() {
             msg_type: expected_type,
             key: decoded.key.clone(),
             closer_peers: decoded.closer_peers.clone(),
-        }
-        .encode_protobuf();
-        assert!(
-            go_bytes.starts_with(&ours),
-            "{}: P2P-A encoding {} is not a prefix of go-libp2p-kad-dht {}",
-            case.name,
-            encode_hex(&ours),
-            case.pb_hex
-        );
-        assert_eq!(
-            &go_bytes[ours.len()..],
-            &[0x50, 0x01],
-            "{}: Go appends only clusterLevelRaw = 1",
-            case.name
-        );
+            cluster_level_raw: 1,
+            ..KadMessage::default()
+        };
+        assert_eq!(decoded, ours, "{}", case.name);
+        let ours = encode_hex(&ours.encode_protobuf());
+        assert_eq!(ours, case.pb_hex, "{}", case.name);
     }
 }
 

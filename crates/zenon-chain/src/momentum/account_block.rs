@@ -26,24 +26,15 @@ impl<S: KvRead> MomentumStore<S> {
         self.account_store(address).frontier()
     }
 
-    /// Returns the confirmed account block matching `header` (verifying hash at `header.height`).
+    /// Returns the confirmed account block that `header` names, or `Ok(None)` if it is not at its
+    /// height. A block of a contract can lose its place: below the height of the contract-receive
+    /// rules, a send in a contract receive is stored at whatever height it names.
     pub fn get_account_block(
         &self,
         header: AccountHeader,
     ) -> Result<Option<AccountBlock>, ChainError> {
-        let Some(block) = self
-            .account_store(header.address)
-            .by_height(header.hash_height.height)?
-        else {
-            return Ok(None);
-        };
-        if block.hash != header.hash_height.hash {
-            return Err(ChainError::Other(format!(
-                "account-block at height {} of {} is {}, not {}",
-                header.hash_height.height, header.address, block.hash, header.hash_height.hash
-            )));
-        }
-        Ok(Some(block))
+        let block = self.get_account_block_by_height(header.address, header.hash_height.height)?;
+        Ok(block.filter(|block| block.hash == header.hash_height.hash))
     }
 
     /// Returns the confirmed account block for `address` at `height`, or `Ok(None)` if absent.
@@ -70,12 +61,23 @@ impl<S: KvRead> MomentumStore<S> {
         &self,
         hash: Hash,
     ) -> Result<Option<AccountBlock>, ChainError> {
-        let Some(data) = self.kv.get(&get_account_header_by_hash_key(hash))? else {
+        let Some(header) = self.get_account_block_header_by_hash(hash)? else {
             return Ok(None);
         };
-        let header = deserialize_account_header(&data)?;
         self.account_store(header.address)
             .by_height(header.hash_height.height)
+    }
+
+    /// Returns the header under which the account block `hash` was confirmed, or `Ok(None)` if
+    /// absent. Another block or none can be where it points to, as a send in a contract receive
+    /// may name any address below the height of the contract-receive rules.
+    pub(crate) fn get_account_block_header_by_hash(
+        &self,
+        hash: Hash,
+    ) -> Result<Option<AccountHeader>, ChainError> {
+        let data = self.kv.get(&get_account_header_by_hash_key(hash))?;
+        data.map(|data| deserialize_account_header(&data).map_err(ChainError::from))
+            .transpose()
     }
 }
 

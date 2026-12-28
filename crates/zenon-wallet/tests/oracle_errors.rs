@@ -83,7 +83,7 @@ fn keyfiles_are_refused_with_the_errors_of_go_zenon_v1() {
     for case in &cases {
         let path = dir.path().join(&case.name);
         fs::write(&path, &case.keyfile_json).unwrap();
-        let (stage, result) = match read_key_file(&path) {
+        let (stage, result) = match read_key_file(path.to_str().unwrap()) {
             Err(err) => ("read", Err(err.to_string())),
             Ok(key_file) => (
                 "decrypt",

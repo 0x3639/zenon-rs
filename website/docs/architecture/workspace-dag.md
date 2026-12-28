@@ -70,7 +70,7 @@ The v2 re-architecture also moved canonical RLP into `zenon-common::rlp` and sta
 | 7 | `zenon-protocol` | `protocol`, `protocol/downloader`, `protocol/fetcher` | common, abi, nom, pow, chain, consensus, vm, p2p, store (dev: genesis) | P2P handler, downloader, fetcher, broadcaster, peer quarantine, chain bridge, sync pipeline stages |
 | 8 | `zenon-pillar` | `pillar` | common, wallet, abi, nom, pow, chain, consensus, vm, protocol, store | Pillar momentum producer worker, content selector, schedule updater |
 | 9 | `zenon-node` | `node`, `zenon`, `zenon/mock`, `rpc/*`, integration tests | every production crate in layers 0–8 | Node wiring, pure-Tokio HTTP/1.1 + WebSocket JSON-RPC transport and server, all RPC namespaces, legacy data-dir check, cross-layer test harnesses |
-| 9.5 | `zenon-app` | `app`, `cmd/znnd`, `cmd/libznn`, `cmd/devnet-keygen`, `test/devnet/genesishash` | common, wallet, genesis, p2p, node | `znnd`, `devnet-keygen`, `genesishash` binaries and `libznn` C-FFI `cdylib` |
+| 9.5 | `zenon-app` | `app`, `cmd/znnd`, `cmd/libznn`, `cmd/devnet-keygen`, `cmd/plasma-setvars`, `test/devnet/genesishash` | common, wallet, abi, nom, pow, genesis, p2p, node (dev: chain, store) | `znnd`, `devnet-keygen`, `plasma-setvars`, `genesishash` binaries and `libznn` C-FFI `cdylib` |
 
 ## External Dependencies
 

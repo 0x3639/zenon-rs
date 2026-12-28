@@ -5,7 +5,7 @@ use zenon_common::types::{Address, HashHeight};
 use zenon_store::Patch;
 
 use crate::error::ChainError;
-use crate::store::{apply_patch, write_frontier_entry};
+use crate::store::{apply_patch, read_frontier_identifier, write_frontier_entry};
 
 use super::keys::STORAGE_KEY_PREFIX;
 
@@ -64,12 +64,10 @@ impl<S> AccountStore<S> {
 }
 
 impl<S: KvRead> AccountStore<S> {
-    /// Returns the frontier account-block [`HashHeight`], or [`HashHeight::ZERO`] if empty.
+    /// Returns the frontier account-block [`HashHeight`], or [`HashHeight::ZERO`] if empty,
+    /// without reading that block (`AccountStore.Identifier`).
     pub fn identifier(&self) -> Result<HashHeight, ChainError> {
-        match self.frontier()? {
-            Some(block) => Ok(block.identifier()),
-            None => Ok(HashHeight::ZERO),
-        }
+        read_frontier_identifier(&self.kv)
     }
 }
 
@@ -88,11 +86,14 @@ impl<S: KvWrite> AccountStore<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use zenon_common::bytes::join_bytes;
     use zenon_common::math::{WireInt, U256};
-    use zenon_common::storage::{KvError, KvIter, MemKv};
+    use zenon_common::storage::{KvEntries, KvError, KvIter, MemKv};
     use zenon_common::types::{AccountHeader, Hash, QSR_TOKEN_STANDARD, ZNN_TOKEN_STANDARD};
     use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
+    use zenon_store::{entry_by_height_key, FRONTIER_IDENTIFIER_KEY};
 
     use crate::account::keys::{BALANCE_KEY_PREFIX, CHAIN_PLASMA_KEY, SEQUENCER_LAST_RECEIVED_KEY};
     use crate::account::mailbox::{Mailbox, SEQUENCER_NUM_INSERTED_KEY};
@@ -183,25 +184,142 @@ mod tests {
         assert!(empty.more_by_height(1, 5).unwrap().is_empty());
     }
 
+    /// Below the height of the contract-receive rules a send in a contract receive is stored at
+    /// whatever height it names, below or above the newest block of the contract.
     #[test]
-    fn more_by_height_missing_block_below_frontier_is_error() {
-        let address = control_address();
-        let mut store = AccountStore::new(address, MemKv::new());
-        let mut block = AccountBlock {
-            version: 1,
-            chain_identifier: 100,
-            block_type: BLOCK_TYPE_USER_SEND,
-            address,
-            height: 2,
-            amount: WireInt::ZERO,
-            ..Default::default()
+    fn more_by_height_passes_over_gaps_and_goes_on_above_the_frontier() {
+        let mut store = AccountStore::new(control_address(), MemKv::new());
+        let mut stored = Vec::new();
+        let mut store_at = |height: u64, newest: bool| {
+            let mut block = AccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                address: control_address(),
+                height,
+                amount: WireInt::ZERO,
+                ..Default::default()
+            };
+            block.hash = block.compute_hash();
+            let data = block.serialize().unwrap();
+            if newest {
+                store.set_frontier(block.identifier(), &data).unwrap();
+            } else {
+                store
+                    .kv_mut()
+                    .put(&entry_by_height_key(height), &data)
+                    .unwrap();
+            }
+            stored.push(height);
         };
-        block.hash = block.compute_hash();
-        let data = block.serialize().unwrap();
-        store.set_frontier(block.identifier(), &data).unwrap();
+        for height in [0x2_0000_0000, 0x1_01ff, 0x1_0200, 0x1_0300, u64::MAX, 2, 5] {
+            store_at(height, false);
+        }
+        store_at(0x1_0203, true);
+        stored.sort_unstable();
 
-        assert!(store.more_by_height(1, 2).is_err());
-        assert!(store.more_by_height(0, 3).unwrap().is_empty());
+        let heights = |from, count| -> Vec<u64> {
+            let blocks = store.more_by_height(from, count).unwrap();
+            blocks.iter().map(|block| block.height).collect()
+        };
+        assert_eq!(heights(0, u64::MAX), stored);
+        assert_eq!(heights(1, 0), Vec::<u64>::new());
+        for from in [
+            0,
+            1,
+            2,
+            3,
+            5,
+            6,
+            0x1_0200,
+            0x1_0203,
+            0x1_0204,
+            0x1_0301,
+            u64::MAX,
+        ] {
+            let later = stored.iter().copied().filter(|height| *height >= from);
+            for count in 1..=stored.len() + 1 {
+                let expected: Vec<u64> = later.clone().take(count).collect();
+                assert_eq!(heights(from, count as u64), expected, "{count} from {from}");
+            }
+        }
+    }
+
+    /// Counts the range reads and what they return; any other read ends the test.
+    struct RangesOnly {
+        kv: MemKv,
+        reads: Cell<(usize, usize)>,
+    }
+
+    impl KvRead for RangesOnly {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            panic!("reads {key:02x?} alone")
+        }
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            panic!("reads all of {prefix:02x?}")
+        }
+
+        fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+            let entries = self.kv.read_range(start, end, limit)?;
+            let (ranges, found) = self.reads.get();
+            self.reads.set((ranges + 1, found + entries.len()));
+            Ok(entries)
+        }
+    }
+
+    /// go-zenon-v1 makes one iterator and takes `count` blocks from it. Entries with keys of
+    /// another length are not blocks, and it passes over them.
+    #[test]
+    fn more_by_height_is_one_read_that_ends_with_the_last_block_asked_for() {
+        let store_with = |heights: &[u64]| {
+            let mut kv = MemKv::new();
+            for &height in heights {
+                let mut block = AccountBlock {
+                    block_type: BLOCK_TYPE_USER_SEND,
+                    address: control_address(),
+                    height,
+                    ..Default::default()
+                };
+                block.hash = block.compute_hash();
+                let data = block.serialize().unwrap();
+                kv.put(&entry_by_height_key(height), &data).unwrap();
+            }
+            kv.put(&[0x01; 9], b"before").unwrap();
+            kv.put(&[0x03; 9], b"behind").unwrap();
+            let reads = Cell::default();
+            AccountStore::new(control_address(), RangesOnly { kv, reads })
+        };
+        let read = |store: &AccountStore<RangesOnly>, height, count| {
+            let blocks = store.more_by_height(height, count).unwrap();
+            let heights: Vec<u64> = blocks.iter().map(|block| block.height).collect();
+            (heights, store.kv().reads.take())
+        };
+
+        let ordinary: Vec<u64> = (1..=2000).collect();
+        let store = store_with(&ordinary);
+        assert_eq!(read(&store, 1991, 10), ((1991..=2000).collect(), (1, 10)));
+        assert_eq!(read(&store, 1, 1), (vec![1], (1, 1)));
+        assert_eq!(read(&store, 0, 1), (vec![1], (1, 1)));
+        assert_eq!(read(&store, 1998, 1024), ((1998..=2000).collect(), (1, 3)));
+        assert_eq!(read(&store, 2001, 1024), (vec![], (1, 0)));
+        assert_eq!(read(&store, 1, 0), (vec![], (0, 0)));
+
+        let far = 1 << 60;
+        let mut store = store_with(&[1, 2, far, far + 1, u64::MAX]);
+        assert_eq!(read(&store, 1, 3), (vec![1, 2, far], (1, 3)));
+        assert_eq!(read(&store, 3, 2), (vec![far, far + 1], (1, 2)));
+        assert_eq!(read(&store, far + 1, 9), (vec![far + 1, u64::MAX], (1, 2)));
+        assert_eq!(read(&store, u64::MAX, u64::MAX), (vec![u64::MAX], (1, 1)));
+
+        // Another read for as many as are missing, and only then.
+        for other in [&[0x02][..], &[0x02, 0], &[&[0x02][..], &[0; 9]].concat()] {
+            store.kv_mut().kv.put(other, b"no block").unwrap();
+        }
+        let behind_two = [&entry_by_height_key(2)[..], &[7]].concat();
+        store.kv_mut().kv.put(&behind_two, b"no block").unwrap();
+        assert_eq!(read(&store, 1, 2), (vec![1, 2], (1, 2)));
+        assert_eq!(read(&store, 1, 3), (vec![1, 2, far], (2, 4)));
+        let all = vec![1, 2, far, far + 1, u64::MAX];
+        assert_eq!(read(&store, 0, u64::MAX), (all, (1, 6)));
     }
 
     #[test]
@@ -271,21 +389,29 @@ mod tests {
         assert!(err.to_string().contains("too short"), "got: {err}");
     }
 
+    /// The identifier has an entry of its own, so it takes no look at the block
+    /// (`AccountStore.Identifier`).
     #[test]
-    fn identifier_corrupt_frontier_entry_returns_context_error() {
+    fn a_corrupt_frontier_entry_names_its_account_and_keeps_its_identifier() {
         let mut as_store = AccountStore::new(control_address(), MemKv::new());
         let mut h = [0u8; 32];
         h[0] = 1;
         let version = HashHeight::new(Hash(h), 1);
         as_store.set_frontier(version, &[0xff, 0xfe, 0xfd]).unwrap();
 
-        let err = as_store.identifier().unwrap_err();
+        let err = as_store.frontier().unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains(&format!("account store {}", control_address()))
                 && msg.contains("frontier entry at height 1"),
             "unexpected error message: {msg}"
         );
+        assert_eq!(as_store.identifier().unwrap(), version);
+        as_store
+            .kv_mut()
+            .put(FRONTIER_IDENTIFIER_KEY, b"broken")
+            .unwrap();
+        assert!(as_store.identifier().is_err());
     }
 
     #[test]
@@ -374,6 +500,26 @@ mod tests {
             .for_each_unreceived_account_block_hash(|_| Ok(true))
             .unwrap_err();
         assert!(err2.is_closed(), "expected is_closed(), got {err2}");
+    }
+
+    /// Below the height of the contract-receive rules, a send in a contract receive can claim to be a
+    /// receive of another contract. go-zenon-v1 then looks at the place of this account in the queue
+    /// of the other one.
+    #[test]
+    fn sequencer_front_of_another_contract_is_at_the_place_of_this_account() {
+        let mut store = AccountStore::new(control_address(), MemKv::new());
+        let mut other = Mailbox::new(Address::default(), MemKv::new());
+        let [first, second] = [b"h1", b"h2"].map(|hash| {
+            let sent = HashHeight::new(Hash::new(hash), 1);
+            AccountHeader::new(control_address(), sent)
+        });
+        other.sequencer_push_back(first).unwrap();
+        other.sequencer_push_back(second).unwrap();
+        assert_eq!(store.sequencer_front(&other).unwrap(), Some(first));
+        store.sequencer_pop_front().unwrap();
+        assert_eq!(store.sequencer_front(&other).unwrap(), Some(second));
+        store.sequencer_pop_front().unwrap();
+        assert_eq!(store.sequencer_front(&other).unwrap(), None);
     }
 
     #[test]

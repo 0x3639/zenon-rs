@@ -1,11 +1,11 @@
 import Base
 import ./sync_reorg.bend as M
 
-# 19 universal laws for Phase 6 sync pipeline, Stage-2 pre-verification,
+# 20 universal laws for Phase 6 sync pipeline, Stage-2 pre-verification,
 # Stage-4b off-thread ChangesHash ordering/unwind/C3 disposition,
-# UncommittedBodyError anti-poisoning, VmRunPanic non-quarantine,
+# UncommittedBodyError anti-poisoning, a penalty for every fault of the sender,
 # strict > 30-block reorg cap, side-chain restore vs prefix retention,
-# non-blocking ImportDeferred, and 8x DB-miss peer request budget.
+# non-blocking ImportDeferred, and the peer request budget (8x DB miss, 4 s pacing, bounded debt).
 
 def bool_eq(+a: Bool, +b: Bool) -> Bool:
   match a b:
@@ -57,6 +57,8 @@ def disp_eq(+a: M.Disposition, +b: M.Disposition) -> Bool:
     case M.DispOk{} M.DispOk{}:
       True{}
     case M.DispPoisoning{} M.DispPoisoning{}:
+      True{}
+    case M.DispQuarantineOnly{} M.DispQuarantineOnly{}:
       True{}
     case M.DispUncommittedBody{} M.DispUncommittedBody{}:
       True{}
@@ -136,47 +138,144 @@ def check_defer_out(+base_h: Nat, +prefix_len: Nat, +peer: Nat, +until: Nat, +o:
       c3 = Bool.and(Nat.is_eq(rp, peer), Bool.and(Nat.is_eq(ra, until), Nat.is_eq(fh, 1n+Nat.add(base_h, prefix_len))))
       Bool.and(c1, Bool.and(c2, c3))
 
-def check_reserve_miss.imm(+o: M.ReserveOut, +tokens: Nat) -> Bool:
-  match o:
-    case M.ResImmediate{rem}:
-      Nat.is_eq(rem, Nat.sub(tokens, 8n))
-    case _:
+# The bucket holds credit - debt tokens and `part` of another one.
+def holds(+after: M.Bucket, +credit: Nat, +debt: Nat, +part: Nat) -> Bool:
+  match after:
+    case M.Bucket{c, d, p}:
+      Bool.and(Nat.is_eq(Nat.add(c, debt), Nat.add(credit, d)), Nat.is_eq(p, part))
+
+# `cost` was charged in full if that leaves at least -max_debt. If not, the bucket is at -max_debt.
+def check_paid.go(+covered: Bool, +credit: Nat, +debt: Nat, +part: Nat, +cost: Nat, +max_debt: Nat, +after: M.Bucket) -> Bool:
+  match covered:
+    case True{}:
+      holds(after, credit, Nat.add(debt, cost), part)
+    case False{}:
+      holds(after, 0n, max_debt, part)
+
+def check_paid(+b: M.Bucket, +cost: Nat, +max_debt: Nat, +after: M.Bucket) -> Bool:
+  match b:
+    case M.Bucket{credit, debt, part}:
+      check_paid.go(Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), credit, debt, part, cost, max_debt, after)
+
+def covers(+b: M.Bucket, +cost: Nat, +max_debt: Nat) -> Bool:
+  match b:
+    case M.Bucket{credit, debt, _}:
+      Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt))
+
+def check_charge(+b: M.Bucket, +cost: Nat, +max_debt: Nat, +c: M.Charge) -> Bool:
+  match c:
+    case M.Charge{covered, after}:
+      Bool.and(bool_eq(covered, covers(b, cost, max_debt)), check_paid(b, cost, max_debt, after))
+
+def check_elapsed.go(+full: Bool, +in_burst: Bool, +part: Nat, +second: Nat, +has: Nat, +got: Nat) -> Bool:
+  match full:
+    case True{}:
+      Bool.and(Nat.is_eq(part, 0n), Nat.is_le(has, got))
+    case False{}:
+      Bool.and(in_burst, Bool.and(Nat.is_lt(part, second), Nat.is_eq(has, got)))
+
+# Below the burst, `ticks` refill rate/second tokens each, to the last part. A full bucket holds
+# the burst exactly, and no more than came in. In parts of a token, with both debts on both sides.
+def check_elapsed(+before: M.Bucket, +ticks: Nat, +rate: Nat, +burst: Nat, +second: Nat, +after: M.Bucket) -> Bool:
+  match before after:
+    case M.Bucket{c0, d0, p0} M.Bucket{c1, d1, p1}:
+      has = Nat.add(Nat.mul(Nat.add(c1, d0), second), p1)
+      got = Nat.add(Nat.mul(Nat.add(c0, d1), second), Nat.add(p0, Nat.mul(ticks, rate)))
+      check_elapsed.go(Nat.is_eq(c1, Nat.add(d1, burst)), Nat.is_le(c1, Nat.add(d1, burst)), p1, second, has, got)
+
+type Verdict is Data:
+  # Served without a wait.
+  AtOnce{}
+  # Served after a wait.
+  Paced{}
+  # Not served.
+  Refuse{}
+
+def verdict.beyond_4s(+refills: Bool, +covered: Bool) -> Verdict:
+  match refills covered:
+    case True{} True{}:
+      AtOnce{}
+    case _ _:
+      Refuse{}
+
+def verdict.go(+fits: Bool, +there: Bool, +in_4s: Bool, +refills: Bool, +covered: Bool) -> Verdict:
+  match fits:
+    case False{}:
+      Refuse{}
+    case True{}:
+      match there:
+        case True{}:
+          AtOnce{}
+        case False{}:
+          match in_4s:
+            case True{}:
+              Paced{}
+            case False{}:
+              verdict.beyond_4s(refills, covered)
+
+# A cost above the burst is refused, and one the balance covers is served. If 4 seconds refill what
+# is missing, the request waits. If not, it is served as long as the debt stays within max_debt.
+def verdict(+b: M.Bucket, +cost: Nat, +rate: Nat, +burst: Nat, +max_debt: Nat) -> Verdict:
+  match b:
+    case M.Bucket{credit, debt, _}:
+      +owed = Nat.add(debt, cost)
+      verdict.go(
+        Nat.is_le(cost, burst),
+        Nat.is_le(owed, credit),
+        Nat.is_le(Nat.sub(owed, credit), Nat.mul(4n, rate)),
+        Nat.is_lt(0n, rate),
+        Nat.is_le(owed, Nat.add(credit, max_debt))
+      )
+
+# The wait is at least a tick and at most 4 seconds. It refills what is missing, and a tick less
+# would not.
+def check_wait(+b: M.Bucket, +cost: Nat, +rate: Nat, +second: Nat, +waited: Nat) -> Bool:
+  match b:
+    case M.Bucket{credit, debt, _}:
+      +missing = Nat.mul(Nat.sub(Nat.add(debt, cost), credit), second)
+      c_bounds = Bool.and(Nat.is_lt(0n, waited), Nat.is_le(waited, Nat.mul(4n, second)))
+      c_shortest = Bool.and(Nat.is_le(missing, Nat.mul(waited, rate)), Nat.is_lt(Nat.mul(Nat.sub(waited, 1n), rate), missing))
+      Bool.and(c_bounds, c_shortest)
+
+# Refilled to `then`, the bucket paid `cost` out of what it held.
+def check_paid_from_tokens(+then: M.Bucket, +cost: Nat, +after: M.Bucket) -> Bool:
+  match then:
+    case M.Bucket{credit, debt, part}:
+      Bool.and(Nat.is_le(Nat.add(debt, cost), credit), holds(after, credit, Nat.add(debt, cost), part))
+
+def check_admission.go(
+  +v: Verdict,
+  +b: M.Bucket,
+  +cost: Nat,
+  +rate: Nat,
+  +burst: Nat,
+  +max_debt: Nat,
+  +second: Nat,
+  +late: Nat,
+  +o: M.Admission
+) -> Bool:
+  match v o:
+    case AtOnce{} M.Admitted{waited, after}:
+      Bool.and(Nat.is_eq(waited, 0n), check_paid(b, cost, max_debt, after))
+    case Paced{} M.Admitted{waited, after}:
+      then = M.Budget.elapse(b, Nat.add(waited, late), rate, burst, second)
+      Bool.and(check_wait(b, cost, rate, second, waited), check_paid_from_tokens(then, cost, after))
+    case Refuse{} M.Refused{after}:
+      check_paid(b, cost, max_debt, after)
+    case _ _:
       False{}
 
-def check_reserve_miss.refused(+o: M.ReserveOut, +tokens: Nat) -> Bool:
-  match o:
-    case M.ResRefused{rem}:
-      Nat.is_eq(rem, tokens)
-    case _:
-      False{}
-
-def check_reserve_miss.short(+rate: Nat, +o: M.ReserveOut, +tokens: Nat) -> Bool:
-  match rate:
-    case 0n:
-      check_reserve_miss.refused(o, tokens)
-    case 1n+_:
-      match o:
-        case M.ResPaced{debt}:
-          Nat.is_eq(debt, Nat.sub(8n, tokens))
-        case _:
-          False{}
-
-def check_reserve_miss.in_burst(+ge: Bool, +rate: Nat, +o: M.ReserveOut, +tokens: Nat) -> Bool:
-  match ge:
-    case True{}:
-      check_reserve_miss.imm(o, tokens)
-    case False{}:
-      check_reserve_miss.short(rate, o, tokens)
-
-def check_reserve_miss.go(+over: Bool, +rate: Nat, +o: M.ReserveOut, +tokens: Nat) -> Bool:
-  match over:
-    case True{}:
-      check_reserve_miss.refused(o, tokens)
-    case False{}:
-      check_reserve_miss.in_burst(Nat.is_ge(tokens, 8n), rate, o, tokens)
-
-def check_reserve_miss(+tokens: Nat, +rate: Nat, +cap: Nat, +o: M.ReserveOut) -> Bool:
-  check_reserve_miss.go(Nat.is_gt(8n, cap), rate, o, tokens)
+def check_admission(
+  +b: M.Bucket,
+  +cost: Nat,
+  +rate: Nat,
+  +burst: Nat,
+  +max_debt: Nat,
+  +second: Nat,
+  +late: Nat,
+  +o: M.Admission
+) -> Bool:
+  check_admission.go(verdict(b, cost, rate, burst, max_debt), b, cost, rate, burst, max_debt, second, late, o)
 
 def check_guard_uncommitted(+mom_hash: Nat, +peer: Nat, +now: Nat, +st: M.GuardState) -> Bool:
   match st:
@@ -192,6 +291,41 @@ def check_guard_both(+mom_hash: Nat, +peer: Nat, +now: Nat, +st: M.GuardState) -
   match st:
     case M.GuardState{rej1, quar1}:
       Bool.and(M.TtlSet.has(rej1, mom_hash, now), M.TtlSet.has(quar1, peer, now))
+
+# The peer is in quarantine, and the hash is remembered exactly if it was before.
+def check_guard_peer_only(+rej: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +st: M.GuardState) -> Bool:
+  match st:
+    case M.GuardState{rej1, quar1}:
+      Bool.and(bool_eq(M.TtlSet.has(rej1, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)), M.TtlSet.has(quar1, peer, now))
+
+# The three possible outcomes of a failure f, each stating both halves: what f says, and what
+# recording it does to any guard state.
+def spares_peer_and_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +ttl: Nat) -> Bool:
+  says = Bool.and(Bool.not(M.Failure.poisons(f)), Bool.not(M.Failure.quarantines(f)))
+  Bool.and(says, check_guard_same(rej, quar, mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, ttl)))
+
+def quarantines_peer_spares_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +ttl: Nat) -> Bool:
+  says = Bool.and(Bool.not(M.Failure.poisons(f)), M.Failure.quarantines(f))
+  Bool.and(says, check_guard_peer_only(rej, mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, 1n+ttl)))
+
+def quarantines_peer_and_poisons_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +ttl: Nat) -> Bool:
+  says = Bool.and(M.Failure.poisons(f), M.Failure.quarantines(f))
+  Bool.and(says, check_guard_both(mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, 1n+ttl)))
+
+# The batch stops at i. The peer is blamed for it, and the hash is remembered or not.
+def blamed_at(+o: M.BatchOutcome, +i: Nat, +remembered: Bool) -> Bool:
+  match o:
+    case M.BatchOutcome{c, idx_len, f, fi, d}:
+      Bool.and(
+        Nat.is_eq(c, i),
+        Bool.and(
+          Nat.is_eq(idx_len, i),
+          Bool.and(
+            Bool.and(f, Nat.is_eq(fi, i)),
+            Bool.and(bool_eq(M.Disposition.poisons(d), remembered), M.Disposition.quarantines(d))
+          )
+        )
+      )
 
 def check_lower_ch_wins(+o: M.BatchOutcome, +i: Nat, +expected_d: M.Disposition) -> Bool:
   match o:
@@ -336,9 +470,14 @@ law uncommitted_body_quarantines_peer_never_poisons_hash:
   for not_rej: {M.TtlSet.has(rej, mom_hash, now) == False{} : Bool}
   {check_guard_uncommitted(mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, M.FailUncommittedBody{}, mom_hash, peer, now, 1n+ttl)) == True{} : Bool}
 
-# Law 11: VmRunPanic (and internal/clock/context/batch-shape/deferred failures)
-# NEVER poison rejected_candidates and NEVER quarantine the delivering peer.
-law vm_run_panic_never_poisons_or_quarantines:
+# Law 11: The exact outcome of every failure laws 10 and 12 leave (go-zenon-v1
+# internal/protocol/reorg.go isValidationRejection, shouldBlacklistMomentumHash):
+#   - VmRunPanic, clock-dependent and context verdicts and a non-contiguous batch
+#     quarantine the peer (for ttl > 0) and NEVER poison rejected_candidates;
+#   - a missing parent quarantines the peer, and poisons the hash iff the bytes hash to it;
+#   - internal/store failures, misplaced and inconclusive batches and deferred imports
+#     NEVER quarantine the peer and NEVER poison rejected_candidates.
+law only_failures_of_the_sender_quarantine_and_only_committed_ones_poison:
   for +rej: +List<M.TtlEntry>
   for +quar: +List<M.TtlEntry>
   for +mom_hash: Nat
@@ -346,13 +485,19 @@ law vm_run_panic_never_poisons_or_quarantines:
   for +now: Nat
   for +ttl: Nat
   for +until: Nat
-  c_panic = Bool.and(Bool.not(M.Failure.poisons(M.FailVmRunPanic{})), Bool.not(M.Failure.quarantines(M.FailVmRunPanic{})))
-  c_int = Bool.and(Bool.not(M.Failure.poisons(M.FailInternalOrStore{})), Bool.not(M.Failure.quarantines(M.FailInternalOrStore{})))
-  c_clk = Bool.and(Bool.not(M.Failure.poisons(M.FailClockDependent{})), Bool.not(M.Failure.quarantines(M.FailClockDependent{})))
-  c_ctx = Bool.and(Bool.not(M.Failure.poisons(M.FailContextVerdict{})), Bool.not(M.Failure.quarantines(M.FailContextVerdict{})))
-  c_def = Bool.and(Bool.not(M.Failure.poisons(M.FailImportDeferred{until})), Bool.not(M.Failure.quarantines(M.FailImportDeferred{until})))
-  same = check_guard_same(rej, quar, mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, M.FailVmRunPanic{}, mom_hash, peer, now, ttl))
-  {Bool.and(c_panic, Bool.and(c_int, Bool.and(c_clk, Bool.and(c_ctx, Bool.and(c_def, same))))) == True{} : Bool}
+  c_panic = quarantines_peer_spares_hash(M.FailVmRunPanic{}, rej, quar, mom_hash, peer, now, ttl)
+  c_clk = quarantines_peer_spares_hash(M.FailClockDependent{}, rej, quar, mom_hash, peer, now, ttl)
+  c_ctx = quarantines_peer_spares_hash(M.FailContextVerdict{}, rej, quar, mom_hash, peer, now, ttl)
+  c_gap = quarantines_peer_spares_hash(M.FailBatchNonContiguous{}, rej, quar, mom_hash, peer, now, ttl)
+  c_forged = quarantines_peer_spares_hash(M.FailMissingParent{False{}}, rej, quar, mom_hash, peer, now, ttl)
+  c_parent = quarantines_peer_and_poisons_hash(M.FailMissingParent{True{}}, rej, quar, mom_hash, peer, now, ttl)
+  c_int = spares_peer_and_hash(M.FailInternalOrStore{}, rej, quar, mom_hash, peer, now, ttl)
+  c_mis = spares_peer_and_hash(M.FailBatchMisplaced{}, rej, quar, mom_hash, peer, now, ttl)
+  c_inc = spares_peer_and_hash(M.FailBatchInconclusive{}, rej, quar, mom_hash, peer, now, ttl)
+  c_def = spares_peer_and_hash(M.FailImportDeferred{until}, rej, quar, mom_hash, peer, now, ttl)
+  c_sender = Bool.and(c_panic, Bool.and(c_clk, Bool.and(c_ctx, Bool.and(c_gap, Bool.and(c_forged, c_parent)))))
+  c_node = Bool.and(c_int, Bool.and(c_mis, Bool.and(c_inc, c_def)))
+  {Bool.and(c_sender, c_node) == True{} : Bool}
 
 # Law 12: Committed consensus failures ALWAYS poison rejected_candidates AND
 # quarantine the delivering peer for ttl > 0.
@@ -417,20 +562,36 @@ law import_deferred_commits_prefix_nonblocking_no_penalty:
   {check_defer_out(base_h, prefix_len, peer, until, M.Defer.handle(base_h, prefix_len, peer, until)) == True{} : Bool}
 
 # =============================================================================
-# S5 Laws (18-19): Inbound Per-Peer Dual Token Bucket (8x DB-Miss Penalty)
+# S5 Laws (18-19): Inbound Per-Peer Token Bucket (8x DB Miss, 4 s Pacing, Bounded Debt)
 # =============================================================================
 
-# Law 18: DB lookup miss costs 8x hit (8 vs 1); `reserve` refuses only when
-# cost > cap or (tokens < cost and rate == 0) leaving tokens unchanged, succeeds
-# immediately when tokens >= 8 (remaining = tokens - 8), and otherwise deducts
-# into negative pacing debt `8 - tokens` (exact Go `tokenBucket.reserve`).
-law request_budget_miss_costs_8x_hit_and_paces_deficit:
-  for +tokens: Nat
+# Law 18: The request budget of go-zenon-v1 budget.go, for any balance, cost, rate, burst, largest
+# debt, elapsed time and resolution of the clock:
+#   - A DB miss costs 8 and a hit 1, also when the 7 more follow only after the work.
+#   - Time refills the bucket at its rate, up to the burst.
+#   - A request the balance covers is served at once. If the refill covers it within 4 seconds, it
+#     waits as long as that takes, no longer, and is then paid without debt.
+#   - A request that would have to wait longer does not wait. It is served on debt, and refused only
+#     if the balance would fall below -max_debt. Always refused are a cost above the burst, and one
+#     the balance does not cover when nothing refills.
+#   - A refused request is charged as well. No balance falls below -max_debt.
+law request_budget_miss_costs_8x_paces_up_to_4s_and_bounds_debt:
+  for +b: M.Bucket
+  for +idle: Nat
+  for +cost: Nat
+  for +misses: Nat
+  for +late: Nat
   for +rate: Nat
-  for +cap: Nat
+  for +burst: Nat
+  for +max_debt: Nat
+  for +tick: Nat
+  +second = {1n+tick : Nat}
+  +now = M.Budget.elapse(b, idle, rate, burst, second)
   c_cost = Bool.and(Nat.is_eq(M.Budget.lookup_cost(False{}), 1n), Nat.is_eq(M.Budget.lookup_cost(True{}), 8n))
-  c_res = check_reserve_miss(tokens, rate, cap, M.Budget.reserve_lookup(tokens, rate, cap, True{}))
-  {Bool.and(c_cost, c_res) == True{} : Bool}
+  c_miss = check_charge(now, Nat.mul(misses, 8n), max_debt, M.Budget.look_up_misses(now, misses, max_debt))
+  c_time = check_elapsed(b, idle, rate, burst, second, now)
+  c_admit = check_admission(now, cost, rate, burst, max_debt, second, late, M.Budget.admit(now, cost, rate, burst, max_debt, second, late))
+  {Bool.and(c_cost, Bool.and(c_miss, Bool.and(c_time, c_admit))) == True{} : Bool}
 
 # Law 19: Token bucket refill is always clamped to burst capacity `cap`.
 law request_budget_refill_clamped_to_burst_cap:
@@ -439,3 +600,25 @@ law request_budget_refill_clamped_to_burst_cap:
   for +rate: Nat
   for +cap: Nat
   {Nat.is_le(M.Budget.refill(tokens, elapsed, rate, cap), cap) == True{} : Bool}
+
+# =============================================================================
+# S2 Law (20): Whom A Refused Momentum Is Held Against, And Whether It Is Remembered
+# =============================================================================
+
+# Law 20: A momentum refused for itself always blames the peer that sent it, at its own height
+# (go-zenon-v1 internal/protocol/reorg.go:308 isValidationRejection). Its hash is remembered iff
+# the verdict is on the header, which the hash alone decides (reorg.go:336
+# isPureHashCommittedHeaderVerdict, reorg.go:362 shouldBlacklistMomentumHash): not for a wrong
+# hash, signature or public key, nor for a producer that is not elected.
+law stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides:
+  for +h: Nat
+  for +mh: Nat
+  for +clen: Nat
+  for +ab: Bool
+  for +mom: Bool
+  for +post: M.PostChErr
+  for +rest: +List<M.BatchItem>
+  header = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreHeaderInvalid{}, ab, mom, post}, rest}), 0n, True{})
+  static = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreStaticInvalid{}, ab, mom, post}, rest}), 0n, False{})
+  producer = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}, rest}), 0n, False{})
+  {Bool.and(header, Bool.and(static, producer)) == True{} : Bool}

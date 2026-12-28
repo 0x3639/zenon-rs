@@ -248,9 +248,9 @@ fn load_archive(path: &Path) -> LoadedArchive {
 fn verify_prefetched_block_hashes(
     detailed: &DetailedMomentum,
     block_flags: Option<&[PreverifiedFlags]>,
-    renewal_start: u64,
+    rules_enforcement_height: u64,
 ) -> Result<(), String> {
-    let contract_receive_rules = detailed.momentum.height >= renewal_start;
+    let contract_receive_rules = detailed.momentum.height >= rules_enforcement_height;
     let mut historical_descendants: HashSet<AccountHeader> = HashSet::new();
 
     for (idx, block) in detailed.account_blocks.iter().enumerate() {
@@ -371,7 +371,7 @@ fn apply_and_commit_serial(
         None,
         supervisor
             .params()
-            .community_spork_address_renewal_start_height,
+            .contract_receive_rules_enforcement_height,
     )
     .unwrap_or_else(|e| panic!("[{label}] {e}"));
 
@@ -469,7 +469,7 @@ fn apply_and_commit_preverified(
         Some(&pv.block_flags),
         supervisor
             .params()
-            .community_spork_address_renewal_start_height,
+            .contract_receive_rules_enforcement_height,
     )
     .unwrap_or_else(|e| panic!("[{label}] {e}"));
 
@@ -926,8 +926,7 @@ fn main() {
 
     if matches!(cli.only, SuiteFilter::All | SuiteFilter::Alphanet) {
         let base_params = Arc::new(ProtocolParams::default());
-        let alpha_gen = make_embedded_genesis_config_with_params(Arc::clone(&base_params))
-            .expect("embedded genesis");
+        let alpha_gen = make_embedded_genesis_config_with_params(Arc::clone(&base_params));
         let alpha_params =
             Arc::new(ProtocolParams::default().with_spork_address(alpha_gen.get_spork_address()));
         run_suite(

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use zenon_abi::constants::{VmError, MAX_PLASMA_FOR_ACCOUNT_BLOCK};
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{AccountPool, Chain};
+use zenon_chain::{AccountPool, AccountStates};
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::logs::targets;
 use zenon_common::math::{WireInt, U256};
@@ -17,8 +17,8 @@ use zenon_common::storage::KvRead;
 use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight, ZenonTokenStandard};
 use zenon_common::zerror;
 use zenon_nom::{
-    AccountBlock, DescendantBlocks, Momentum as NomMomentum, BLOCK_TYPE_CONTRACT_RECEIVE,
-    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
+    AccountBlock, DescendantBlocks, Momentum as NomMomentum, NomError, BLOCK_TYPE_CONTRACT_RECEIVE,
+    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, MAX_DESCENDANT_DEPTH,
 };
 use zenon_pow::dp;
 use zenon_store::Patch;
@@ -129,7 +129,7 @@ impl<'a, C: AccountExecCtx + ?Sized> Vm<'a, C> {
         let frontier_store = self
             .frontier_store
             .as_ref()
-            .ok_or_else(|| VmExecError::Other("frontier momentum store missing".into()))?;
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
         let from_block = frontier_store
             .get_account_block_by_hash(block.from_block_hash)
             .map_err(ExecError::from_dwe_chain)?
@@ -243,11 +243,12 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
     /// Auto-generates the embedded `ContractReceive` block for `from_block_hash`
     /// (`vm.generateEmbeddedReceive`).
     ///
-    /// **C2 3-way dispatch invariant:**
+    /// **C2 dispatch invariant:**
     /// - `ExecError::Revert(_) | ExecError::RevertMsg(_)` -> rolls back `FlatOverlay` to
     ///   `saved_cp` and emits status-2 `ContractReceive` + refund.
-    /// - `ExecError::VmRunPanic(_)` and `ExecError::FatalStore(_)` -> abort immediately without
-    ///   checkpoint reset or status-2 fabrication (caller discards the whole `FlatOverlay`).
+    /// - `ExecError::VmRunPanic(_)`, `ExecError::FatalStore(_)` and `ExecError::Internal(_)` ->
+    ///   abort immediately without checkpoint reset or status-2 fabrication (caller discards the
+    ///   whole `FlatOverlay`).
     pub fn generate_embedded_receive(
         &mut self,
         from_block_hash: Hash,
@@ -275,11 +276,8 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             &send_block.data,
         ) {
             Ok(m) => m,
-            Err(ExecError::Revert(VmError::ContractMethodNotFound)) => {
-                return self.rollback_embedded(
-                    from_block_hash,
-                    VmExecError::from(VmError::ContractMethodNotFound),
-                );
+            Err(err @ ExecError::Revert(_)) => {
+                return self.rollback_embedded(from_block_hash, err.into());
             }
             Err(err) => return Err(err.into()),
         };
@@ -291,20 +289,35 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             .ok_or_else(|| VmExecError::vm_panic("embedded receive amount outside U256"))?;
         self.context.add_balance(&send_block.token_standard, amt)?;
 
-        let mut descendant_blocks = match method.receive_block(self.context, &send_block) {
-            Ok(blocks) => blocks,
+        match method.receive_block(self.context, &send_block) {
+            Ok(blocks) => self.apply_descendant_sends(from_block_hash, blocks),
             Err(err @ (ExecError::Revert(_) | ExecError::RevertMsg(_))) => {
-                return self.rollback_embedded(from_block_hash, VmExecError::from(err));
+                self.rollback_embedded(from_block_hash, VmExecError::from(err))
             }
-            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => {
-                return Err(err.into());
-            }
-        };
+            Err(
+                err
+                @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_) | ExecError::Internal(_)),
+            ) => Err(err.into()),
+        }
+    }
 
+    /// Applies the sends a successful embedded method returned and finalizes its receive block. A
+    /// send that fails, or more than [`MAX_DESCENDANT_DEPTH`] of them, rolls the whole call back.
+    fn apply_descendant_sends(
+        &mut self,
+        from_block_hash: Hash,
+        mut descendant_blocks: Vec<AccountBlock>,
+    ) -> VmResult<(AccountBlock, Option<VmExecError>)> {
+        if descendant_blocks.len() > MAX_DESCENDANT_DEPTH {
+            let err = NomError::DescendantDepthExceeded {
+                max: MAX_DESCENDANT_DEPTH,
+            };
+            return self.rollback_embedded(from_block_hash, VmExecError::from(err));
+        }
         for dblock in &mut descendant_blocks {
             match self.apply_send(dblock) {
                 Ok(_) => {}
-                Err(err) if err.is_vm_run_panic() || err.is_fatal_store() => {
+                Err(err) if err.is_vm_run_panic() || err.is_local_fault() => {
                     return Err(err);
                 }
                 Err(err) => {
@@ -375,16 +388,19 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
         mut descendant_blocks: Vec<AccountBlock>,
         execution_error: Option<VmExecError>,
     ) -> VmResult<(AccountBlock, Option<VmExecError>)> {
-        let prev_frontier = self.context.frontier()?;
-        let (mut prev_hash, mut height) = match prev_frontier {
-            Some(ref f) => (f.hash, f.height + 1),
-            None => (Hash::ZERO, 1u64),
-        };
+        let previous = self.context.identifier()?;
+        let (mut prev_hash, mut height) = (previous.hash, previous.height + 1);
 
-        let momentum = self
+        let acknowledged = self
             .context
-            .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::vm_panic("momentum store has no frontier momentum"))?;
+            .momentum_store()
+            .identifier()
+            .map_err(ExecError::from_dwe_chain)?;
+        if acknowledged.height == 0 {
+            return Err(VmExecError::internal(
+                "momentum store has no frontier momentum",
+            ));
+        }
         let chain_id = self
             .context
             .momentum_store()
@@ -398,7 +414,7 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             dblock.chain_identifier = chain_id;
             dblock.block_type = BLOCK_TYPE_CONTRACT_SEND;
             dblock.address = contract_addr;
-            dblock.momentum_acknowledged = momentum.identifier();
+            dblock.momentum_acknowledged = acknowledged;
             dblock.previous_hash = prev_hash;
             dblock.height = height;
             dblock.changes_hash = Hash::ZERO;
@@ -414,7 +430,7 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
             address: contract_addr,
             from_block_hash,
-            momentum_acknowledged: momentum.identifier(),
+            momentum_acknowledged: acknowledged,
             previous_hash: prev_hash,
             height,
             data: uint64_to_bytes(err_to_status(execution_error.as_ref())).to_vec(),
@@ -494,6 +510,10 @@ impl<'a, 'ctx> Vm<'a, BlockVmCtx<'ctx>> {
 
 /// Checks plasma availability and computes `block.total_plasma` and `block.base_plasma`
 /// (`vm.enoughPlasma`).
+///
+/// A block of an embedded contract keeps the values it came with. Below the height of the contract
+/// receive rules a momentum may hold such a block with plasma, and go-zenon-v1 stores that one, not the
+/// one with zeros that it generates to compare it; so both values are part of its `ChangesHash`.
 pub fn enough_plasma(
     context: &mut (impl AccountExecCtx + ?Sized),
     block: &mut AccountBlock,
@@ -527,20 +547,24 @@ pub fn enough_plasma(
         )
     };
 
-    block.total_plasma = pow_plasma.wrapping_add(block.fused_plasma);
-    if block.total_plasma > max_plasma_for_block {
-        return Err(VmError::BlockPlasmaLimitReached.into());
-    }
-
+    let total_plasma = sum_plasma(pow_plasma, block.fused_plasma, max_plasma_for_block)?;
     let base_plasma = get_base_plasma_for_account_block(context, block)?;
-    block.base_plasma = base_plasma;
-
-    if block.total_plasma < block.base_plasma {
+    if total_plasma < base_plasma {
         return Err(VmError::NotEnoughTotalPlasma.into());
     }
 
+    block.base_plasma = base_plasma;
+    block.total_plasma = total_plasma;
     context.add_chain_plasma(block.fused_plasma)?;
     Ok(())
+}
+
+/// The plasma that PoW and fused plasma give a block together, which may have at most `max`.
+fn sum_plasma(pow_plasma: u64, fused_plasma: u64, max: u64) -> VmResult<u64> {
+    match pow_plasma.checked_add(fused_plasma) {
+        Some(total) if total <= max => Ok(total),
+        _ => Err(VmError::BlockPlasmaLimitReached.into()),
+    }
 }
 
 /// Checks whether the sending account holds at least `block.amount` of `block.token_standard`
@@ -594,10 +618,14 @@ impl<'a, 'ctx> MomentumVm<'a, 'ctx> {
         Self { context }
     }
 
-    /// Folds every confirmed account block's patch from `chain` into `self.context`
-    /// (`vm.MomentumVM.applyMomentum`).
-    pub fn apply_momentum(&mut self, chain: &Chain, momentum: &NomMomentum) -> VmResult<()> {
-        self.apply_momentum_with_patches(|addr, id| chain.get_patch(addr, id), momentum)
+    /// Folds the patch of every account block that `momentum` confirms from `accounts` into
+    /// `self.context` (`vm.MomentumVM.applyMomentum`).
+    pub fn apply_momentum(
+        &mut self,
+        accounts: &dyn AccountStates,
+        momentum: &NomMomentum,
+    ) -> VmResult<()> {
+        self.apply_momentum_with_patches(|addr, id| accounts.get_patch(addr, id), momentum)
     }
 
     /// Folds every confirmed account block's patch from `pool` into `self.context`.
@@ -634,6 +662,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use zenon_chain::account::AccountStore;
     use zenon_chain::store::{CacheReader, Genesis};
     use zenon_chain::ChainError;
     use zenon_common::bytes::bytes_to_uint64;
@@ -643,11 +672,12 @@ mod tests {
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{
         Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail, LIQUIDITY_CONTRACT,
-        PILLAR_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+        PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT,
+        ZNN_TOKEN_STANDARD,
     };
     use zenon_consensus::{ConsensusError, EpochPillarStats, EpochStats, PillarReader};
     use zenon_nom::{Momentum as NomMomentum, MomentumTransaction};
-    use zenon_store::{FlatOverlay, StateView};
+    use zenon_store::{FlatOverlay, StateView, ENTRY_BY_HEIGHT_PREFIX};
 
     use crate::vm_context::{
         new_genesis_account_context, new_genesis_momentum_vm_context, EmbeddedVmCtx,
@@ -766,11 +796,12 @@ mod tests {
         MomentumStore::with_params(Some(genesis), kv, params)
     }
 
-    fn rollback_before_save(
+    /// A contract holding `held` ZNN and the unreceived send of `amount` ZNN to it.
+    fn pending_embedded_receive(
+        contract: Address,
         amount: WireInt,
         held: u64,
-    ) -> (EmbeddedVmCtx<'static>, AccountBlock, AccountBlock) {
-        let contract = TOKEN_CONTRACT;
+    ) -> (EmbeddedVmCtx<'static>, AccountBlock) {
         let sender = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let send_block = AccountBlock {
             block_type: BLOCK_TYPE_USER_SEND,
@@ -807,7 +838,15 @@ mod tests {
         );
         ctx.add_balance(&ZNN_TOKEN_STANDARD, U256::from_u64(held))
             .unwrap();
+        (ctx, send_block)
+    }
 
+    fn rollback_before_save(
+        amount: WireInt,
+        held: u64,
+    ) -> (EmbeddedVmCtx<'static>, AccountBlock, AccountBlock) {
+        let (mut ctx, send_block) = pending_embedded_receive(TOKEN_CONTRACT, amount, held);
+        let contract = send_block.to_address;
         let (block, method_err) = Vm::new(&mut ctx, None)
             .rollback_embedded(
                 send_block.hash,
@@ -822,6 +861,114 @@ mod tests {
         assert_eq!(block.from_block_hash, send_block.hash);
         assert_eq!(bytes_to_uint64(&block.data), RESULT_FAIL);
         (ctx, send_block, block)
+    }
+
+    /// go-zenon-v1 `generateEmbeddedReceive` step 5: a call may emit 10,000 sends, and one more
+    /// rolls it back with a refund.
+    #[test]
+    fn embedded_call_emitting_too_many_sends_is_rolled_back() {
+        for (count, status, kept, held) in [
+            (10_000, RESULT_SUCCESS, 10_000, 107),
+            (10_001, RESULT_FAIL, 1, 100),
+        ] {
+            let (mut ctx, send_block) =
+                pending_embedded_receive(TOKEN_CONTRACT, WireInt::from_u64(7), 100);
+            ctx.save();
+            ctx.add_balance(&ZNN_TOKEN_STANDARD, U256::from_u64(7))
+                .unwrap();
+            let sends = vec![
+                AccountBlock {
+                    block_type: BLOCK_TYPE_CONTRACT_SEND,
+                    address: send_block.to_address,
+                    to_address: send_block.address,
+                    token_standard: ZNN_TOKEN_STANDARD,
+                    ..Default::default()
+                };
+                count
+            ];
+            let (block, method_err) = Vm::new(&mut ctx, None)
+                .apply_descendant_sends(send_block.hash, sends)
+                .unwrap();
+            assert_eq!(bytes_to_uint64(&block.data), status, "{count} sends");
+            assert_eq!(method_err.is_some(), status == RESULT_FAIL);
+            assert_eq!(block.descendant_blocks.len(), kept);
+            assert_eq!(
+                ctx.get_balance(ZNN_TOKEN_STANDARD).unwrap(),
+                U256::from_u64(held)
+            );
+            if status == RESULT_FAIL {
+                assert_eq!(block.descendant_blocks[0].to_address, send_block.address);
+                assert_eq!(block.descendant_blocks[0].amount, send_block.amount);
+            }
+        }
+    }
+
+    /// go-zenon-v1 `generateEmbeddedReceive` step 3: whatever `GetMethod` fails with, the sender gets
+    /// the amount back. No send gets as far as to a contract that isn't active.
+    #[test]
+    fn a_send_to_a_contract_that_is_not_active_is_refunded() {
+        let (mut ctx, send_block) =
+            pending_embedded_receive(PTLC_CONTRACT, WireInt::from_u64(7), 0);
+        let (block, method_err) = Vm::new(&mut ctx, None)
+            .generate_embedded_receive(send_block.hash)
+            .unwrap();
+        assert!(method_err
+            .unwrap()
+            .is_vm_error(VmError::ContractDoesntExist));
+        assert_eq!(bytes_to_uint64(&block.data), RESULT_FAIL);
+        assert_eq!(block.descendant_blocks.len(), 1);
+        assert_eq!(block.descendant_blocks[0].amount, send_block.amount);
+        assert_eq!(block.descendant_blocks[0].to_address, send_block.address);
+    }
+
+    /// The state of a momentum without the momentums.
+    struct NoMomentums(Arc<dyn KvRead + Send + Sync>);
+
+    impl KvRead for NoMomentums {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            if key.starts_with(ENTRY_BY_HEIGHT_PREFIX) {
+                return Err(KvError::Corrupt("a momentum is read".into()));
+            }
+            self.0.get(key)
+        }
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            self.0.iter_prefix(prefix)
+        }
+    }
+
+    /// The receive of a contract acknowledges a momentum and stands on a block of the contract.
+    /// It takes the identifiers of both, as go-zenon-v1 does (`vm.finalizeEmbedded`).
+    #[test]
+    fn a_contract_receive_is_put_together_without_reading_its_momentum() {
+        let (ctx, send_block) = pending_embedded_receive(TOKEN_CONTRACT, WireInt::from_u64(7), 0);
+        let acknowledged = ctx.momentum_store().identifier().unwrap();
+        let below = HashHeight::new(Hash::new(b"below"), 4);
+        let mut overlay = FlatOverlay::for_nom(StateView::Empty);
+        AccountStore::new(TOKEN_CONTRACT, &mut overlay)
+            .set_frontier(below, b"not a block")
+            .unwrap();
+        let mut ctx = EmbeddedVmCtx::new(
+            TOKEN_CONTRACT,
+            overlay,
+            MomentumStore::new(
+                None,
+                Arc::new(NoMomentums(ctx.momentum_store().kv().clone())),
+            ),
+            Arc::new(ZeroSporkCache),
+            Arc::new(EmptyPillarReader),
+            Arc::default(),
+        );
+        ctx.save();
+        let (block, method_err) = Vm::new(&mut ctx, None)
+            .generate_embedded_receive(send_block.hash)
+            .unwrap();
+        assert!(method_err.is_some());
+        let refund = &block.descendant_blocks[0];
+        assert_eq!(refund.previous(), below);
+        assert_eq!((block.previous_hash, block.height), (refund.hash, 6));
+        assert_eq!(block.momentum_acknowledged, acknowledged);
+        assert_eq!(refund.momentum_acknowledged, acknowledged);
     }
 
     /// 1:1 port of Go `vm/rollback_before_save_test.go::TestRollbackBeforeSave_RefundsTheSender`.
@@ -909,6 +1056,88 @@ mod tests {
         let mut zero_plasma = send;
         let err = enough_plasma(&mut ctx, &mut zero_plasma).unwrap_err();
         assert!(err.is_vm_error(VmError::NotEnoughTotalPlasma));
+    }
+
+    /// 5,000 QSR are fused for every account, which pay for 10,500,000 plasma. No spork is active.
+    struct FusedCache;
+
+    impl CacheReader for FusedCache {
+        fn identifier(&self) -> HashHeight {
+            HashHeight::ZERO
+        }
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::from_u64(500_000_000_000))
+        }
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
+        }
+        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
+            Ok(false)
+        }
+    }
+
+    /// The errors, the plasma fields and the chain plasma are those that `EnoughPlasma` of go-zenon-v1
+    /// leaves for the same blocks: a block that is refused keeps the fields it came with.
+    #[test]
+    fn enough_plasma_writes_the_fields_only_of_a_block_that_pays() {
+        const KEPT: (u64, u64, u64) = (7, 9, 0);
+        const PAID: (u64, u64, u64) = (21_068, 10_500_000, 10_500_000);
+        let user = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
+        let recip = Address::parse("z1qqmqp40duzvtxvg7dwxph7724mq63t3mru297p").unwrap();
+        let (contract, unknown) = (PLASMA_CONTRACT, &[0xff; 4][..]);
+        let too_big = &[0; 16_385][..];
+        let no_fused = "not enough plasma on account";
+        let limit = "plasma limit for account-block reached";
+        let data_too_big = "account-block data field is too big";
+        let too_few = "not enough TotalPlasma provided for account-block (PoW + Fused)";
+        // Fused plasma, difficulty, receiver, data; error; base plasma, total plasma, chain plasma.
+        let cases = [
+            (10_500_001, 0, contract, unknown, no_fused, KEPT),
+            (10_500_000, 1500, contract, unknown, limit, KEPT),
+            (10_500_000, 1500, recip, too_big, limit, KEPT),
+            (0, 0, contract, unknown, "method not found in the abi", KEPT),
+            (0, 0, recip, too_big, data_too_big, KEPT),
+            (0, 0, recip, &[], too_few, KEPT),
+            (20_998, 1500, recip, &[], too_few, KEPT),
+            (20_999, 1500, recip, &[], "", (21_000, 21_000, 20_999)),
+            (10_500_000, 0, recip, &[1], "", PAID),
+        ];
+        for (fused_plasma, difficulty, to_address, data, error, plasma) in cases {
+            let mut ctx = UserVmCtx::with_default_params(
+                user,
+                FlatOverlay::for_nom(StateView::Empty),
+                Arc::new(FusedCache),
+            );
+            let mut block = AccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                address: user,
+                to_address,
+                data: data.to_vec(),
+                fused_plasma,
+                difficulty,
+                base_plasma: 7,
+                total_plasma: 9,
+                ..Default::default()
+            };
+            let found = enough_plasma(&mut ctx, &mut block).err();
+            assert_eq!(found.map(|e| e.to_string()).unwrap_or_default(), error);
+            let chain_plasma = ctx.account_store().get_chain_plasma().unwrap();
+            assert_eq!(
+                (block.base_plasma, block.total_plasma, chain_plasma),
+                (plasma.0, plasma.1, U256::from_u64(plasma.2)),
+                "{fused_plasma} fused, difficulty {difficulty}: {error}"
+            );
+        }
+    }
+
+    /// PoW and fused plasma are each limited before, so no block gets here with a sum of more than 64 bits.
+    #[test]
+    fn plasma_of_a_block_does_not_wrap() {
+        assert_eq!(sum_plasma(3, 4, 7).unwrap(), 7);
+        for (pow, fused) in [(3, 5), (u64::MAX, 1), (u64::MAX, 8), (u64::MAX, u64::MAX)] {
+            let err = sum_plasma(pow, fused, 7).unwrap_err();
+            assert!(err.is_vm_error(VmError::BlockPlasmaLimitReached), "{err}");
+        }
     }
 
     #[test]
@@ -1216,7 +1445,7 @@ mod tests {
             assert!(!err.is_vm_run_panic());
         }
 
-        // 2. KvError::Closed -> ExecError::VmRunPanic (NEVER FatalStore, NEVER status-2 Revert!)
+        // 2. KvError::Closed -> ExecError::Internal (NEVER VmRunPanic, NEVER status-2 Revert!)
         {
             let snap = KvStateSnapshot::new(CorruptStorageKv {
                 err_kind: || KvError::Closed,
@@ -1233,8 +1462,11 @@ mod tests {
             let err = Vm::new(&mut ctx, None)
                 .generate_embedded_receive(send_block.hash)
                 .unwrap_err();
-            assert!(err.is_vm_run_panic(), "expected VmRunPanic, got {err:?}");
-            assert!(err.is_vm_error(VmError::VmRunPanic));
+            assert!(
+                matches!(err, VmExecError::Exec(ExecError::Internal(_))),
+                "expected Internal, got {err:?}"
+            );
+            assert!(!err.is_vm_error(VmError::VmRunPanic));
             assert!(!err.is_fatal_store());
             assert!(!err.is_revert());
         }

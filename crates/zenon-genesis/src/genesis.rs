@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use zenon_chain::store::Genesis;
-use zenon_common::params::ProtocolParams;
+use zenon_common::params::{chain_of_genesis, ProtocolParams};
 use zenon_common::types::{Address, Hash};
 use zenon_nom::{AccountBlockTransaction, Momentum, MomentumTransaction};
 
@@ -91,7 +91,7 @@ pub fn new_genesis_concrete_with_params(
 
 impl Genesis for GenesisImpl {
     fn chain_identifier(&self) -> u64 {
-        self.config.chain_identifier
+        chain_of_genesis(self.config.chain_identifier)
     }
 
     fn is_genesis_momentum(&self, hash: Hash) -> bool {

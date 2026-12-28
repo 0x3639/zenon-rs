@@ -1,0 +1,306 @@
+{
+ "addresses": [
+  {
+   "address": "",
+   "error": "missing port in address"
+  },
+  {
+   "address": ":"
+  },
+  {
+   "address": ":1",
+   "port": "1"
+  },
+  {
+   "address": "a",
+   "error": "address a: missing port in address"
+  },
+  {
+   "address": "a:",
+   "host": "a"
+  },
+  {
+   "address": "a:1",
+   "host": "a",
+   "port": "1"
+  },
+  {
+   "address": "a:b",
+   "host": "a",
+   "port": "b"
+  },
+  {
+   "address": "a:1:2",
+   "error": "address a:1:2: too many colons in address"
+  },
+  {
+   "address": "::1",
+   "error": "address ::1: too many colons in address"
+  },
+  {
+   "address": "::1:2",
+   "error": "address ::1:2: too many colons in address"
+  },
+  {
+   "address": "[",
+   "error": "address [: missing port in address"
+  },
+  {
+   "address": "]",
+   "error": "address ]: missing port in address"
+  },
+  {
+   "address": "[]",
+   "error": "address []: missing port in address"
+  },
+  {
+   "address": "[]:"
+  },
+  {
+   "address": "[]:1",
+   "port": "1"
+  },
+  {
+   "address": "[a",
+   "error": "address [a: missing port in address"
+  },
+  {
+   "address": "[a:1",
+   "error": "address [a:1: missing ']' in address"
+  },
+  {
+   "address": "[a]",
+   "error": "address [a]: missing port in address"
+  },
+  {
+   "address": "[a]:",
+   "host": "a"
+  },
+  {
+   "address": "[a]:1",
+   "host": "a",
+   "port": "1"
+  },
+  {
+   "address": "[a]1",
+   "error": "address [a]1: missing port in address"
+  },
+  {
+   "address": "[a]b:1",
+   "error": "address [a]b:1: missing port in address"
+  },
+  {
+   "address": "[a]:1:2",
+   "error": "address [a]:1:2: too many colons in address"
+  },
+  {
+   "address": "[::1]:2",
+   "host": "::1",
+   "port": "2"
+  },
+  {
+   "address": "[::1]2",
+   "error": "address [::1]2: missing port in address"
+  },
+  {
+   "address": "[::1",
+   "error": "address [::1: missing ']' in address"
+  },
+  {
+   "address": "[[a]:1",
+   "error": "address [[a]:1: unexpected '[' in address"
+  },
+  {
+   "address": "[[a]]:1",
+   "error": "address [[a]]:1: missing port in address"
+  },
+  {
+   "address": "[a]]:1",
+   "error": "address [a]]:1: missing port in address"
+  },
+  {
+   "address": "[a]:1]",
+   "error": "address [a]:1]: unexpected ']' in address"
+  },
+  {
+   "address": "[a]:[1",
+   "error": "address [a]:[1: unexpected '[' in address"
+  },
+  {
+   "address": "a[:1",
+   "error": "address a[:1: unexpected '[' in address"
+  },
+  {
+   "address": "a]:1",
+   "error": "address a]:1: unexpected ']' in address"
+  },
+  {
+   "address": "a:[1",
+   "error": "address a:[1: unexpected '[' in address"
+  },
+  {
+   "address": "a:]1",
+   "error": "address a:]1: unexpected ']' in address"
+  },
+  {
+   "address": "]:1",
+   "error": "address ]:1: unexpected ']' in address"
+  },
+  {
+   "address": "a[b]:1",
+   "error": "address a[b]:1: unexpected '[' in address"
+  },
+  {
+   "address": "[a][b]:1",
+   "error": "address [a][b]:1: missing port in address"
+  },
+  {
+   "address": "[é]:1",
+   "host": "é",
+   "port": "1"
+  },
+  {
+   "address": "[fe80::1%25lo0]:1",
+   "host": "fe80::1%25lo0",
+   "port": "1"
+  }
+ ],
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
+ "listeners": [
+  {
+   "host": "",
+   "joined": ":0",
+   "bound": "::"
+  },
+  {
+   "host": "0.0.0.0",
+   "joined": "0.0.0.0:0",
+   "bound": "::"
+  },
+  {
+   "host": "::",
+   "joined": "[::]:0",
+   "bound": "::"
+  },
+  {
+   "host": "0:0::0",
+   "joined": "[0:0::0]:0",
+   "bound": "::"
+  },
+  {
+   "host": "::ffff:0.0.0.0",
+   "joined": "[::ffff:0.0.0.0]:0",
+   "bound": "::"
+  },
+  {
+   "host": "127.0.0.1",
+   "joined": "127.0.0.1:0",
+   "bound": "127.0.0.1"
+  },
+  {
+   "host": "::1",
+   "joined": "[::1]:0",
+   "bound": "::1"
+  },
+  {
+   "host": "::ffff:127.0.0.1",
+   "joined": "[::ffff:127.0.0.1]:0",
+   "bound": "127.0.0.1"
+  },
+  {
+   "host": "localhost",
+   "joined": "localhost:0",
+   "bound": "127.0.0.1"
+  },
+  {
+   "host": "[]",
+   "joined": "[]:0",
+   "bound": "::"
+  },
+  {
+   "host": "[0.0.0.0]",
+   "joined": "[0.0.0.0]:0",
+   "bound": "::"
+  },
+  {
+   "host": "[127.0.0.1]",
+   "joined": "[127.0.0.1]:0",
+   "bound": "127.0.0.1"
+  },
+  {
+   "host": "[localhost]",
+   "joined": "[localhost]:0",
+   "bound": "127.0.0.1"
+  },
+  {
+   "host": "[::]",
+   "joined": "[[::]]:0",
+   "error": "listen tcp: address [[::]]:0: missing port in address"
+  },
+  {
+   "host": "[::1]",
+   "joined": "[[::1]]:0",
+   "error": "listen tcp: address [[::1]]:0: missing port in address"
+  },
+  {
+   "host": "[[]]",
+   "joined": "[[]]:0",
+   "error": "listen tcp: address [[]]:0: missing port in address"
+  },
+  {
+   "host": "[[::]]",
+   "joined": "[[[::]]]:0",
+   "error": "listen tcp: address [[[::]]]:0: missing port in address"
+  },
+  {
+   "host": "[[127.0.0.1]]",
+   "joined": "[[127.0.0.1]]:0",
+   "error": "listen tcp: address [[127.0.0.1]]:0: missing port in address"
+  },
+  {
+   "host": "[",
+   "joined": "[:0",
+   "error": "listen tcp: address [:0: missing ']' in address"
+  },
+  {
+   "host": "]",
+   "joined": "]:0",
+   "error": "listen tcp: address ]:0: unexpected ']' in address"
+  },
+  {
+   "host": "[::",
+   "joined": "[[::]:0",
+   "error": "listen tcp: address [[::]:0: unexpected '[' in address"
+  },
+  {
+   "host": "::]",
+   "joined": "[::]]:0",
+   "error": "listen tcp: address [::]]:0: missing port in address"
+  },
+  {
+   "host": "[0.0.0.0",
+   "joined": "[0.0.0.0:0",
+   "error": "listen tcp: address [0.0.0.0:0: missing ']' in address"
+  },
+  {
+   "host": "0.0.0.0]",
+   "joined": "0.0.0.0]:0",
+   "error": "listen tcp: address 0.0.0.0]:0: unexpected ']' in address"
+  },
+  {
+   "host": "[127.0.0.1]:1",
+   "joined": "[[127.0.0.1]:1]:0",
+   "error": "listen tcp: address [[127.0.0.1]:1]:0: too many colons in address"
+  },
+  {
+   "host": "127[.0.0.1",
+   "joined": "127[.0.0.1:0",
+   "error": "listen tcp: address 127[.0.0.1:0: unexpected '[' in address"
+  },
+  {
+   "host": "127].0.0.1",
+   "joined": "127].0.0.1:0",
+   "error": "listen tcp: address 127].0.0.1:0: unexpected ']' in address"
+  }
+ ]
+}

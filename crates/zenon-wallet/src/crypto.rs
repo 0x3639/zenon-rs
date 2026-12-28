@@ -14,6 +14,9 @@ pub const GCM_ADDITION_DATA: &[u8] = b"zenon";
 /// Standard 96-bit AES-GCM nonce length (`gcmNonceSize = 12`).
 pub const GCM_NONCE_SIZE: usize = 12;
 
+/// Byte length of the AES-GCM authentication tag that ends every ciphertext.
+pub const GCM_TAG_SIZE: usize = 16;
+
 /// Byte length of an Ed25519 public key (`ed25519.PublicKeySize`).
 pub const ED25519_PUBLIC_KEY_SIZE: usize = 32;
 
@@ -89,11 +92,8 @@ pub fn get_entropy_csprng(n: usize) -> Vec<u8> {
 
 /// Reports whether `sig` is a valid Ed25519 signature of `message` under `pubkey`.
 ///
-/// Matches Go `wallet.VerifySignature`: returns [`WalletError::BadPublicKeyLength`] if
-/// `pubkey.len() != 32`, and otherwise returns `Ok(ed25519_verify(pubkey, message, sig))`.
+/// Never fails: with a key or a signature of another length it is not valid, as in go-zenon-v1
+/// `crypto.VerifyEd25519`.
 pub fn verify_signature(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<bool, WalletError> {
-    if pubkey.len() != ED25519_PUBLIC_KEY_SIZE {
-        return Err(WalletError::BadPublicKeyLength(pubkey.len()));
-    }
     Ok(ed25519_verify(pubkey, message, sig))
 }

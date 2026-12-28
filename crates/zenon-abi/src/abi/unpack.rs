@@ -151,32 +151,17 @@ pub fn to_abi_value(index: usize, t: &AbiType, output: &[u8]) -> Result<AbiValue
     }
 
     if t.requires_length_prefix() {
-        let offset = read_offset_or_len(&output[index..index + WORD_SIZE])?;
-        if offset > output.len() - WORD_SIZE {
-            return Err(AbiError::OffsetOutOfBounds {
-                offset,
-                output_len: output.len(),
-            });
-        }
-        let (prefix, tail) = output[offset..].split_at(WORD_SIZE);
-        let length = read_offset_or_len(prefix)?;
-        let payload = |kind: &'static str| {
-            tail.get(..length).ok_or(AbiError::PayloadTooLong {
-                kind,
-                len: length,
-                remaining: tail.len(),
-            })
-        };
+        let (length, tail) = length_prefixed(index, output)?;
         match t.kind {
             AbiTypeKind::Slice => for_each_unpack(t, tail, 0, length),
             AbiTypeKind::String => {
-                let raw = payload("string")?;
+                let raw = payload("string", length, tail)?;
                 match std::str::from_utf8(raw) {
                     Ok(s) => Ok(AbiValue::String(s.to_owned())),
                     Err(_) => Ok(AbiValue::RawString(raw.to_vec())),
                 }
             }
-            AbiTypeKind::Bytes => Ok(AbiValue::Bytes(payload("bytes")?.to_vec())),
+            AbiTypeKind::Bytes => Ok(AbiValue::Bytes(payload("bytes", length, tail)?.to_vec())),
             _ => Err(AbiError::UnknownType(t.to_string())),
         }
     } else {
@@ -204,6 +189,34 @@ pub fn to_abi_value(index: usize, t: &AbiType, output: &[u8]) -> Result<AbiValue
             _ => Err(AbiError::UnknownType(t.to_string())),
         }
     }
+}
+
+/// Follows the offset word at `index`: the length it points to, and what comes behind that length.
+fn length_prefixed(index: usize, output: &[u8]) -> Result<(usize, &[u8]), AbiError> {
+    let offset = read_offset_or_len(&output[index..index + WORD_SIZE])?;
+    if offset > output.len() - WORD_SIZE {
+        return Err(AbiError::OffsetOutOfBounds {
+            offset,
+            output_len: output.len(),
+        });
+    }
+    let (prefix, tail) = output[offset..].split_at(WORD_SIZE);
+    Ok((read_offset_or_len(prefix)?, tail))
+}
+
+fn payload<'a>(kind: &'static str, length: usize, tail: &'a [u8]) -> Result<&'a [u8], AbiError> {
+    tail.get(..length).ok_or(AbiError::PayloadTooLong {
+        kind,
+        len: length,
+        remaining: tail.len(),
+    })
+}
+
+/// The bytes of the `string` or `bytes` value whose offset word is at `index`, not copied. `None`
+/// where decoding fails.
+pub(crate) fn peek_payload(index: usize, output: &[u8]) -> Option<&[u8]> {
+    let (length, tail) = length_prefixed(index, output).ok()?;
+    tail.get(..length)
 }
 
 /// Reads a 32-byte offset or length word, which must fit Go's `int` (`readOffsetOrLen`).

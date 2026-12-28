@@ -711,7 +711,15 @@ impl AccountBlock {
 
     #[must_use]
     pub fn proto_encoded_len(&self) -> usize {
-        account_block_proto_encoded_len(self)
+        account_block_proto_encoded_len(self, true)
+    }
+
+    /// Encoded length without the base and total plasma of this block and its descendants
+    /// (go-zenon-v1 `ProtoSizeMinExecuted`). Execution sets those two fields, so this is the least
+    /// a served block can take up once it is executed.
+    #[must_use]
+    pub fn proto_encoded_len_without_plasma(&self) -> usize {
+        account_block_proto_encoded_len(self, false)
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>, NomError> {
@@ -1309,6 +1317,17 @@ fn check_serde_depth<E: serde::ser::Error>(depth: usize) -> Result<(), E> {
 enum BoundedBlock<'a> {
     Block(&'a AccountBlock, usize),
     Marshal(&'a AccountBlockMarshal, usize),
+    MarshalNullData(&'a AccountBlockMarshal),
+}
+
+/// Serializes a block that has no data as Go serializes one whose `Data` is a nil slice:
+/// `"data":null` in place of `"data":""`. Its descendants keep the usual form.
+pub struct NullDataAccountBlock<'a>(pub &'a AccountBlockMarshal);
+
+impl Serialize for NullDataAccountBlock<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BoundedBlock::MarshalNullData(self.0).serialize(serializer)
+    }
 }
 
 struct BoundedBlockSlice<'a> {
@@ -1322,7 +1341,7 @@ struct BoundedOptMarshalSlice<'a> {
 struct BoundedOptMarshal<'a>(&'a Option<AccountBlockMarshal>, usize);
 
 macro_rules! ser_ab_struct {
-    ($s:expr, $ab:expr, $amt:expr, $desc:expr, $nonce:expr) => {{
+    ($s:expr, $ab:expr, $amt:expr, $desc:expr, $data:expr) => {{
         $s.serialize_field("version", &$ab.version)?;
         $s.serialize_field("chainIdentifier", &$ab.chain_identifier)?;
         $s.serialize_field("blockType", &$ab.block_type)?;
@@ -1336,10 +1355,10 @@ macro_rules! ser_ab_struct {
         $s.serialize_field("tokenStandard", &$ab.token_standard)?;
         $s.serialize_field("fromBlockHash", &$ab.from_block_hash)?;
         $s.serialize_field("descendantBlocks", $desc)?;
-        $s.serialize_field("data", &B64Bytes(&$ab.data))?;
+        $s.serialize_field("data", $data)?;
         $s.serialize_field("fusedPlasma", &$ab.fused_plasma)?;
         $s.serialize_field("difficulty", &$ab.difficulty)?;
-        $s.serialize_field("nonce", $nonce)?;
+        $s.serialize_field("nonce", &$ab.nonce)?;
         $s.serialize_field("basePlasma", &$ab.base_plasma)?;
         $s.serialize_field("usedPlasma", &$ab.total_plasma)?;
         $s.serialize_field("changesHash", &$ab.changes_hash)?;
@@ -1353,6 +1372,7 @@ impl Serialize for BoundedBlock<'_> {
         let (name, depth) = match *self {
             Self::Block(_, d) => ("AccountBlock", d),
             Self::Marshal(_, d) => ("AccountBlockMarshal", d),
+            Self::MarshalNullData(_) => ("AccountBlockMarshal", 0),
         };
         check_serde_depth(depth)?;
         let mut s = serializer.serialize_struct(name, 22)?;
@@ -1365,7 +1385,7 @@ impl Serialize for BoundedBlock<'_> {
                     list: &ab.descendant_blocks,
                     depth: d + 1,
                 },
-                &ab.nonce
+                &B64Bytes(&ab.data)
             ),
             Self::Marshal(ab, d) => ser_ab_struct!(
                 s,
@@ -1375,7 +1395,17 @@ impl Serialize for BoundedBlock<'_> {
                     list: &ab.descendant_blocks,
                     depth: d + 1,
                 },
-                &ab.nonce
+                &B64Bytes(&ab.data)
+            ),
+            Self::MarshalNullData(ab) => ser_ab_struct!(
+                s,
+                ab,
+                &ab.amount,
+                &BoundedOptMarshalSlice {
+                    list: &ab.descendant_blocks,
+                    depth: 1,
+                },
+                &NullableB64Bytes(&ab.data)
             ),
         }
         s.end()

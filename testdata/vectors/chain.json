@@ -942,7 +942,7 @@
         "extracted_patch_hash_hex": "f0b2b1200b0d28ef504a59c5c55c51c7434cdf0c1474868e728a16ee52f52947"
       },
       {
-        "name": "empty_account_blocks_early_return",
+        "name": "empty_account_blocks",
         "base_height": 0,
         "base_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
         "base_committed_patch_hex": "",

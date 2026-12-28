@@ -129,7 +129,6 @@ pub fn check_data_dir(data_dir: &Path) -> Result<Vec<String>, ZenonError> {
                 data_dir.join(STORE_DIR_NAME).display(),
             );
             zwarn!(target: targets::ZENON, dir = %dir.display(), &msg);
-            eprintln!("{msg}");
             warnings.push(msg);
         } else {
             legacy.push((dir, layout));
@@ -151,7 +150,6 @@ pub fn check_data_dir(data_dir: &Path) -> Result<Vec<String>, ZenonError> {
         data_dir.display()
     );
     zerror!(target: targets::ZENON, data_dir = %data_dir.display(), &msg);
-    eprintln!("{msg}");
     Err(ZenonError::LegacyDataDir(msg))
 }
 
@@ -269,7 +267,6 @@ mod tests {
         // Full engine construction must fail the same way and write ZERO store files.
         let cfg = crate::zenon::ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: Some(zenon_genesis::make_embedded_genesis_config().unwrap()),
             ..crate::zenon::ZenonConfig::default()
         };
         let err = crate::zenon::ZenonImpl::new(cfg)
@@ -303,7 +300,6 @@ mod tests {
 
         let cfg = crate::zenon::ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: Some(zenon_genesis::make_embedded_genesis_config().unwrap()),
             ..crate::zenon::ZenonConfig::default()
         };
         let err = crate::zenon::ZenonImpl::new(cfg)

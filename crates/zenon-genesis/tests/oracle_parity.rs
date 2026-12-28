@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::Value;
 use zenon_abi::definition::{
     get_delegations_list, get_fused_amount, get_fusion_info_list_by_owner, get_legacy_pillar_list,
     get_swap_assets,
@@ -24,7 +23,10 @@ use zenon_common::types::{
     Address, Hash, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SWAP_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_genesis::{make_embedded_genesis_config, mock, new_genesis, new_genesis_concrete};
+use zenon_genesis::{
+    decode_genesis_config_json, make_embedded_genesis_config, mock, new_genesis,
+    new_genesis_concrete,
+};
 use zenon_nom::{AccountBlock, Momentum};
 use zenon_store::{FlushPolicy, StoreConfig, VersionedStore};
 
@@ -143,25 +145,12 @@ fn load_vectors() -> GenesisVectors {
     serde_json::from_str(&data).expect("valid genesis.json oracle vectors")
 }
 
-/// Lower-cases every member name and drops null members.
-fn fold_keys(value: Value) -> Value {
-    match value {
-        Value::Object(map) => map
-            .into_iter()
-            .filter(|(_, v)| !v.is_null())
-            .map(|(k, v)| (k.to_lowercase(), fold_keys(v)))
-            .collect(),
-        Value::Array(items) => items.into_iter().map(fold_keys).collect(),
-        other => other,
-    }
-}
-
 #[test]
 fn oracle_parity_mainnet_embedded_genesis() {
     let vectors = load_vectors();
     let v = &vectors.mainnet_embedded_genesis;
 
-    let gen = make_embedded_genesis_config().expect("embedded Alphanet genesis builds");
+    let gen = make_embedded_genesis_config();
     assert_eq!(gen.chain_identifier(), v.chain_identifier);
     assert_eq!(
         gen.get_spork_address()
@@ -254,11 +243,9 @@ fn oracle_parity_mock_genesis_and_chain_init() {
     let vectors = load_vectors();
     let v = &vectors.mock_genesis;
 
-    // 1. Config JSON: same values. go-zenon-v1 names every member in PascalCase, in its own
-    //    order, and leaves an absent SporkConfig out.
-    let folded = |json: &str| fold_keys(serde_json::from_str(json).unwrap());
-    let got_config_json = serde_json::to_string(mock::embedded_genesis()).unwrap();
-    assert_eq!(folded(&got_config_json), folded(&v.config_json));
+    // 1. The same config
+    let config = decode_genesis_config_json(v.config_json.as_bytes()).unwrap();
+    assert_eq!(*mock::embedded_genesis(), config);
 
     // 2. Momentum parity + zero-clone GenesisImpl accessors
     let concrete = new_genesis_concrete(mock::embedded_genesis());

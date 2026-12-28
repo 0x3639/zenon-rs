@@ -7,9 +7,9 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use tokio::time::{timeout, Duration};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::lru::LruMap;
@@ -17,20 +17,19 @@ use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::types::Hash;
 use zenon_common::zinfo;
-use zenon_nom::{
-    encode_account_blocks, encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum,
-};
-use zenon_p2p::{Msg, MsgReadWriter, Peer as P2pPeer};
+use zenon_nom::Momentum;
+use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer};
 
-use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
+use crate::deferred_txs::DeferredTxs;
+use crate::downloader::{SyncPeer, MAX_BLOCK_FETCH};
 use crate::error::ProtocolError;
 use crate::peer_broadcast::{
     BroadcastMsg, BroadcastQueue, EnqueueResult, MAX_QUEUED_BROADCASTS, MAX_QUEUED_BROADCAST_BYTES,
 };
 use crate::protocol::{
-    encode_hash_list, ErrCode, GetBlockHashesData, GetBlockHashesFromNumberData, StatusData,
-    BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG,
-    GET_BLOCK_HASHES_MSG, PROTOCOL_MAX_MSG_SIZE, STATUS_MSG, TX_MSG,
+    encode_hash_list, ErrCode, GetBlockHashesFromNumberData, StatusData, BLOCKS_MSG,
+    BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, PROTOCOL_MAX_MSG_SIZE,
+    STATUS_MSG,
 };
 use crate::request_budget::{err_resp, RequestBudget};
 
@@ -38,6 +37,8 @@ use crate::request_budget::{err_resp, RequestBudget};
 pub const MAX_KNOWN_TXS: usize = 32768;
 /// Maximum block hashes kept in a peer's known list (`maxKnownBlocks`).
 pub const MAX_KNOWN_BLOCKS: usize = 1024;
+/// How long the status exchange may take, sending and receiving together (`StatusTimeout`).
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn ensure_momentum_wire_cache(m: &mut Momentum) {
     m.ensure_cache();
@@ -45,7 +46,7 @@ pub(crate) fn ensure_momentum_wire_cache(m: &mut Momentum) {
 
 /// Protocol-layer peer state (`protocol.peer`).
 ///
-/// Lock order (`OWNERSHIP.tsv`): `PeerSet.inner` (`L5`) -> `{Peer.head_td, Peer.known_*}` (`L6`).
+/// Lock order (`OWNERSHIP.tsv`): `PeerSet.peers` (`L5`) -> `{Peer.head_td, Peer.known_*}` (`L6`).
 pub struct Peer {
     pub p2p: Arc<dyn P2pPeer>,
     pub rw: Arc<dyn MsgReadWriter>,
@@ -53,12 +54,13 @@ pub struct Peer {
     pub version: u64,
     pub network: u64,
     pub id: String,
-    pub(crate) turn: AtomicU64,
     head_td: RwLock<(Hash, u64)>,
     known_txs: Mutex<LruMap<Hash, ()>>,
     known_blocks: Mutex<LruMap<Hash, ()>>,
     budget: Mutex<Option<Arc<RequestBudget>>>,
     pub(crate) broadcasts: Option<Arc<BroadcastQueue>>,
+    /// Its account-blocks that wait for the chain.
+    pub(crate) deferred_txs: DeferredTxs,
 }
 
 impl Peer {
@@ -78,7 +80,6 @@ impl Peer {
             version,
             network,
             id,
-            turn: AtomicU64::new(0),
             head_td: RwLock::with_rank((Hash::ZERO, 0), lock_rank::L6),
             known_txs: Mutex::with_rank(LruMap::new(MAX_KNOWN_TXS), lock_rank::L6),
             known_blocks: Mutex::with_rank(LruMap::new(MAX_KNOWN_BLOCKS), lock_rank::L6),
@@ -87,6 +88,15 @@ impl Peer {
                 MAX_QUEUED_BROADCASTS,
                 MAX_QUEUED_BROADCAST_BYTES,
             ))),
+            deferred_txs: DeferredTxs::new(),
+        }
+    }
+
+    /// Completes once the connection is closed, if it can tell.
+    pub(crate) async fn until_closed(&self) {
+        match self.closed {
+            Some(ref closed) => closed.cancelled().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -111,15 +121,21 @@ impl Peer {
         self.head_td.read().0
     }
 
-    pub fn set_head(&self, hash: Hash) {
-        self.head_td.write().0 = hash;
+    /// Records a momentum the peer is known to have as its advertised head, unless
+    /// it advertised a higher one (`SetHead`).
+    pub fn advance_head(&self, hash: Hash, height: u64) {
+        let mut head = self.head_td.write();
+        if height >= head.1 {
+            *head = (hash, height);
+        }
     }
 
     pub fn td(&self) -> u64 {
         self.head_td.read().1
     }
 
-    pub fn set_td(&self, td: u64) {
+    #[cfg(test)]
+    pub(crate) fn set_td(&self, td: u64) {
         self.head_td.write().1 = td;
     }
 
@@ -139,20 +155,9 @@ impl Peer {
         self.known_txs.lock().contains(hash)
     }
 
-    pub async fn send_transactions(&self, txs: &[AccountBlock]) -> Result<(), ProtocolError> {
-        {
-            let mut known = self.known_txs.lock();
-            for tx in txs {
-                known.put(tx.hash, ());
-            }
-        }
-        let payload = encode_account_blocks(txs).map_err(|e| ProtocolError::msg(e.to_string()))?;
-        let size = u32::try_from(payload.len())
-            .map_err(|_| ProtocolError::msg("encoded TxMsg exceeds u32::MAX"))?;
-        self.rw
-            .write_msg(Msg::with_declared_size(TX_MSG, size, payload))
-            .await
-            .map_err(ProtocolError::from)
+    /// Makes [`Self::knows_tx`] say no again (`ForgetKnownTx`).
+    pub fn forget_transaction(&self, hash: &Hash) {
+        self.known_txs.lock().pop(hash);
     }
 
     pub async fn send_block_hashes(&self, hashes: &[Hash]) -> Result<(), ProtocolError> {
@@ -163,23 +168,10 @@ impl Peer {
             .map_err(ProtocolError::from)
     }
 
-    pub async fn send_blocks(&self, blocks: &[Arc<DetailedMomentum>]) -> Result<(), ProtocolError> {
-        let mut wire_blocks = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let mut dm = (**block).clone();
-            ensure_momentum_wire_cache(&mut dm.momentum);
-            if dm.momentum.height == 1 {
-                dm.momentum.content = Default::default();
-                dm.account_blocks.clear();
-            }
-            wire_blocks.push(dm);
-        }
-        let payload = encode_detailed_momentums(&wire_blocks)
-            .map_err(|e| ProtocolError::msg(e.to_string()))?;
-        let size = u32::try_from(payload.len())
-            .map_err(|_| ProtocolError::msg("encoded BlocksMsg exceeds u32::MAX"))?;
+    /// Sends an encoded `BlocksMsg`.
+    pub async fn send_blocks(&self, payload: Vec<u8>) -> Result<(), ProtocolError> {
         self.rw
-            .write_msg(Msg::with_declared_size(BLOCKS_MSG, size, payload))
+            .write_msg(Msg::from_bytes(BLOCKS_MSG, payload))
             .await
             .map_err(ProtocolError::from)
     }
@@ -209,43 +201,34 @@ impl Peer {
         r
     }
 
-    pub fn queue_transactions(&self, txs: &[AccountBlock], m: BroadcastMsg) -> EnqueueResult {
-        let r = match self.broadcasts.as_ref() {
-            Some(q) => q.enqueue(m),
-            None => EnqueueResult::QueueClosed,
-        };
-        match r {
-            EnqueueResult::Enqueued => {
-                let mut known = self.known_txs.lock();
-                for tx in txs {
-                    known.put(tx.hash, ());
-                }
-            }
-            EnqueueResult::QueueFull => {
-                self.request_disconnect();
-            }
-            EnqueueResult::QueueClosed => {}
-        }
-        r
+    /// Queues the message `m` with the account-blocks `hashes`. The peer only counts as knowing
+    /// them if there is room for it (`EnqueueTx`).
+    pub fn queue_transactions(&self, hashes: &[Hash], m: BroadcastMsg) -> EnqueueResult {
+        self.queue_transactions_with(hashes, |queue| queue.enqueue(m))
     }
 
-    pub async fn request_hashes(&self, from: Hash) -> Result<(), ProtocolError> {
-        let b = from.as_bytes();
-        zinfo!(
-            target: targets::PROTOCOL,
-            peer_id = %self.id,
-            max_fetch = MAX_HASH_FETCH,
-            from = %format_args!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]),
-            "fetching hashes"
-        );
-        let req = GetBlockHashesData {
-            hash: from,
-            amount: MAX_HASH_FETCH as u64,
+    /// The same if the peer has little else to read. Reports whether the message is queued.
+    pub(crate) fn offer_transactions(&self, hashes: &[Hash], m: BroadcastMsg) -> bool {
+        let queued = self.queue_transactions_with(hashes, |queue| queue.enqueue_if_idle(m));
+        queued == EnqueueResult::Enqueued
+    }
+
+    fn queue_transactions_with(
+        &self,
+        hashes: &[Hash],
+        enqueue: impl FnOnce(&BroadcastQueue) -> EnqueueResult,
+    ) -> EnqueueResult {
+        let r = match self.broadcasts.as_ref() {
+            Some(q) => enqueue(q),
+            None => EnqueueResult::QueueClosed,
         };
-        self.rw
-            .write_msg(Msg::from_bytes(GET_BLOCK_HASHES_MSG, req.rlp_encode()))
-            .await
-            .map_err(ProtocolError::from)
+        if r == EnqueueResult::Enqueued {
+            let mut known = self.known_txs.lock();
+            for &hash in hashes {
+                known.put(hash, ());
+            }
+        }
+        r
     }
 
     pub async fn request_hashes_from_number(
@@ -295,8 +278,12 @@ impl Peer {
             .map_err(ProtocolError::from)
     }
 
+    /// Sends our status and takes the peer's, both within [`STATUS_TIMEOUT`] (`exchangeStatus`).
+    /// The peer's is judged once ours is out, so a peer that is refused has our status too.
     pub async fn handshake(&self, td: u64, head: Hash, genesis: Hash) -> Result<(), ProtocolError> {
-        let rw = Arc::clone(&self.rw);
+        let ended = |reason, what: String| {
+            ProtocolError::wrap(P2pError::Disc(reason).into(), format!("handshake: {what}"))
+        };
         let own = StatusData {
             protocol_version: self.version as u32,
             network_id: self.network as u32,
@@ -304,74 +291,60 @@ impl Peer {
             current_block: head,
             genesis_block: genesis,
         };
-        let send_task = tokio::spawn(async move {
-            rw.write_msg(Msg::from_bytes(STATUS_MSG, own.rlp_encode()))
+        let send = async {
+            self.rw
+                .write_msg(Msg::from_bytes(STATUS_MSG, own.rlp_encode()))
                 .await
-                .map_err(ProtocolError::from)
-        });
+                .map_err(|err| ended(DiscReason::NETWORK_ERROR, format!("send status: {err}")))
+        };
+        let receive = async {
+            let mut msg = self.rw.read_msg().await.map_err(|err| {
+                let reason = match err {
+                    P2pError::Disc(reason) => reason,
+                    _ => DiscReason::PROTOCOL_ERROR,
+                };
+                ended(reason, format!("receive status: {err}"))
+            })?;
+            if msg.code != STATUS_MSG {
+                return Err(err_resp(
+                    ErrCode::NoStatusMsg,
+                    format!("first msg has code {:x} (!= {:x})", msg.code, STATUS_MSG),
+                ));
+            }
+            if (msg.size as usize) > PROTOCOL_MAX_MSG_SIZE {
+                return Err(err_resp(
+                    ErrCode::MsgTooLarge,
+                    format!("{} > {}", msg.size, PROTOCOL_MAX_MSG_SIZE),
+                ));
+            }
+            let raw = msg.read_all();
+            StatusData::rlp_decode(&raw)
+                .map_err(|err| err_resp(ErrCode::Decode, format!("msg {msg}: {err}")))
+        };
+        let ((), status) = timeout(STATUS_TIMEOUT, async { tokio::try_join!(send, receive) })
+            .await
+            .map_err(|_| ended(DiscReason::READ_TIMEOUT, "timed out".into()))??;
 
-        let mut msg = match self.rw.read_msg().await {
-            Ok(m) => m,
-            Err(err) => {
-                send_task.abort();
-                return Err(ProtocolError::from(err));
-            }
-        };
-        if msg.code != STATUS_MSG {
-            send_task.abort();
-            return Err(err_resp(
-                ErrCode::NoStatusMsg,
-                format!("first msg has code {:x} (!= {:x})", msg.code, STATUS_MSG),
-            ));
-        }
-        if (msg.size as usize) > PROTOCOL_MAX_MSG_SIZE {
-            send_task.abort();
-            return Err(err_resp(
-                ErrCode::MsgTooLarge,
-                format!("{} > {}", msg.size, PROTOCOL_MAX_MSG_SIZE),
-            ));
-        }
-        let raw = msg.read_all();
-        let status = match StatusData::rlp_decode(&raw) {
-            Ok(s) => s,
-            Err(err) => {
-                send_task.abort();
-                return Err(err_resp(ErrCode::Decode, format!("msg {msg}: {err}")));
-            }
-        };
-        if status.genesis_block != genesis {
-            send_task.abort();
-            return Err(err_resp(
-                ErrCode::GenesisBlockMismatch,
-                format!("{} (!= {})", status.genesis_block, genesis),
-            ));
-        }
-        if u64::from(status.network_id) != self.network {
-            send_task.abort();
-            return Err(err_resp(
-                ErrCode::NetworkIdMismatch,
-                format!("{} (!= {})", status.network_id, self.network),
-            ));
-        }
-        if u64::from(status.protocol_version) != self.version {
-            send_task.abort();
+        if status.protocol_version != own.protocol_version {
             return Err(err_resp(
                 ErrCode::ProtocolVersionMismatch,
-                format!("{} (!= {})", status.protocol_version, self.version),
+                format!("{} (!= {})", status.protocol_version, own.protocol_version),
             ));
         }
-
-        {
-            let mut ht = self.head_td.write();
-            ht.0 = status.current_block;
-            ht.1 = status.td;
+        if status.network_id != own.network_id {
+            return Err(err_resp(
+                ErrCode::NetworkIdMismatch,
+                format!("{} (!= {})", status.network_id, own.network_id),
+            ));
         }
-        match send_task.await {
-            Ok(res) => res,
-            Err(join_err) => Err(ProtocolError::msg(format!(
-                "handshake send panicked: {join_err}"
-            ))),
+        if own.genesis_block != Hash::ZERO && status.genesis_block != own.genesis_block {
+            return Err(err_resp(
+                ErrCode::GenesisBlockMismatch,
+                format!("{} (!= {})", status.genesis_block, own.genesis_block),
+            ));
         }
+        *self.head_td.write() = (status.current_block, status.td);
+        Ok(())
     }
 
     pub fn request_budget(&self) -> Arc<RequestBudget> {
@@ -385,6 +358,24 @@ impl Peer {
         ));
         *guard = Some(Arc::clone(&b));
         b
+    }
+}
+
+impl SyncPeer for Peer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn height(&self) -> u64 {
+        self.td()
+    }
+
+    fn request_hashes(&self, from: u64, count: usize) -> BoxFuture<'_, Result<(), ProtocolError>> {
+        Box::pin(self.request_hashes_from_number(from, count))
+    }
+
+    fn request_blocks(&self, hashes: Vec<Hash>) -> BoxFuture<'_, Result<(), ProtocolError>> {
+        Box::pin(async move { Peer::request_blocks(self, &hashes).await })
     }
 }
 
@@ -403,14 +394,9 @@ impl fmt::Debug for Peer {
     }
 }
 
-struct PeerSetInner {
-    peers: HashMap<String, Arc<Peer>, RandomState>,
-    turns: u64,
-}
-
 /// Active peers currently participating in the sub-protocol (`protocol.peerSet`, C6 `RandomState`).
 pub struct PeerSet {
-    inner: RwLock<PeerSetInner>,
+    peers: RwLock<HashMap<String, Arc<Peer>, RandomState>>,
 }
 
 impl Default for PeerSet {
@@ -422,41 +408,32 @@ impl Default for PeerSet {
 impl PeerSet {
     pub fn new() -> Self {
         Self {
-            inner: RwLock::with_rank(
-                PeerSetInner {
-                    peers: HashMap::with_hasher(RandomState::new()),
-                    turns: 0,
-                },
-                lock_rank::L5,
-            ),
+            peers: RwLock::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
         }
     }
 
     pub fn register(&self, p: Arc<Peer>) -> Result<(), ProtocolError> {
-        let mut inner = self.inner.write();
-        if inner.peers.contains_key(&p.id) {
+        let mut peers = self.peers.write();
+        if peers.contains_key(&p.id) {
             return Err(ProtocolError::AlreadyRegistered);
         }
-        inner.turns += 1;
-        p.turn.store(inner.turns, Ordering::SeqCst);
-        inner.peers.insert(p.id.clone(), p);
+        peers.insert(p.id.clone(), p);
         Ok(())
     }
 
     pub fn unregister(&self, id: &str) -> Result<(), ProtocolError> {
-        let mut inner = self.inner.write();
-        if inner.peers.remove(id).is_none() {
+        if self.peers.write().remove(id).is_none() {
             return Err(ProtocolError::NotRegistered);
         }
         Ok(())
     }
 
     pub fn peer(&self, id: &str) -> Option<Arc<Peer>> {
-        self.inner.read().peers.get(id).cloned()
+        self.peers.read().get(id).cloned()
     }
 
     pub fn len(&self) -> usize {
-        self.inner.read().peers.len()
+        self.peers.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -465,9 +442,9 @@ impl PeerSet {
 
     pub fn peers_without_block(&self, hash: Hash) -> Vec<Arc<Peer>> {
         let mut list = {
-            let inner = self.inner.read();
-            let mut list = Vec::with_capacity(inner.peers.len());
-            for p in inner.peers.values() {
+            let peers = self.peers.read();
+            let mut list = Vec::with_capacity(peers.len());
+            for p in peers.values() {
                 if !p.knows_block(&hash) {
                     list.push(Arc::clone(p));
                 }
@@ -479,72 +456,17 @@ impl PeerSet {
         list
     }
 
-    pub fn peers_without_tx(&self, hash: Hash) -> Vec<Arc<Peer>> {
-        let inner = self.inner.read();
-        let mut list = Vec::with_capacity(inner.peers.len());
-        for p in inner.peers.values() {
-            if !p.knows_tx(&hash) {
-                list.push(Arc::clone(p));
-            }
-        }
-        list
+    pub fn all(&self) -> Vec<Arc<Peer>> {
+        self.peers.read().values().cloned().collect()
     }
+}
 
-    pub fn best_peer(&self) -> Option<Arc<Peer>> {
-        self.best_peer_where(|_| true)
-    }
-
-    pub fn best_peer_where<F>(&self, eligible: F) -> Option<Arc<Peer>>
-    where
-        F: Fn(&Peer) -> bool,
-    {
-        let inner = self.inner.read();
-        let mut best: Option<(&Arc<Peer>, u64, u64)> = None;
-        for p in inner.peers.values() {
-            if !eligible(p) {
-                continue;
-            }
-            let td = p.td();
-            let turn = p.turn.load(Ordering::SeqCst);
-            let better = match best {
-                None => true,
-                Some((_, best_td, best_turn)) => {
-                    best_td < td || (best_td == td && turn < best_turn)
-                }
-            };
-            if better {
-                best = Some((p, td, turn));
-            }
-        }
-        best.map(|(p, _, _)| Arc::clone(p))
-    }
-
-    pub fn mark_turn(&self, p: &Arc<Peer>) {
-        let mut inner = self.inner.write();
-        if let Some(cur) = inner.peers.get(&p.id) {
-            if Arc::ptr_eq(cur, p) {
-                inner.turns += 1;
-                p.turn.store(inner.turns, Ordering::SeqCst);
-            }
-        }
-    }
-
-    pub fn least_recently_served_where<F>(&self, eligible: F) -> Option<Arc<Peer>>
-    where
-        F: Fn(&Peer) -> bool,
-    {
-        let inner = self.inner.read();
-        let mut waiting: Option<(&Arc<Peer>, u64)> = None;
-        for p in inner.peers.values() {
-            if !eligible(p) {
-                continue;
-            }
-            let turn = p.turn.load(Ordering::SeqCst);
-            if waiting.is_none_or(|(_, wt)| turn < wt) {
-                waiting = Some((p, turn));
-            }
-        }
-        waiting.map(|(p, _)| Arc::clone(p))
+/// How many of `peers` peers get a new momentum in full; the others only hear of it
+/// (`MomentumBroadcastFanout`).
+pub(crate) fn broadcast_fanout(peers: usize) -> usize {
+    match peers.checked_sub(10) {
+        Some(more) => 10 + more.isqrt(),
+        None => peers,
     }
 }
 
