@@ -160,6 +160,11 @@ impl Chain {
         Arc::clone(&self.momentum_pool)
     }
 
+    /// Ends what the store does with its files in the background. The chain goes on without.
+    pub fn stop_merging(&self) {
+        self.momentum_pool.write_once().stop_merging();
+    }
+
     /// Returns the underlying coalesced [`ChainCache`].
     #[inline]
     #[must_use]
@@ -787,6 +792,9 @@ impl Chain {
     /// Unregisters `AccountPool`, marks `ChainCache` stopped, stops `VersionedStore`
     /// (`chain.Stop`), and ends every waiting admission. The chain is halted if the last momentums
     /// can't be written.
+    ///
+    /// It waits for whoever writes to the chain. What has to end before it may wait for the files
+    /// of the store to be merged, so a node begins its stop with [`Self::stop_merging`].
     pub fn stop(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "stopping ...");
         let listener: Arc<dyn MomentumEventListener> =

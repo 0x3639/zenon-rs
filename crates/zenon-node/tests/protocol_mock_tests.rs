@@ -747,6 +747,33 @@ fn test_insert_chain_momentum_bytes_replace_pool_copy_of_same_block() {
     f.z.stop_panic();
 }
 
+/// A sync brings millions of momentums. As in go-zenon-v1, none of them writes a line at the level
+/// info when it is imported.
+#[test]
+fn an_import_writes_nothing_per_momentum_to_the_info_log() {
+    const TOP: u64 = 80;
+    let source = new_mock_zenon();
+    let fork = build_fork(&source, 1, TOP, 1);
+    source.stop_panic();
+
+    let z = new_mock_zenon();
+    let (_, _, bridge) = new_side_chain_bridge(&z);
+    let ((_, err), logs) = SaveLogs::of(|| bridge.insert_chain(&fork));
+    assert!(err.is_none(), "insert_chain failed: {err:?}");
+    expect_frontier_at(&z.chain(), &fork[fork.len() - 1].momentum);
+
+    let info: Vec<_> = logs
+        .lines()
+        .filter(|l| !l.contains("level=debug"))
+        .collect();
+    assert_eq!(info, Vec::<&str>::new());
+    let debug = |msg: &str| logs.matches(&format!("msg=\"{msg}\"")).count();
+    assert_eq!(debug("inserting new momentum"), fork.len());
+    assert_eq!(debug("start inserting chain"), 1);
+    assert!(debug("computed producers") > 0, "{logs}");
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_rejects_empty_and_nil_input() {
     let z = new_mock_zenon();
@@ -1497,7 +1524,7 @@ fn under_dynamic_plasma_the_pool_is_no_reader_of_the_chain() {
     chain.rollback_to(&insert, older).unwrap();
     let index = chain.timestamp_index();
     index.truncate_to_id(below.previous());
-    index.push_with_hash(older, u64::MAX).unwrap();
+    index.push_with_hash(older, u32::MAX.into()).unwrap();
     let again = MomentumTransaction::new(
         removed[0].detailed.momentum.clone(),
         removed[0].changes.clone(),

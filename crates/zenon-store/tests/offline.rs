@@ -406,8 +406,10 @@ fn a_crash_leaves_a_chain_that_has_gone_back_or_has_not() {
 fn a_compacted_store_is_smaller_and_says_the_same() {
     let dir = ScratchDir::new("zenon_store_compact").unwrap();
     let (backend, mut store) = open(dir.path());
-    extend(&mut store, 1..=2000);
-    store.pop_nom_to(1990).unwrap();
+    // Otherwise the store may have done it already. The commits themselves leave a run of this size.
+    store.write_once().stop_merging();
+    extend(&mut store, 1..=2300);
+    store.pop_nom_to(2290).unwrap();
     store.pop_nom_to(300).unwrap();
     let expected = (
         chain(&store.frontier_view()),
@@ -437,7 +439,7 @@ fn a_compacted_store_is_smaller_and_says_the_same() {
     let view = store.frontier_view();
     assert!((chain(&view), chain_cache(&view)) == expected);
     assert_eq!(store.write_once_run_count(), 1);
-    // Two keys of each momentum that is left, and nothing of the 1,700 others.
+    // Two keys of each momentum that is left, and nothing of the 2,000 others.
     assert_eq!(store.write_once_manifest().runs[0].entry_count, 600);
     extend(&mut store, 301..=310);
     store.stop().unwrap();

@@ -24,13 +24,13 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
-use zenon_common::{zerror, zinfo, zwarn};
+use zenon_common::{zdebug, zerror, zinfo, zwarn};
 use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
     chain_cache_rb_key, entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView,
     HistoricalStepper, HistoricalView, MomentumCommitInput, Patch, PinnedStagedView, RollbackCache,
-    StateView, TableId, TableWrite, VersionedStore, FRONTIER_IDENTIFIER_KEY,
+    StateView, TableId, TableWrite, VersionedStore, WriteOnceStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use crate::account_pool::Stable;
@@ -123,6 +123,7 @@ impl MomentumStepper {
 /// Concrete persistent momentum-chain pool (`chain.momentumPool`).
 pub struct MomentumPool {
     store: Mutex<VersionedStore>,
+    write_once: Arc<WriteOnceStore>,
     frontier_view: Arc<AtomicView<FrontierView>>,
     staged_view: Arc<AtomicView<PinnedStagedView>>,
     rollback_cache: Arc<RollbackCache>,
@@ -171,12 +172,14 @@ impl MomentumPool {
         params: Arc<ProtocolParams>,
         chain_cache: Arc<ChainCache>,
     ) -> Arc<Self> {
+        let write_once = store.write_once();
         let frontier_view = store.shared_frontier_view();
         let staged_view = store.shared_staged_view();
         let rollback_cache = store.rollback_cache();
         let sporks = Arc::new(SporkIndex::new(Arc::clone(&params)));
         Arc::new(Self {
             store: Mutex::with_rank(store, lock_rank::L5),
+            write_once,
             frontier_view,
             staged_view,
             rollback_cache,
@@ -259,6 +262,14 @@ impl MomentumPool {
     #[must_use]
     pub fn frontier_view(&self) -> Arc<FrontierView> {
         self.frontier_view.load()
+    }
+
+    /// The part of the store that merges its files. It can be asked to stop that while others wait
+    /// for the store.
+    #[inline]
+    #[must_use]
+    pub fn write_once(&self) -> Arc<WriteOnceStore> {
+        Arc::clone(&self.write_once)
     }
 
     /// Returns the shared 256-shard [`zenon_store::HotStateCache`] used by Stage-3 prefetchers.
@@ -637,6 +648,8 @@ impl MomentumPool {
 
     /// Stops `ChainCache` and cleanly drains/closes the underlying [`VersionedStore`] (`L5`).
     pub fn stop(&self) -> Result<(), ChainError> {
+        // Whoever has the store may wait for a merge of its files.
+        self.write_once.stop_merging();
         self.chain_cache.stop();
         Ok(self.store.lock().stop()?)
     }
@@ -663,7 +676,7 @@ impl MomentumPool {
         let momentum = transaction.momentum;
         let nom_patch = transaction.changes.unwrap_or_default();
         let id = momentum.identifier();
-        zinfo!(
+        zdebug!(
             target: targets::CHAIN,
             submodule = "momentum-pool",
             identifier = ?id,
@@ -1524,6 +1537,25 @@ mod tests {
         aligned.unwrap();
         assert_eq!(logs, "");
         assert_eq!(pool.frontier_view().frontier(), test_hash_height(3));
+    }
+
+    /// Whoever has the store may wait for a merge of its files. A stop ends that merge before it
+    /// waits for the store.
+    #[test]
+    fn a_stop_ends_the_merge_that_the_holder_of_the_store_waits_for() {
+        let (_dir, pool) = open_pool("stop_beside_a_merge");
+        commit_chain(&pool, 3);
+        pool.drain().unwrap();
+        let write_once = pool.write_once();
+        write_once.hold_a_merge(0);
+        std::thread::scope(|scope| {
+            let store = pool.store.lock();
+            let stop = scope.spawn(|| pool.stop());
+            // It would never end by itself.
+            write_once.wait_for_the_merge();
+            drop(store);
+            stop.join().unwrap().unwrap();
+        });
     }
 
     /// A momentum off the canonical chain and a store that can't be opened are different answers

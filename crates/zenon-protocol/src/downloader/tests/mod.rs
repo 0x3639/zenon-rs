@@ -10,6 +10,7 @@ mod fork_test;
 mod readiness_test;
 mod session_test;
 mod stage_test;
+mod window_test;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

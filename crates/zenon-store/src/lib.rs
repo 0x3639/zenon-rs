@@ -42,8 +42,7 @@ pub use height_log::{
 };
 pub use historical::{DeltaMap, HistoricalStepper, HistoricalView, RollbackCache};
 pub use hot_cache::{
-    default_budget_for_ram, CacheLookup, CachedValue, HotCacheStats, HotStateCache,
-    DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,
+    CacheLookup, CachedValue, HotCacheStats, HotStateCache, DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,
 };
 pub use offline::{compact_store, UnchangedStore};
 pub use overlay::{
@@ -59,5 +58,5 @@ pub use write_once::{
     is_write_once_key, range_may_overlap_write_once, size_tier, PreparedWriteOnceCommit, RunMeta,
     WriteOnceManifest, WriteOnceRangeIter, WriteOnceSnapshot, WriteOnceStore, WO_MANIFEST_META_KEY,
     WRITE_ONCE_BLOOM_BITS_PER_KEY, WRITE_ONCE_BLOOM_K, WRITE_ONCE_DIR_NAME, WRITE_ONCE_FANOUT,
-    WRITE_ONCE_MAX_LEVEL, WRITE_ONCE_MAX_RUNS,
+    WRITE_ONCE_MAX_LEVEL, WRITE_ONCE_MAX_RUNS, WRITE_ONCE_USUAL_RUNS,
 };

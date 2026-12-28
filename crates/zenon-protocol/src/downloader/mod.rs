@@ -19,7 +19,7 @@ mod stage;
 mod tests;
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,16 +46,22 @@ use crate::quarantine::PeerQuarantine;
 pub const MAX_HASH_FETCH: usize = 512;
 /// Most momentums asked for in one `GetBlocksMsg`, and sent in reply (`MaxBlocksResponse`).
 pub const MAX_BLOCK_FETCH: usize = 128;
-/// Hash windows in flight at once.
-pub const HEADER_WINDOW_PIPELINES: usize = 4;
+/// Hash windows in flight at once, however long the origin takes.
+pub const MIN_HEADER_WINDOW_PIPELINES: usize = 4;
+/// Hash windows in flight at once while the origin answers within [`PROMPT_HASH_REPLY`].
+pub const HEADER_WINDOW_PIPELINES: usize = 16;
+/// A hash window that takes longer than this waits behind others, or behind momentums.
+const PROMPT_HASH_REPLY: Duration = Duration::from_secs(1);
 /// Most hashes a session queues.
 pub const MAX_QUEUED_HASHES: usize = 262_144;
+/// How far ahead of the import cursor hashes are asked for before momentums arrive.
+pub const MIN_HEADER_LOOKAHEAD: usize = 8_192;
 /// How far ahead of the import cursor hashes are asked for.
-pub const HEADER_LOOKAHEAD_CAP: usize = 8_192;
+pub const HEADER_LOOKAHEAD_CAP: usize = 65_536;
 /// Most momentums cached ahead of the importer. They take [`BLOCK_CACHE_MAX_BYTES`] at most.
-pub const BLOCK_CACHE_LIMIT: usize = 4_096;
+pub const BLOCK_CACHE_LIMIT: usize = 32_768;
 /// Cached momentums above which only the head of the line is fetched.
-pub const BLOCK_THROTTLE_THRESHOLD: usize = 2_048;
+pub const BLOCK_THROTTLE_THRESHOLD: usize = 16_384;
 /// Most momentums in one import.
 pub const MAX_BLOCK_PROCESS: usize = 256;
 /// Leading positions of the queue that are fetched whatever the cache holds.
@@ -70,6 +76,10 @@ const IMPORT_PIPELINE_DEPTH: usize = 2;
 pub const HASH_TTL: Duration = Duration::from_secs(5);
 /// Age at which a block request is sent to a second peer as well.
 pub const BLOCK_SOFT_TTL: Duration = Duration::from_secs(3);
+/// How far ahead of the importer a block request is late sooner.
+const SOON_SLOTS: u64 = 16_384;
+/// Of the block requests in flight one in so many may be a second one for the same momentums.
+const SECOND_REQUEST_SHARE: usize = 8;
 /// Age at which a block request is given up.
 pub const BLOCK_HARD_TTL: Duration = Duration::from_secs(9);
 /// A session without progress for this long ends.
@@ -186,6 +196,8 @@ struct BlockRequest {
     sent_at: Instant,
     /// Its missing hashes were offered to a second peer.
     hedged: bool,
+    /// It asks for some that were offered so.
+    second: bool,
 }
 
 /// What a session has queued, asked for and cached.
@@ -197,6 +209,9 @@ struct Window {
     order: BTreeMap<u64, Hash>,
     /// Exactly the hashes in `order`.
     queued: HashMap<Hash, u64>,
+    /// The heights in `order` that can be asked for: not cached, and not on their way unless they
+    /// are in `hedge`. Every change of these ends in [`Window::note`].
+    wanted: BTreeSet<u64>,
     /// Hashes handed to the importer.
     importing: HashSet<Hash>,
     /// Batches handed to the importer.
@@ -226,6 +241,8 @@ struct Session {
     /// An unverified origin that had nothing is not asked again before then.
     origin_retry_at: Option<Instant>,
     header_timeouts: usize,
+    /// Hash windows it may have in flight.
+    header_pipelines: usize,
     window: Window,
 }
 

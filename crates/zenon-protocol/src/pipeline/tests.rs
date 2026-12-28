@@ -18,7 +18,9 @@ use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction,
     BLOCK_TYPE_USER_SEND,
 };
-use zenon_store::{MomentumCommitInput, Patch, StoreConfig, VersionedStore};
+use zenon_store::{
+    is_write_once_key, CacheLookup, MomentumCommitInput, Patch, StoreConfig, VersionedStore,
+};
 use zenon_vm::verifier::VerifierError;
 use zenon_vm::VmError;
 
@@ -26,12 +28,11 @@ use crate::attribution::decided_by_hash;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::pipeline::{
-    classify_stage4b_mismatch, collect_prefetch_keys, prefetch_into_hot_cache,
-    preverify_momentum_cached, BodyAssemblyRing, ChangesHashKind, ChangesHashTask,
-    ChangesHashVerdict, DeferSyncSchedule, FetchedMomentum, PeerScoreTable, PipelineConfig,
-    PipelineControl, PrefetchPool, PreverifyPool, Stage4ItemOutcome, Stage4bBatchTracker,
-    VerifyingKeyCache, WindowedFetcherCoordinator, BODY_RING_SLOTS, HEADER_WINDOW_COUNT,
-    HEADER_WINDOW_SIZE,
+    classify_stage4b_mismatch, collect_prefetch_keys, prefetch, preverify_momentum_cached,
+    BodyAssemblyRing, ChangesHashKind, ChangesHashTask, ChangesHashVerdict, DeferSyncSchedule,
+    FetchedMomentum, PeerScoreTable, PipelineConfig, PipelineControl, PrefetchPool, PreverifyPool,
+    Stage4ItemOutcome, Stage4bBatchTracker, VerifyingKeyCache, WindowedFetcherCoordinator,
+    BODY_RING_SLOTS, HEADER_WINDOW_COUNT, HEADER_WINDOW_SIZE,
 };
 use crate::request_budget::{
     MAX_PACE_WAIT, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE,
@@ -502,7 +503,8 @@ fn stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence() {
     let dir = TempDirGuard::new("stage3");
     let mut store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).expect("open_mem");
     let m1 = make_signed_momentum(1, Hash::ZERO);
-    let ab = make_signed_user_block(1);
+    let mut ab = make_signed_user_block(1);
+    ab.from_block_hash = m1.hash;
     let dm = DetailedMomentum::new(m1.clone(), vec![ab]);
 
     let keys = collect_prefetch_keys(&dm);
@@ -527,8 +529,21 @@ fn stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence() {
     let hc = store.hot_cache();
     let snap1 = fv.load();
     let stale_tx_id = snap1.commit_tx_id();
-    let filled = prefetch_into_hot_cache(&snap1, &hc, &keys);
-    assert!(filled >= 1, "expected fresh snapshot prefetch fill");
+    // The mutable keys are in the cache after it, there or not, and the write-once keys are not.
+    let entries = hc.len();
+    prefetch(&snap1, &keys);
+    let stats = hc.stats();
+    let mutable = keys.iter().filter(|key| !is_write_once_key(key)).count();
+    assert!(mutable >= 3 && mutable < keys.len());
+    assert_eq!(hc.len(), entries + mutable - 1);
+    assert_eq!(
+        hc.get_for_tx(stale_tx_id, &keys[0]),
+        CacheLookup::Hit(Some(Arc::from(b"v1".as_slice())))
+    );
+    assert_eq!(hc.get_for_tx(stale_tx_id, &keys[1]), CacheLookup::Hit(None));
+    // What is there already is not put in again.
+    prefetch(&snap1, &keys);
+    assert_eq!(hc.stats().prefetch_accepted, stats.prefetch_accepted);
 
     // Advance store commit_tx_id to 2 and verify C1: stale `snap1` tx_id is REJECTED by
     // `HotStateCache::try_prefetch_fill`!
@@ -553,7 +568,7 @@ fn stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence() {
     );
 
     // PrefetchPool executes cleanly across a batch and shuts down deterministically.
-    let pool = PrefetchPool::spawn(2, fv, hc, 32);
+    let pool = PrefetchPool::spawn(2, fv, 32);
     pool.hint_momentum(&dm);
     pool.shutdown();
     let _ = store.stop();

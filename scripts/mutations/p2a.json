@@ -11,8 +11,8 @@
   {
     "name": "n32_cap_end_to_end",
     "file": "crates/zenon-store/src/write_once.rs",
-    "find": "        if merged_span.is_none() && groups.len() > WRITE_ONCE_MAX_RUNS {",
-    "replace": "        if false {",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if base.runs.len() + new >= taken\n",
     "package": "zenon-store",
     "lib": true,
     "test": "write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end"

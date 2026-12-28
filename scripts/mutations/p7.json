@@ -856,7 +856,7 @@
   {
     "name": "node_hot_cache_is_larger_than_the_shared_one",
     "file": "crates/zenon-node/src/node/config.rs",
-    "find": "            store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);\n",
+    "find": "        store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);\n",
     "replace": "",
     "package": "zenon-node",
     "lib": true,
@@ -1396,8 +1396,8 @@
   {
     "name": "node_hot_cache_is_capped_by_a_configured_shared_cache_only",
     "file": "crates/zenon-node/src/node/config.rs",
-    "find": "if self.shared_cache_bytes > 0 || self.hot_cache_bytes > 0 {",
-    "replace": "if self.shared_cache_bytes > 0 {",
+    "find": "store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);",
+    "replace": "if self.shared_cache_bytes > 0 {\n            store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);\n        }",
     "package": "zenon-node",
     "lib": true,
     "test": "node::config::tests::cache_sizes_reach_the_store"

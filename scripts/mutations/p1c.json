@@ -56,8 +56,8 @@
   {
     "name": "write_once_compaction_drops_tombstones_over_older_runs",
     "file": "crates/zenon-store/src/write_once.rs",
-    "find": "            let drop_tombstones = group.orig_end == total_work - 1;",
-    "replace": "            let drop_tombstones = true;",
+    "find": "merged, kept.is_empty(), |_| {",
+    "replace": "merged, true, |_| {",
     "package": "zenon-store",
     "lib": true,
     "test": "write_once::tests::multi_level_compaction_preserves_tombstones_over_older_runs_and_drops_at_bottom"
@@ -74,8 +74,8 @@
   {
     "name": "write_once_b1_max_runs_cap_disabled",
     "file": "crates/zenon-store/src/write_once.rs",
-    "find": "        if merged_span.is_none() && groups.len() > WRITE_ONCE_MAX_RUNS {",
-    "replace": "        if false {",
+    "find": "    if entry_counts.len() <= WRITE_ONCE_USUAL_RUNS {",
+    "replace": "    if !entry_counts.is_empty() {",
     "package": "zenon-store",
     "lib": true,
     "test": "write_once::tests::b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp"
@@ -84,7 +84,7 @@
     "name": "write_once_b2_drop_unlinks_prepared_run",
     "file": "crates/zenon-store/src/write_once.rs",
     "find": "            // B2: NEVER unlink prepared `.dat` files on drop/commit-error!\n            self.store_state.lock().pending_prepare = false;",
-    "replace": "            for r in &self.next_runs {\n                r.storage.mark_unlink_on_drop();\n            }\n            self.store_state.lock().pending_prepare = false;",
+    "replace": "            for r in &self.next_runs {\n                r.storage.set_unlink_on_drop(true);\n            }\n            self.store_state.lock().pending_prepare = false;",
     "package": "zenon-store",
     "lib": true,
     "test": "write_once::tests::b2_discard_and_drop_never_unlink_prepared_run_and_open_cleans_orphans"
@@ -92,8 +92,8 @@
   {
     "name": "write_once_n30_merge_forces_bloom_rescan",
     "file": "crates/zenon-store/src/write_once.rs",
-    "find": "                        bloom_capacity: Some(group.est_entries),",
-    "replace": "                        bloom_capacity: None,",
+    "find": "            bloom_capacity: Some(entries),",
+    "replace": "            bloom_capacity: None,",
     "package": "zenon-store",
     "lib": true,
     "test": "write_once::tests::multi_level_compaction_preserves_tombstones_over_older_runs_and_drops_at_bottom"
@@ -102,7 +102,7 @@
     "name": "batch_committer_b2_stage5_commit_then_error_unlinks_run",
     "file": "crates/zenon-store/src/write_once.rs",
     "find": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        drop(prepared);\n    }",
-    "replace": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        for r in &prepared.next_runs {\n            r.storage.mark_unlink_on_drop();\n        }\n        drop(prepared);\n    }",
+    "replace": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        for r in &prepared.next_runs {\n            r.storage.set_unlink_on_drop(true);\n        }\n        drop(prepared);\n    }",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::b2_commit_then_error_stage5_preserves_write_once_run_on_reopen"
@@ -111,7 +111,7 @@
     "name": "batch_committer_b2_pop_to_commit_then_error_unlinks_run",
     "file": "crates/zenon-store/src/write_once.rs",
     "find": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        drop(prepared);\n    }",
-    "replace": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        for r in &prepared.next_runs {\n            r.storage.mark_unlink_on_drop();\n        }\n        drop(prepared);\n    }",
+    "replace": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        for r in &prepared.next_runs {\n            r.storage.set_unlink_on_drop(true);\n        }\n        drop(prepared);\n    }",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::b2_commit_then_error_pop_to_preserves_write_once_run_on_reopen"

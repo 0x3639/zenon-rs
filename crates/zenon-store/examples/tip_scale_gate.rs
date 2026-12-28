@@ -9,11 +9,11 @@
 //! - Key-cardinality scaling ladder (`0`, `1M`, `10M`, full mainnet tip `40.42M` live `NomState`
 //!   keys partitioned strictly by [`is_write_once_key`]: `8.99M` mutable/contract keys in `redb` +
 //!   `31.43M` write-once keys in `WriteOnceStore` with 14-bit/key `k = 10` Bloom filters and
-//!   bounded universal size-tiered compaction capped at `WRITE_ONCE_MAX_RUNS = 12`)
-//! - Worst-case `MAX_RUNS = 12` preload layouts (`--wo-layout tiered12 | equal12 | equal4`):
+//!   universal size-tiered compaction to about `WRITE_ONCE_USUAL_RUNS = 12` runs: small ones in
+//!   the commits, large ones on a thread beside them)
+//! - 12-run preload layouts (`--wo-layout tiered12 | equal12 | equal4`):
 //!   - `tiered12`: realistic quiescent 12-run tip layout (`[1×T8, 2×T7, 3×T6, 3×T5, 2×T4, 1×T3]`
-//!     = `31.43M` keys; Commit #1 fires `MAX_RUNS = 12` hard-cap merge, Commit #2 fires full
-//!     3-level `T4 -> T5 -> T6 -> T7` cascade, remaining commits trigger repeated `T4 -> T5` merges)
+//!     = `31.43M` keys; the first commits set off merges up to `T7`, the others merge `T4 -> T5`)
 //!   - `equal12`: pessimistic `12 × 2.62M` equal cold `T7` runs (`31.43M` keys)
 //!   - `equal4`: `4 × 7.86M` equal cold `T7` runs (`31.43M` keys)
 //! - Mandatory real point-lookup workload via [`FrontierView::get`] across the `31.43M`-key
@@ -322,9 +322,8 @@ fn unbucket(u: usize, total: usize, buckets: usize) -> (usize, usize) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WoPreloadLayout {
-    /// Realistic quiescent `MAX_RUNS = 12` tiered layout (`[1×T8, 2×T7, 3×T6, 3×T5, 2×T4, 1×T3]`
-    /// oldest-to-newest): exercises both `MAX_RUNS = 12` hard-cap merge and 3-level `T4->T7`
-    /// cascade without collapsing the `T8` base run.
+    /// Realistic quiescent 12-run tiered layout (`[1×T8, 2×T7, 3×T6, 3×T5, 2×T4, 1×T3]`
+    /// oldest-to-newest): exercises the merge of more runs than usual and the `T4->T7` ones.
     Tiered12,
     /// Pessimistic `12` equal-sized cold `T7` runs (`~2.62M` keys each at tip).
     Equal12,

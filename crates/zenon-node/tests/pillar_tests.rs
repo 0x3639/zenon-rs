@@ -2,6 +2,7 @@
 //! producer's node, and a second one that has seen none of the blocks and imports each momentum.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
@@ -41,14 +42,18 @@ use zenon_nom::{
     AccountBlockTransaction, DetailedMomentum, Momentum, BLOCK_TYPE_CONTRACT_RECEIVE,
     BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
+use zenon_p2p::discover::NodeId;
+use zenon_p2p::{msg_pipe, Cap, DiscReason, Peer as P2pPeer, RemoteAddr};
 use zenon_pillar::content_selector::{worst_case_momentum_header_size, LIST_PREFIX_ALLOWANCE};
 use zenon_pillar::{new_pillar_with_supervisor, Manager, PillarManager};
 use zenon_pow::dp::MIN_RESOURCE_PRICE;
+use zenon_protocol::peer::Peer;
 use zenon_protocol::{
-    new_chain_bridge_with_clock, tokio_now, Broadcaster, BuildMomentum, ChainBridgeImpl,
-    ChainManager, InsertAccountBlock, SyncInfo, TxPool, MAX_DETAILED_MOMENTUM_WIRE_SIZE,
+    new_broadcaster, new_chain_bridge_with_clock, tokio_now, Broadcaster, BuildMomentum,
+    ChainBridgeImpl, ChainManager, InsertAccountBlock, ProtocolManager, SyncInfo, TxPool,
+    MAX_DETAILED_MOMENTUM_WIRE_SIZE, PROTOCOL_VERSIONS,
 };
-use zenon_store::Patch;
+use zenon_store::{Patch, WriteOnceStore};
 use zenon_testkit::WyRand;
 use zenon_vm::verifier::{new_verifier_with_params, MAINNET_CHAIN_IDENTIFIER};
 use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, VmExecError};
@@ -850,6 +855,11 @@ impl Pillar {
     }
 
     fn on(z: Arc<MockZenonImpl>) -> Self {
+        let broadcaster = z.broadcaster();
+        Self::with_broadcaster(z, broadcaster)
+    }
+
+    fn with_broadcaster(z: Arc<MockZenonImpl>, broadcaster: Arc<dyn Broadcaster>) -> Self {
         let consensus = Arc::new(WatchedConsensus {
             inner: z.consensus(),
             asked: AtomicUsize::new(0),
@@ -865,7 +875,7 @@ impl Pillar {
             z.params(),
         );
         let network = Arc::new(Network {
-            inner: z.broadcaster(),
+            inner: broadcaster,
             ready: AtomicBool::new(true),
             built: Mutex::new(None),
             on_create: Mutex::new(None),
@@ -1603,6 +1613,133 @@ fn a_momentum_in_the_chain_goes_out_at_any_time() {
     pillar.z.chain().register(Arc::new(listener));
     pillar.slot();
     assert_eq!(pillar.momentums(), [0]);
+}
+
+/// Another node as this one sees it.
+#[derive(Debug)]
+struct Neighbour;
+
+impl fmt::Display for Neighbour {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a neighbour")
+    }
+}
+
+impl P2pPeer for Neighbour {
+    fn id(&self) -> NodeId {
+        NodeId::default()
+    }
+    fn name(&self) -> String {
+        self.to_string()
+    }
+    fn caps(&self) -> Vec<Cap> {
+        Vec::new()
+    }
+    fn remote_addr(&self) -> RemoteAddr {
+        RemoteAddr::Custom {
+            network: "tcp".into(),
+            addr: "127.0.0.1:1".into(),
+        }
+    }
+    fn disconnect(&self, _reason: DiscReason) {}
+}
+
+/// Runs `f` on a thread of its own, for as long as something may take that does not wait for a
+/// merge.
+fn without_waiting<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|err| panic!("{what}: {err}"))
+}
+
+/// Ends the merges when it goes, so that a test that fails does not wait for them for ever.
+struct HeldMerges([Arc<WriteOnceStore>; 2]);
+
+impl Drop for HeldMerges {
+    fn drop(&mut self) {
+        for store in &self.0 {
+            store.stop_merging();
+        }
+    }
+}
+
+/// The store merges its files now and then, and on the main network that takes long. Meanwhile a
+/// pillar makes its momentums, which are stored before they go out, and other nodes import them,
+/// also in the place of a momentum that is being merged. Nor does a stop wait.
+#[test]
+fn a_merge_in_the_store_costs_no_slot() {
+    let node = Node::new(ProtocolParams::alphanet());
+    let z = Arc::clone(&node.z);
+    let protocol = Runtime::new().unwrap().block_on(async {
+        ProtocolManager::new_with_clock_and_fatal(
+            1,
+            1,
+            Arc::new(node.bridge),
+            tokio_now(),
+            Arc::new(|msg, err| panic!("the node stops: {msg}: {err:?}")),
+            None,
+        )
+    });
+    let version = u64::from(PROTOCOL_VERSIONS[0]);
+    let neighbour = Peer::new(version, 1, Arc::new(Neighbour), msg_pipe().0);
+    let neighbour = Arc::new(neighbour);
+    protocol.peers().register(Arc::clone(&neighbour)).unwrap();
+    let broadcaster = new_broadcaster(z.chain(), protocol);
+    let pillar = Arc::new(Pillar::with_broadcaster(z, Arc::new(broadcaster)));
+    let other = Arc::new(Node::new(ProtocolParams::alphanet()));
+
+    let slot = |what: &str| {
+        let before = frontier(&pillar.z);
+        let running = pillar.start_slot();
+        without_waiting(what, move || running.wait_blocking());
+        let made = frontier(&pillar.z);
+        assert_eq!(made.height, before.height + 1, "{what}");
+        assert!(neighbour.knows_block(&made.hash), "{what}");
+        let pool = pillar.z.chain().momentum_pool();
+        assert_eq!(pool.frontier_view().frontier(), made, "{what}");
+    };
+    let follow = |what: &str| {
+        let (other, source) = (Arc::clone(&other), Arc::clone(&pillar.z));
+        without_waiting(what, move || {
+            let replaces = other.follow(&source);
+            other.z.chain().drain_storage().unwrap();
+            replaces
+        })
+    };
+    send_with(&pillar.z, &g::USER1, 21_000);
+    for _ in 0..4 {
+        slot("before the merge");
+    }
+    follow("before the merge");
+    // One that no other node has.
+    send_with(&other.z, &g::USER2, 21_000);
+    produce(&other.z);
+    other.z.chain().drain_storage().unwrap();
+
+    let stores = [&pillar.z, &other.z].map(|z| z.chain().momentum_pool().write_once());
+    let stores = HeldMerges(stores);
+    for store in &stores.0 {
+        store.hold_a_merge(0);
+    }
+    slot("beside the merge");
+    send_with(&pillar.z, &g::USER3, 21_000);
+    slot("with a block");
+    assert!(follow("a rollback into the merge"));
+    slot("after that");
+    assert!(!follow("an import"));
+
+    stores.0[0].let_the_merge_go();
+    slot("with what was merged");
+    let pool = pillar.z.chain().momentum_pool();
+    for height in 1..=frontier(&pillar.z).height {
+        let id = id_at(&pillar.z, height).unwrap();
+        let store = pool.get_momentum_store(id).unwrap();
+        let by_hash = store.get_momentum_by_hash(id.hash).unwrap().unwrap();
+        assert_eq!(by_hash.identifier(), id);
+    }
+    // The merge in the other store has not ended.
+    without_waiting("a stop", move || other.z.stop_panic());
 }
 
 /// A slot that is late when it wants to build does not wait for an import to finish first.

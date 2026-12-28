@@ -295,7 +295,7 @@
 | N36 | Phase 1a/1c | `zenon-store` | `crates/zenon-store/tests/sigkill_chaos.rs` | `integration_test` | 4 | 703 | Real OS `SIGKILL` (`kill -9`) 6-round mid-flush crash-recovery chaos across all 8 `WriteOnceStore` prefixes + reverse range & `HistoricalView` parity + canonical `<dir>/state.db`, `<dir>/history/` & `<dir>/write_once/` layout + Step-A->Step-B `HeightLog` tail reconciliation, orphan `run_*.dat`/`run_*.tmp` cleanup on reopen & post-crash `pop_to` (Phase 6: relaxed load-sensitive `last_durable_h >= 6` -> `>= 3` with `pop_delta = (last_durable_h / 3).clamp(1, 20)` per P5 Note #2) |
 | N37 | Phase 1a | `zenon-store` | `crates/zenon-store/tests/bend_storage_overlay.rs` | `integration_test` | 4 | 1196 | Layer-local live Bend 2.0.40 `storage_overlay/trace.bend` differential parity (`FlatOverlay`, `VersionedStore`, 256-shard `HotStateCache`, `RedbEngine` `ChainCache` `[0x01]` shadow & prune) |
 | N38 | Phase 1b/2a | `zenon-common` | `crates/zenon-common/src/storage.rs` | `inline_cfg_test` | 5 | 282 | Zero-`fjall` `KvRead`/`KvWrite`/`KvError`/`MemKv`/`prefix_end` traits, blanket impls, N15 `PrefixedKv<K>` (`SubKv` replacement) isolation & bidirectional `iter_prefix` (`prefixed_kv_isolation_and_bidirectional_iter`) & `zenon-testkit` shrinking model-equivalence prop |
-| N39 | Phase 1c/2a | `zenon-store` | `crates/zenon-store/src/write_once.rs` | `inline_cfg_test` | 14 | 1041 | Real crash-safe, reorg-safe `WriteOnceStore` (8-prefix classification + sound O(1) range-overlap prop, `ZNWORUN1`/`ZNWOFTR1` 4 KiB CRC-32C sorted runs, 14-bit/key `k=10` Bloom filters with single-pass zero-rescan merge construction N30, universal size-tiered compaction with hard `WRITE_ONCE_MAX_RUNS=12` cap, `b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp` [10k in-mem + 600 on-disk single-key flushes] & N32 `n32_prepare_commit_binds_max_runs_cap_end_to_end`, tombstone preservation over older runs, B2 `b2_discard_and_drop_never_unlink_prepared_run_and_open_cleans_orphans` with monotonic `next_run_id`, pinned snapshots across compaction, streaming `bulk_preload_sorted_run`, bit-rot detection across header/index/bloom/footer/data-block, bidirectional K-way merge model prop & N27 multi-block `prop_write_once_multiblock_bidirectional_range_matches_model`) |
+| N39 | Phase 1c/2a | `zenon-store` | `crates/zenon-store/src/write_once.rs` | `inline_cfg_test` | 14 | 1041 | Real crash-safe, reorg-safe `WriteOnceStore` (8-prefix classification + sound O(1) range-overlap prop, `ZNWORUN1`/`ZNWOFTR1` 4 KiB CRC-32C sorted runs, 14-bit/key `k=10` Bloom filters with single-pass zero-rescan merge construction N30, universal size-tiered compaction with hard `WRITE_ONCE_MAX_RUNS=12` cap [since 40.7: 12 usual, 32 at most], `b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp` [10k in-mem + 600 on-disk single-key flushes] & N32 `n32_prepare_commit_binds_max_runs_cap_end_to_end`, tombstone preservation over older runs, B2 `b2_discard_and_drop_never_unlink_prepared_run_and_open_cleans_orphans` with monotonic `next_run_id`, pinned snapshots across compaction, streaming `bulk_preload_sorted_run`, bit-rot detection across header/index/bloom/footer/data-block, bidirectional K-way merge model prop & N27 multi-block `prop_write_once_multiblock_bidirectional_range_matches_model`) |
 | N40 | Phase 1c | `zenon-store` | `crates/zenon-store/src/engine/redb_engine.rs` | `inline_cfg_test` | 1 | 56 | N24 `storage_database_closed_maps_to_store_closed`: verifies `redb::StorageError::DatabaseClosed` & live `RedbSnapshot` queried after `RedbEngine` drop map to non-fatal `StoreError::Closed` (`get` + `range`) |
 | N41 | Phase 2a | `zenon-pow` | `crates/zenon-pow/tests/bend_plasma_dp.rs` | `integration_test` | 5 | 203 | Layer-local differential parity against `test/bend/plasma/LAWS.bend` (`Pow.*` threshold/target monotonicity & PR #346 unsigned/legacy wraparound, `Dp.*` Euclidean `next_resource_price` floor step-down & price validity) |
 | N42 | Phase 2b | `zenon-chain` | `crates/zenon-chain/src/indexes/mod.rs` | `inline_cfg_test` | 0 | 43 | `#[cfg(test)]` shared helpers for O(1) index test suites |
@@ -2961,3 +2961,235 @@ No test outside `zenon-store` gets at the lock of the staged state. So in a copy
 In a copy of the repository, each of the 59 tasks that a node of a small devnet starts was made to panic in turn, in the real program, with the legacy P2P or the new one. Each time it ended with 2 and named that panic, and the next start went on with the chain.
 
 The same goes for a panic in the check of an account-block (one that a peer sends, or one of a momentum), in the check and the application of a momentum, in a momentum that the pillar makes, and in the genesis momentum. With a panic inside the VM the node goes on: it leaves that momentum alone, and quarantines the peer.
+
+## 40. A Faster First Sync With Less Memory (`fix/sync-speed-and-memory`)
+
+### 40.1 A Sync Does Not Fill The Log
+
+At the level info the node wrote a line for each momentum that it imported, one for each batch and election, and one for each request to a peer. In a sync that is 210 bytes per momentum, about 3 GB for the main network. go-zenon-v1 writes none of them, at no level. They are debug lines now. Still at the level info, without a counterpart there: "momentum inserted", for each momentum once the node is in sync and for every 50th before, and what the contracts say about pillars and donations.
+
+| Test | Change |
+|---|---|
+| `zenon-node` `tests/protocol_mock_tests.rs` `an_import_writes_nothing_per_momentum_to_the_info_log` | New, failed before |
+| `zenon-chain` `chain_cache::tests::chain_cache_verify_aligned_and_update_logs_210_heights` | Its 210 lines have the level debug |
+
+Mutations: `sync_speed.json` is new. Its first entry is `sync_logs_each_momentum_as_info`.
+
+### 40.2 The Delegations Of Two Epochs, Not Of Seven
+
+The election manager kept the delegations with all backers at the last 2,016 proof momentums, each as a hash map of 512-bit amounts for each pillar. With 100 pillars and 10,000 delegators that is 1.42 MB for one, 2.9 GB in all. go-zenon-v1 keeps the averages of four finished epochs, as we do, and nothing per tick: it walks down the chain for each epoch.
+
+Who asks for them is the election of the tick, once, and the update of the rewards about an hour after an epoch has ended, for the 288 ticks of that epoch. So 576 are kept (two epochs, for an update that comes up to a day late). A pillar has a sorted list of its backers with 256-bit balances, and shares it with the entry made before if nothing has changed for it (`ProofDelegations`). An epoch that is no longer in memory comes out of one walk, as before, and is the same.
+
+Measured with 100 pillars and 20 changes of a balance per tick:
+
+| Delegators | One entry before | One entry now | All before | All now | Adding up an epoch |
+|---|---|---|---|---|---|
+| 10,000 | 1.42 MB | 124 KB | 2.9 GB | 71 MB | 67 ms, now 15 ms |
+| 3,400 | 589 KB | 54 KB | 1.2 GB | 31 MB | 25 ms, now 7 ms |
+
+| Test | Change |
+|---|---|
+| `zenon-consensus` `proof_delegations::tests::prop_kept_delegations_are_those_that_came` | New. Against the details that came in, and `PillarDelegationDetail::merge` |
+| `zenon-consensus` `tests/consensus_integration.rs` `the_delegations_of_the_last_two_epochs_are_kept` | New. An epoch out of memory, partly out of a walk and all out of a walk is the same |
+| `zenon-consensus` `election::tests::delegations_are_kept_for_an_election_that_was_stored_before` | Reads the new cache |
+| `zenon-consensus` `proof_delegations::tests::balances_that_do_not_fit_are_an_error` | New. A balance that no store can hold is an error, not a panic |
+
+Mutations: six new ones in `sync_speed.json`.
+
+### 40.3 Four Bytes Per Momentum In The Timestamp Index
+
+The index of the timestamps holds the whole chain in memory, as in go-zenon-v1, with eight bytes for each momentum there and here: 114 MiB at height 14.9 million. A page of 65,536 momentums has its first timestamp now and the seconds since then in 32 bits, so it is 57 MiB. A page that spans more than 136 years is refused; the timestamps of a chain rise and end with the present, so there is none.
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `indexes::time_index::tests::a_momentum_takes_four_bytes` | New |
+| Those that give the index a later time for a momentum than it has: `zenon-protocol` `chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain`, `insert_chain_calls_fatal_when_side_chain_restore_fails`, `insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain`, `insert_chain_writes_nothing_after_canonical_state_uncertain`, `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain`; `zenon-node` `tests/protocol_mock_tests.rs` `under_dynamic_plasma_the_pool_is_no_reader_of_the_chain` | It is in 2106, was the largest number of 64 bits |
+
+Mutations: `time_index_pages_count_from_1970` and `time_index_cuts_off_gaps_it_cannot_hold` in `sync_speed.json`.
+
+### 40.4 A Longer Download Window
+
+These values differ from go-zenon-v1 on purpose. Nothing on the wire does, and no peer is asked for more at once than before: four requests of 128 momentums at most.
+
+| | go-zenon-v1 | Here |
+|---|---|---|
+| Momentums cached ahead of the importer | 4,096 | 32,768 |
+| Cached momentums above which only the first 512 positions are fetched | 2,048 | 16,384 |
+| Hashes queued ahead of the importer | 8,192 | 8,192, and up to 65,536 as momentums arrive |
+| Hash windows in flight at the origin | 4 | 4, and up to 16 while it answers within a second |
+| Memory for cached momentums | 64 MiB | 64 MiB |
+
+The reason: one peer that hangs stops a window of 4,096 momentums within half a second, and it took three seconds until another peer was asked. On the main network (2026-12-28, sixteen peers) a node with the values on the left had 92,000 momentums after a minute, and with those on the right 296,000. The whole chain took 1,756 s, 8,493 momentums a second; go-zenon-v1 needed 3,813 s on the same machine and network.
+
+What a longer window needs besides:
+
+- **A second request for the same momentums.** It went out after 3 s. It goes out now as soon as a peer that is not slow would have answered (four times the fastest peer, 400 ms at least), for the next 16,384 positions, and later than after 3 s when even the fastest peer needs more than 1.5 s. One request in eight may be a second one, so that a slow line does not get everything twice. The slow peer is left out of the second request, so there is none unless another peer has a head that is high enough and is neither passed over nor quarantined, and it holds nothing besides what the slow peer has. What was imported in the meantime is not in it. An origin that has not proved itself yet is the only peer that is asked, so there is no second request then; go-zenon-v1 sends it to the origin again.
+- **Room for what is in flight.** The bytes of the cache are given out when a momentum is asked for, not when it is there: as many as the last ones took on average, or what it takes when it was turned away before. So a momentum is not fetched, dropped for want of room and fetched again. The next momentum to import is always asked for.
+- **No walk over the queue.** A session keeps the heights that can be asked for (`Window::wanted`), and the cache keeps its heights in order. A turn with 65,536 queued and 16,256 cached costs 10 µs; it was 620 µs with the walk.
+
+What a session costs its origin: 16 windows of 513 look-ups and 4 requests of 129 are 8,724 at most, about one second at the 8,192 a second that go-zenon-v1 lets a peer have, far from its longest wait of 4 s and further from its limit of debt. Every hash comes from the origin, so one go-zenon-v1 node as the origin allows about 8,000 momentums a second. An origin that lists invented hashes makes a session hold 8,192 of them and twice what is in flight, before 8,192. Until it proved the start of its list it is asked for one window, as before. How long a node counts as syncing depends on none of this.
+
+Simulated in real time, with an importer of 12,000 a second and momentums of 600 bytes on the wire. Momentums a second, and how many were asked for per momentum imported:
+
+| Peers | Before | Now |
+|---|---|---|
+| 16, 60 to 300 ms away, 8 with 1.5 MB/s, 5 with 400 KB/s, 3 with 60 KB/s, each hangs for 3 to 8 s now and then | 3,400 to 7,500 | 7,300 to 9,700, 1.10 |
+| The same, four of them die | 750 to 2,800 | 7,100 to 9,600, 1.10 |
+| 16, 500 to 800 ms away | 2,600 to 3,400 | 5,900 to 7,400, 1.06 |
+| One with 400 KB/s | 601 to 633, 1.02 | 595 to 633, 1.02 |
+| One with 100 KB/s | 134 to 153, 1.09 | 128 to 160, 1.09 |
+| 16 behind one line of 300 KB/s | 256 to 339, 1.62 | 409 to 473, 1.19 |
+| Two that send 100 momentums a second each | 137, 1.43 | 166, 1.19 |
+
+| Test | Change |
+|---|---|
+| `zenon-protocol` `downloader::tests::window_test`, nine tests | New: when a request is late, the bound on second ones, room for what is in flight, the hash windows, an origin with the budget of go-zenon-v1, slow lines, a full window behind a silent peer, invented hashes |
+| `window_test::imported_momentums_are_not_offered`, `imported_momentums_are_not_asked_for_again`, `nothing_is_offered_to_nobody`, `second_request_holds_only_what_is_offered` | New after the review, failed before |
+| `window_test::late_request_of_the_origin_goes_to_another_peer`, `late_empty_reply_does_not_ask_the_origin_again` | New after the second review, failed before: the second request for what the origin was slow with went to the origin again, or to nobody, when the momentums behind it could only come from there |
+| `window_test::nothing_is_offered_before_the_origin_has_proved_itself` | New after the third review, failed before. The other tests of late requests have an origin that has proved itself |
+| `downloader::tests::cache_test::cache_without_room_asks_for_nothing` | New |
+| `cache_test::head_of_line_request_ends_with_the_head_of_the_line` | The cache is full by count, 16,384 behind the head of the line; when it is full by bytes nothing is asked for now, see the new test |
+| `cache_test::deferred_momentum_is_requested_once_it_is_next` | The two behind a momentum that has no room are not asked for either: they would have to give way to it |
+| `cache_test::count_limit_evicts_the_highest_first` | Same checks; sorts the heights after the cache is full, not after each of 32,768 |
+| `cache_test::bytes_stay_exact` and all with its `check` | Also compare the ordered heights of the cache and `wanted` with what they are taken from. Nothing but queued hashes is on its way, on offer or to be asked of the origin, and what is on offer is on its way from the slow peer. Nothing is to be asked of the origin while it is on its way |
+| `session_test::slow_request_is_hedged_with_another_peer` | Between 400 ms and 3 s, was 3 s to 9 s |
+
+Mutations: 23 new ones in `sync_speed.json`, `downloader_*`.
+
+### 40.5 A State Cache That Keeps To Its Budget
+
+`HotStateCache` had a budget of 512 MiB, counted 64 bytes for an entry besides key and value, and took 850 MB. Its default is 32 MiB now and the one of the page cache of `redb` 160 MiB (was 256), both as in go-zenon-v1 (`DefaultNodeHotCacheBytes`, `DefaultNodeSharedCacheBytes`), on every host: `StoreConfig::for_system_ram` is gone.
+
+- **The budget covers everything.** A shard allocates its slots at once (`LruMap::with_all_slots`), with an index that never grows, and the rest of its budget is for keys and values with what the allocator adds. There are 16.7 million slots at most, so the largest `HotCacheBytes` does no harm.
+- **It holds only what `redb` holds.** Every momentum of a flush went into it as well, and write-once keys that the prefetch had read. Both are read from their files, which the operating system caches.
+- **A read that misses fills it.** Before, only what was written got in, or what the prefetch guessed. What is read for every momentum and never written was never in after a restart. The prefetch needs no rule of its own now: it reads.
+
+Measured with the real momentums from 13,000,000 to 13,300,000, imported from a file into a copy of a store that no page cache knew (Apple M-series, no network, no flush to the disk):
+
+| State cache | Page cache | Momentums a second | CPU time | Most memory of the process |
+|---|---|---|---|---|
+| 512 MiB, before | 256 MiB | 5,293 | 111 s | 1,537 MiB |
+| 512 MiB | 256 MiB | 8,226 | 92 s | 1,022 MiB |
+| 128 MiB | 256 MiB | 8,065 | 92 s | 871 MiB |
+| 16 MiB | 256 MiB | 8,101 | 86 s | 752 MiB |
+| none | 256 MiB | 7,843 | 87 s | 728 MiB |
+| 32 MiB | 256 MiB | 7,592 | 88 s | 765 MiB |
+| 32 MiB | 160 MiB | 7,418 | 90 s | 586 MiB |
+| 32 MiB | 128 MiB | 7,343 | 91 s | 523 MiB |
+| 32 MiB | 64 MiB | 7,045 | 93 s | 465 MiB |
+
+A node at the tip, with eight threads that read 477,000 state keys without a break, the frequent ones far more often than others: 7.6 to 9.5 µs for a read with 32 and 160 MiB, 6.7 to 7.5 µs with 512 and 256 MiB. An RPC call takes many times that.
+
+| Test | Change |
+|---|---|
+| `zenon-common` `lru::tests::all_slots_are_allocated_at_once` | New |
+| `zenon-store` `hot_cache::tests::budget_covers_slots_and_payload`, `slots_have_a_limit` | New |
+| `hot_cache::tests::oversize_commit_evicts_stale_resident_entry`, `budget_eviction_and_zero_capacity_mode`, `prop_c1_hot_cache_matches_reference_model` | Budgets that have room for slots; compare what the cache says it takes with what it holds, after every step |
+| `batch_committer::tests::a_view_caches_what_it_reads` | New |
+| `batch_committer::tests::momentums_are_read_past_the_hot_cache_also_over_a_pop_to` | Was `hot_cache_serves_committed_momentums_and_invalidates_on_pop_to`. The same reads over the rollback have the same answers, and neither a momentum nor a write-once key is in the cache |
+| `batch_committer::tests::locked_tip_scale_default_store_and_flush_config` | The new defaults |
+| `zenon-protocol` `pipeline::tests::stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence` | Looks into the cache instead of counting fills: the mutable keys are in it, the write-once keys are not, and what is there is not put in again |
+| `zenon-node` `node::config::tests::cache_sizes_reach_the_store` | The defaults are those of the store |
+
+Mutations: eleven new ones in `sync_speed.json`; `node_hot_cache_is_capped_by_a_configured_shared_cache_only` and `node_hot_cache_is_larger_than_the_shared_one` follow the code.
+
+### 40.6 A Merge Of Write-Once Files That Does Not Repeat Itself
+
+`WriteOnceStore` merges four neighbours of about the same size, or two small ones, and had twelve files at most (40.7 changes that). When there were thirteen and no such neighbours, it merged the two neighbours with the fewest entries together. After some millions of momentums those are the new batch and the newest file, each time, so every batch wrote the newest file again. In a replay of the main network that was 155 to 200 MB for each batch above height 12.4 million, and the import waited for it: 700 to 4,400 momentums a second there. A node at the tip has a batch for each momentum. The one of the full sync on 2026-12-28 had 13 MB in its newest file, which is more than 100 GB of writes a day.
+
+It merges the neighbours now, any number of them, of which the largest part moves out of smaller files. The files keep their format, and a store that is stuck like this gets out of it with the first merge.
+
+The same 154,000 momentums, from the same store at height 13,066,113 with twelve such files:
+
+| | Before | Now |
+|---|---|---|
+| Time | 121 s | 40 s, 20 of them for the first merge |
+| CPU time | 134 s | 87 s |
+| Written to the disk | 9,494 MiB | 1,810 MiB |
+| Most memory of the process | 771 MiB | 506 MiB |
+
+By plan only, entries written for one that comes in:
+
+| | Before | Now |
+|---|---|---|
+| As many as the main network has, in batches of 500 to 11,499 | 16 | 6 |
+| 5,000,000 more in batches of 5,000, from the files at height 12.7 million | 43 | 13 |
+| One day at the tip, 5 entries for each momentum | 40,943 | 223 |
+| 30 days at the tip | not measured | 47 |
+
+The whole main network up to height 14,915,724, imported from a file with everything of this section, without a network and without flushes to the disk. Before is the old rule with the rest as it is now. The computer had other work as well, so differences below 8 million mean nothing.
+
+| Heights, millions | Before | Now |
+|---|---|---|
+| 8 to 10 | 9,500 momentums a second | 12,600 |
+| 10 to 11 | 5,800 | 12,400 |
+| 11 to 12 | 4,500 | 7,900 |
+| 12 to 13 | 2,600 | 11,600 |
+| 13 to 14 | 1,500 | 12,500 |
+| 14 to the tip | not run | 11,000 |
+
+That took 1,459 s. At the tip 547 MiB were in use; the most was a footprint of 909 MiB and an RSS of 1,118 MiB, in which macOS counts freed pages. In Linux with glibc and four cores it took 1,745 s, with an RSS of 929 MiB at most, during the merge of nearly all files at height 12 million, and 760 MiB at the tip.
+
+| Test | Change |
+|---|---|
+| `zenon-store` `write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time` | New, failed before. See 40.7 |
+| `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Same checks; its comment says what is merged now |
+
+Mutations: `write_once_cap_merges_the_smallest_neighbours` (the old rule) and `write_once_cap_merges_two_runs_only` in `sync_speed.json`.
+
+### 40.7 Large Write-Once Files Are Merged Beside The Commits
+
+A commit merged whatever was due, however large. Until it ended, the next momentum waited with the locks of the chain held: a merge of nearly all files (3.4 GB) took 25 s, and a pillar whose slot began then missed it. Imports, transactions from the RPC, a rollback and a stop waited as well. `dev` has the same construction, four neighbours of about the same size are merged in the commit there too, however large. By plan it does not get that far at the tip: it writes its newest large file again with each commit, 180 to 260 GB a day.
+
+Now a commit merges what it brings with small files only, 8 MiB of them at most. The thread `zenon-store-merger` does the rest, one merge at a time. Commits put new files in front of those that are being merged, so their place stays, and the next commit puts the new file there, in the same manifest as its own changes and in the same transaction of the database.
+
+- **A rollback** is a commit like any other: it puts deletions in front. A merge under way goes on, and what it finds deleted in its own files it drops only if there is no older file.
+- **A stop** ends the merge, which looks every 4,096 entries whether it should go on, those that it leaves out included. The pillar tells it first, before it waits for its slot.
+- **A crash** leaves the files of the last manifest. What a merge has left goes away when the store opens, as before.
+- **A merge that fails**, for want of space for example, costs the chain nothing: its file is deleted, one warning is logged, and the next try comes after a minute, then after two, up to a day. While the last space is taken, for the part of a second until the file is deleted, a commit can fail for want of space too, and that stops the node as always.
+- **The limit** is 32 files. A commit that would leave more waits for a merge, and does it itself if there is none; then a failure of the merge is one of the commit. By plan this does not happen in a sync (19 files at most), nor in a year at the tip with merges a hundred times slower than measured (17 at most).
+- **The old files** are deleted by that thread, once nobody reads them. That takes 30 to 120 ms for 3 GB.
+- **An older version** opens a store with more than 12 files and loses nothing: checked with `dev` (8f2e27f8) and 20 files, reads, a commit, a rollback and back to this version. Its first commit merges them.
+
+| Written at the tip by plan, 43,200 entries or 4.4 MB a day | In the commit | In all |
+|---|---|---|
+| `dev` | 13 to 20 MB each | 180 to 260 GB a day |
+| 40.6, everything in the commit | up to 3.3 GB | 0.21 GB a day in the first 30 days |
+| Now | 8 MiB and what it brings | 0.21 GB a day in the first 30 days, 0.09 over a year |
+
+Which neighbours get merged is decided as in 40.6. Narrower choices write as much or more: two neighbours only 0.14 GB a day over a year, and from ten files on instead of twelve also more.
+
+Measured on the Mac of 40.6, with the chain of the main network:
+
+| | 40.6 | Now |
+|---|---|---|
+| A commit that merges as much as it may (8 MiB), with 26,000 entries of its own | up to 25 s, whatever was due | up to 61 ms |
+| At the tip, one momentum at a time, each stored before the next: the wait for the store | 20 ms, or the whole merge | 20 ms, 57 at most in 5,100 beside a merge of 32 million entries, 52 without one |
+| The same, `stage_momentum` with the import | | 0.1 ms, 15 at most |
+| A stop in the middle of that merge, with 1.8 GB written | the whole merge | 29 ms |
+| The whole chain from a file, macOS | 1,459 s, 21 of them without a momentum at height 11.78 million | 1,344 s, 8,960 momentums in the slowest ten seconds |
+| Its memory: most footprint, most RSS | 909 and 1,118 MiB | 756 and 1,207 MiB, 550 of them freed pages |
+| The whole chain in Linux with four cores | 1,745 s, 929 MiB RSS at most | 1,836 s, 792 MiB |
+
+The merge of 32 million entries takes 21 s, and 55 s while commits sync the disk all the time. When something else wrote much to the same disk, a virtual machine with a sync of its own, single commits took up to 1.7 s, 0.7 and 0.5 s in other runs. All imports ran beside other work, so 100 s more or less mean nothing.
+
+Reads with more files, 3.2 million entries in all: an entry that is there takes 9.5 µs with 12 files and 10.0 µs with 32, one that is not there 0.5 and 1.3 µs, the first entry of a range 137 and 358 µs. At the tip there are about ten on average.
+
+A merge makes the index of its file with the right size at once. It grew by copies before, and on macOS the memory of those stayed with the process as freed pages.
+
+What else a commit does was looked at for work that grows with the store. `HeightLog` appends to its last segment and to the index of the heights, and the cache of the chain removes one height for each that it gets. The database writes the pages on the way to the changed rows, so it grows with the depth of its tree only; with 6.3 GB at the tip a whole commit takes the 20 ms above. What does grow with the chain is a start: it reads all of `history` for the timestamps, 40 to 60 s with a cold cache.
+
+| Test | Change |
+|---|---|
+| `zenon-store` `write_once::merge_test`, 18 tests | New: commits, crashes, failures, stops and the limit with a merge under way that is held, random ones against a plain map, and the plans above with the real functions |
+| `batch_committer::tests::a_merge_holds_nobody_up` | New: import, drain, rollback and stop of the whole store with a merge that is held |
+| `zenon-node` `tests/pillar_tests.rs` `a_merge_in_the_store_costs_no_slot` | New: the momentum is made, stored and sent in its slot, another node imports it, also in the place of one that is being merged, and stops |
+| `zenon-node` `zenon::zenon::tests::a_stop_ends_the_merges_of_the_store_first` | New |
+| `zenon-chain` `momentum_pool::tests::a_stop_ends_the_merge_that_the_holder_of_the_store_waits_for` | New, failed before |
+| `write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time`, `write_amplification` (40.6) | Gone. `merge_test::at_the_tip_no_commit_waits` and `a_sync_does_not_write_its_entries_too_often` check the same, with merges that take time |
+| `write_once::tests::b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp`, `batch_committer::tests::b1_versioned_store_600_single_flushes_enforces_max_runs_cap` | At most 12 files, as before; the constant for that is `WRITE_ONCE_USUAL_RUNS` now |
+| `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Fills the store with 32 files, which is the limit now |
+| `tests/offline.rs` `a_compacted_store_is_smaller_and_says_the_same` | 2,300 momentums instead of 2,000, and the store merges nothing beside: otherwise it had done already what the test wants to see |
+
+Mutations: 25 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.
