@@ -4,7 +4,7 @@ import ../plasma/arith.bend as A
 import ./sync_reorg.bend as M
 import ./LAWS.bend as L
 
-# Machine-checked proofs of all 19 laws in test/bend/sync_reorg/LAWS.bend.
+# Machine-checked proofs of all 20 laws in test/bend/sync_reorg/LAWS.bend.
 # ZERO @unsafe, ZERO ?TODO.
 
 # =============================================================================
@@ -160,6 +160,8 @@ def disp_eq_refl(+d: M.Disposition) -> {L.disp_eq(d, d) == True{} : Bool}:
       {==}
     case M.DispPoisoning{}:
       {==}
+    case M.DispQuarantineOnly{}:
+      {==}
     case M.DispUncommittedBody{}:
       {==}
     case M.DispNoPenalty{}:
@@ -272,7 +274,7 @@ def stage4b_resolve_cons_post_none_gen(
         case True{} True{} _:
           ih
 
-def stage4b_post_prod_case(+idx: Nat, +ab_ok: Bool, +mom_ok: Bool, +clen: Nat) -> {L.outcome_eq(M.Stage4b.drain_jobs.step(M.Stage4b.check_ch(clen, ab_ok, mom_ok), idx, M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}}), M.Stage4.serial_go.step(M.Stage4b.check_ch(clen, ab_ok, mom_ok), idx, M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}})) == True{} : Bool}:
+def stage4b_post_prod_case(+idx: Nat, +ab_ok: Bool, +mom_ok: Bool, +clen: Nat) -> {L.outcome_eq(M.Stage4b.drain_jobs.step(M.Stage4b.check_ch(clen, ab_ok, mom_ok), idx, M.BatchOutcome{idx, idx, True{}, idx, M.DispQuarantineOnly{}}), M.Stage4.serial_go.step(M.Stage4b.check_ch(clen, ab_ok, mom_ok), idx, M.BatchOutcome{idx, idx, True{}, idx, M.DispQuarantineOnly{}})) == True{} : Bool}:
   match ab_ok mom_ok clen:
     case False{} _ _:
       outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispUncommittedBody{}})
@@ -281,9 +283,9 @@ def stage4b_post_prod_case(+idx: Nat, +ab_ok: Bool, +mom_ok: Bool, +clen: Nat) -
     case True{} False{} 1n+_:
       outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispUncommittedBody{}})
     case True{} True{} _:
-      outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}})
+      outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispQuarantineOnly{}})
 
-def stage4b_post_prod_full(+idx: Nat, +clen: Nat, +rest_out: M.BatchOutcome) -> {L.outcome_eq(M.Stage4b.drain_jobs.step(M.Stage4b.classify_mom_ch(clen), idx, M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}}), M.Stage4.serial_go.step(M.Stage4b.classify_mom_ch(clen), idx, rest_out)) == True{} : Bool}:
+def stage4b_post_prod_full(+idx: Nat, +clen: Nat, +rest_out: M.BatchOutcome) -> {L.outcome_eq(M.Stage4b.drain_jobs.step(M.Stage4b.classify_mom_ch(clen), idx, M.BatchOutcome{idx, idx, True{}, idx, M.DispQuarantineOnly{}}), M.Stage4.serial_go.step(M.Stage4b.classify_mom_ch(clen), idx, rest_out)) == True{} : Bool}:
   match clen:
     case 0n:
       outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}})
@@ -296,8 +298,10 @@ def stage4b_eq_serial_go(+xs: +List<M.BatchItem>, +idx: Nat) -> {L.outcome_eq(M.
       outcome_eq_refl(M.BatchOutcome{idx, idx, False{}, 0n, M.DispOk{}})
     case Con{M.BatchItem{h_num, mh, clen, pre_err, ab_ok, mom_ok, post_err}, t}:
       match pre_err:
-        case M.PreStaticInvalid{}:
+        case M.PreHeaderInvalid{}:
           outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}})
+        case M.PreStaticInvalid{}:
+          outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispQuarantineOnly{}})
         case M.PreVmRunPanic{}:
           outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispUncommittedBody{}})
         case M.PreInternal{}:
@@ -311,7 +315,7 @@ def stage4b_eq_serial_go(+xs: +List<M.BatchItem>, +idx: Nat) -> {L.outcome_eq(M.
             case True{} False{} M.PostProducerInvalid{}:
               stage4b_post_prod_full(idx, clen, M.Stage4.serial_go(t, 1n+idx))
             case True{} True{} M.PostProducerInvalid{}:
-              outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispPoisoning{}})
+              outcome_eq_refl(M.BatchOutcome{idx, idx, True{}, idx, M.DispQuarantineOnly{}})
             case ab mom M.PostNone{}:
               stage4b_resolve_cons_post_none_gen(
                 idx, h_num, mh, t,
@@ -984,3 +988,10 @@ def L.request_budget_miss_costs_8x_paces_up_to_4s_and_bounds_debt(b, idle, cost,
 
 def L.request_budget_refill_clamped_to_burst_cap(tokens, elapsed, rate, cap):
   nat_min_le_right_go(Nat.add(tokens, Nat.mul(elapsed, rate)), cap, Nat.is_le(Nat.add(tokens, Nat.mul(elapsed, rate)), cap), {==})
+
+# =============================================================================
+# S2 Proof (Law 20)
+# =============================================================================
+
+def L.stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides(h, mh, clen, ab, mom, post, rest):
+  {==}

@@ -11,7 +11,7 @@ use zenon_chain::{Chain, Genesis, MomentumEventListener};
 use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::MockClock;
-use zenon_common::types::{AccountHeader, Hash, ZNN_TOKEN_STANDARD};
+use zenon_common::types::{AccountHeader, Hash, HashHeight, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock::{embedded_genesis, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
@@ -22,6 +22,7 @@ use zenon_store::{MomentumCommitInput, Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::VerifierError;
 use zenon_vm::VmError;
 
+use crate::attribution::decided_by_hash;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::pipeline::{
@@ -38,8 +39,7 @@ use crate::request_budget::{
     REQUEST_REPLY_BYTE_RATE,
 };
 use crate::sidechain_rejection::{
-    account_block_failure, is_uncommitted_body_error, rememberable, validation_failure,
-    RejectedCandidates,
+    account_block_failure, is_uncommitted_body_error, validation_failure, RejectedCandidates,
 };
 
 struct TempDirGuard(PathBuf);
@@ -813,43 +813,119 @@ fn rewind_that_fails_ends_block_admission() {
     }
 }
 
-/// go-zenon-v1 `shouldBlacklistMomentumHash` refuses every body delivery error, also one the
-/// verifier alone has marked. The same verdict on the momentum itself is remembered.
+/// go-zenon-v1 `shouldBlacklistMomentumHash`: only a verdict on the header is remembered. A body
+/// delivery error is not, also if the verifier alone has marked it, and neither is a verdict on
+/// what the hash does not commit to. The chain bridge remembers the same.
 #[test]
-fn reconcile_does_not_remember_a_verdict_on_the_body() {
+fn reconcile_remembers_what_the_chain_bridge_remembers() {
     let (_dir, chain) = test_chain_with_momentums(2);
     let store = chain.get_frontier_momentum_store().unwrap();
     let base = store.get_momentum_by_height(1).unwrap().unwrap();
     let next = store.get_momentum_by_height(2).unwrap().unwrap();
+    let mut forged = next.clone();
+    forged.previous_hash = Hash::new(b"unknown");
     let on_the_body = VerifierError::uncommitted_body(VerifierError::MContentTooBig);
-    for (verdict, remembered) in [(on_the_body, false), (VerifierError::MContentTooBig, true)] {
-        let refused = validation_failure(ProtocolError::from(verdict.clone()));
-        assert_eq!(refused.poisons_candidate_hash(), remembered, "{verdict:?}");
-        let items = [(
-            "peer-a".to_string(),
-            DetailedMomentum::new(next.clone(), Vec::new()),
-            Stage4ItemOutcome::PreChangesHashErr(refused),
-        )];
-        let rejected =
-            RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
-        let mut tracker = Stage4bBatchTracker::new(1);
-        let insert = chain.acquire_insert("stage4b reconcile");
-        tracker
-            .reconcile_and_commit(
-                &chain,
-                &insert,
-                &rejected,
-                base.identifier(),
-                &items,
-                0,
-                false,
-            )
-            .unwrap();
-        insert.unlock();
-        tracker.shutdown();
-        let key = items[0].1.momentum.hash;
+    let before: fn(ProtocolError) -> _ = Stage4ItemOutcome::PreChangesHashErr;
+    let after: fn(ProtocolError) -> _ = Stage4ItemOutcome::PostChangesHashErr;
+    for (candidate, verdict, found, remembered) in [
+        (&next, on_the_body, before, false),
+        (&next, VerifierError::MContentTooBig, before, true),
+        (&next, VerifierError::MPreviousMissing, before, true),
+        (&forged, VerifierError::MPreviousMissing, before, false),
+        (&next, VerifierError::MTimestampInTheFuture, before, false),
+        (&forged, VerifierError::MHashInvalid, before, false),
+        (&next, VerifierError::MSignatureInvalid, before, false),
+        (&next, VerifierError::MBlockPriceTooSmall, before, false),
+        (&next, VerifierError::MProducerInvalid, after, false),
+    ] {
+        let memory =
+            || RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
+        let detailed = DetailedMomentum::new(candidate.clone(), Vec::new());
+        let key = detailed.momentum.hash;
+        let by_the_bridge = memory();
+        let refused = crate::chain_bridge::reject_if_validation_with(
+            &by_the_bridge,
+            &detailed,
+            validation_failure(ProtocolError::from(verdict.clone())),
+        );
+        assert_eq!(by_the_bridge.has(key), remembered, "{verdict:?}");
+
+        let rejected = memory();
+        let quarantine = refuse_first(
+            &chain,
+            &rejected,
+            base.identifier(),
+            detailed,
+            found(refused),
+        );
         assert_eq!(rejected.has(key), remembered, "{verdict:?}");
+        assert_eq!(quarantine, Some(remembered), "{verdict:?}");
     }
+}
+
+/// go-zenon-v1 `rejected.Contains` and `rejectOrigin` (`reorg.go`): a hash that is remembered
+/// already is refused, and its hour does not begin anew. What is no rejection is not remembered
+/// either, even if the verdict in it is one on the header.
+#[test]
+fn reconcile_remembers_only_new_rejections() {
+    let (_dir, chain) = test_chain_with_momentums(2);
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let base = store.get_momentum_by_height(1).unwrap().unwrap();
+    let next = store.get_momentum_by_height(2).unwrap().unwrap();
+    let known = ProtocolError::SideChainKnownInvalid;
+    let known = ProtocolError::side_chain_rejected(next.identifier(), known);
+    let misplaced = ProtocolError::from(VerifierError::MPreviousMissing);
+    let misplaced = ProtocolError::batch_misplaced(misplaced);
+    let untagged = ProtocolError::from(VerifierError::MDataMustBeZero);
+    for (err, remembered, quarantine) in [
+        (known, true, Some(false)),
+        (misplaced, false, None),
+        (untagged, false, None),
+    ] {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(60), 16, clock.now_fn());
+        if remembered {
+            rejected.add(next.hash);
+        }
+        clock.advance(Duration::from_secs(59));
+        let detailed = DetailedMomentum::new(next.clone(), Vec::new());
+        let failed = Stage4ItemOutcome::PreChangesHashErr(err.clone());
+        let got = refuse_first(&chain, &rejected, base.identifier(), detailed, failed);
+        assert_eq!(got, quarantine, "{err}");
+        assert_eq!(rejected.has(next.hash), remembered, "{err}");
+        clock.advance(Duration::from_secs(1));
+        assert!(!rejected.has(next.hash), "{err}");
+    }
+}
+
+/// Lets the tracker refuse `detailed`, the first of its batch. Returns whether the message that
+/// quarantines the peer says that the hash is remembered, or `None` if there is no such message.
+fn refuse_first(
+    chain: &Chain,
+    rejected: &RejectedCandidates,
+    base: HashHeight,
+    detailed: DetailedMomentum,
+    failed: Stage4ItemOutcome,
+) -> Option<bool> {
+    let items = [("peer-a".to_string(), detailed, failed)];
+    let mut tracker = Stage4bBatchTracker::new(1);
+    let insert = chain.acquire_insert("stage4b reconcile");
+    let outcome = tracker
+        .reconcile_and_commit(chain, &insert, rejected, base, &items, 0, false)
+        .unwrap();
+    insert.unlock();
+    tracker.shutdown();
+    assert_eq!(
+        (outcome.committed_prefix, outcome.failed_index),
+        (0, Some(0))
+    );
+    outcome.control.map(|control| match control {
+        PipelineControl::QuarantinePeer {
+            poisons_candidate_hash,
+            ..
+        } => poisons_candidate_hash,
+        other => panic!("{other:?}"),
+    })
 }
 
 #[test]
@@ -900,7 +976,7 @@ fn c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash() 
 
     // 3. An account-block that panics the VM quarantines, and is NEVER remembered!
     let vm_panic = ProtocolError::from(VmError::VmRunPanic);
-    assert!(!rememberable(&detailed, &vm_panic));
+    assert!(!decided_by_hash(&detailed, &vm_panic));
     let block_type = detailed.account_blocks[0].block_type;
     let vm_panic = account_block_failure(detailed.momentum.identifier(), block_type, vm_panic);
     let panic_verdict = crate::chain_bridge::reject_with(&rejected, &detailed, vm_panic);
