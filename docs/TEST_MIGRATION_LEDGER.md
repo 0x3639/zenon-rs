@@ -2515,7 +2515,7 @@ There are two messages now: "the chain could not be stored, can't continue" and 
 | `zenon-protocol` `chain_bridge::tests::a_failed_write_is_the_cause_whatever_fails_next` | New, failed before |
 | `zenon-protocol` `chain_bridge::tests::{two_that_find_a_failed_write_at_once_tell_the_node_once, a_node_that_stops_is_not_told_to}` | New |
 | `zenon-chain` `momentum_pool::tests::a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on` | New. Each write of the consensus, the drain and the stop as the first to find out |
-| `zenon-chain` `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` | Also nothing staged is written then |
+| `zenon-chain` `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` | Also nothing staged is written then, and the consensus writes nothing |
 | `zenon-protocol` `tests::handler_lifecycle_test::{the_sync_ends_with_a_halted_chain, the_stop_does_not_warn_of_a_halted_chain}` | New |
 | `zenon-node` `zenon::zenon::tests::a_halted_chain_stops_the_node_or_its_start` | New. A chain that was halted before the start fails the start |
 | `zenon-app` `cli::tests::a_failed_write_ends_the_node_with_2`, `controller::tests::a_write_that_fails_in_the_stop_is_reported` | New. A real node whose directory for new files is moved away, so the operating system refuses the write: while the node runs, and in the stop. Exit code `2` and the error of the disk. With the directory, a stop with a staged momentum ends with `0`, and the momentum is there afterwards |

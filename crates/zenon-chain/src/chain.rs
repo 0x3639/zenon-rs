@@ -332,6 +332,7 @@ impl Chain {
 
     /// Durably writes `(key, value)` into `TableId::Consensus` (`L5`).
     pub fn put_consensus(&self, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         self.momentum_pool
             .put_consensus(key, value)
             .map_err(|err| self.halt_if_lost(err))
@@ -339,6 +340,7 @@ impl Chain {
 
     /// Durably deletes `key` from `TableId::Consensus` (`L5`).
     pub fn delete_consensus(&self, key: &[u8]) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         self.momentum_pool
             .delete_consensus(key)
             .map_err(|err| self.halt_if_lost(err))
@@ -346,6 +348,7 @@ impl Chain {
 
     /// Atomically applies `ops` (`Put`/`Delete`) into `TableId::Consensus` (`L5`).
     pub fn put_consensus_batch(&self, ops: &[TableWrite]) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         self.momentum_pool
             .put_consensus_batch(ops)
             .map_err(|err| self.halt_if_lost(err))

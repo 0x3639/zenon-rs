@@ -2302,6 +2302,9 @@ mod tests {
                 chain.force_add_account_block_transaction(&guard, block),
             ),
             ("write to disk", chain.drain_storage()),
+            ("put", chain.put_consensus(b"key", b"value")),
+            ("delete", chain.delete_consensus(b"key")),
+            ("put a batch", chain.put_consensus_batch(&[])),
         ] {
             let err = refused.expect_err(what);
             assert!(err.is_canonical_state_uncertain(), "{what}: {err}");

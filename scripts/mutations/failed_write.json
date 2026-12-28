@@ -187,5 +187,32 @@
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::a_halted_chain_stops_the_node_or_its_start"
+  },
+  {
+    "name": "chain_put_consensus_ignores_that_it_is_halted",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        self.check_not_halted()?;\n        self.momentum_pool\n            .put_consensus(key, value)",
+    "replace": "        self.momentum_pool\n            .put_consensus(key, value)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes"
+  },
+  {
+    "name": "chain_delete_consensus_ignores_that_it_is_halted",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        self.check_not_halted()?;\n        self.momentum_pool\n            .delete_consensus(key)",
+    "replace": "        self.momentum_pool\n            .delete_consensus(key)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes"
+  },
+  {
+    "name": "chain_put_consensus_batch_ignores_that_it_is_halted",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        self.check_not_halted()?;\n        self.momentum_pool\n            .put_consensus_batch(ops)",
+    "replace": "        self.momentum_pool\n            .put_consensus_batch(ops)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes"
   }
 ]
