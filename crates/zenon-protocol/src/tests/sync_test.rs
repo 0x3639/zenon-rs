@@ -285,8 +285,8 @@ async fn local_import_failure_keeps_the_serving_peer() {
     }
 }
 
-/// Nothing can be imported after such a failure. The node stops because of it, and until it has,
-/// it does not start one session after the other (go-zenon-v1 cancels the context of `syncLoop`).
+/// Nothing can be imported after such a failure, so no other session starts until the node has stopped
+/// because of it. go-zenon-v1 does start them: only the stop cancels the context of its `syncLoop`.
 #[tokio::test(start_paused = true)]
 async fn no_session_follows_one_that_ended_the_chain() {
     let failures: [fn() -> Error; 3] = [
