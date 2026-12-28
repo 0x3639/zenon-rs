@@ -410,6 +410,10 @@ fn run_work_loop(
                     reason = %err,
                     "can't get election result"
                 );
+                // Nothing is stored on a halted chain any more, and the node is about to stop.
+                if err.is_canonical_state_uncertain() {
+                    return;
+                }
                 if signal.wait_timeout(Duration::from_secs(1)) {
                     return;
                 }
@@ -604,13 +608,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use zenon_chain::ChainError;
+    use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::logs::SaveLogs;
     use zenon_common::math::I512;
     use zenon_common::params::ConsensusConfig;
     use zenon_common::time::{unix_secs_to_system_time, MockClock};
     use zenon_common::types::{
         pub_key_to_address, Hash, PillarDelegationDetail, ZNN_TOKEN_STANDARD,
     };
-    use zenon_store::MemEngine;
+    use zenon_store::{MemEngine, StoreConfig, VersionedStore};
 
     use crate::events::ProducerEvent;
 
@@ -791,6 +797,59 @@ mod tests {
         cs.stop_async().await.unwrap();
     }
 
+    /// Nothing is elected on a halted chain, and it stays halted until the node stops.
+    #[test]
+    fn the_worker_ends_with_a_halted_chain() {
+        let dir = ScratchDir::new("consensus-halted").unwrap();
+        let store = VersionedStore::open_mem(dir.path(), StoreConfig::default()).unwrap();
+        let halted = zenon_chain::new_chain(store, "mem", false, None);
+        let insert = halted.acquire_insert("a side chain");
+        halted.halt(&insert, &ChainError::Other("half a rollback".into()));
+        drop(insert);
+
+        let pillar = [0x33; 32];
+        let address = pub_key_to_address(&pillar);
+        let genesis = Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 1,
+            hash: Hash::new(b"g"),
+            timestamp_unix: 1_700_000_000,
+            public_key: pillar.to_vec(),
+            ..Default::default()
+        };
+        let weight = I512::from_u64(1_000);
+        let backers = HashMap::from([(address, weight)]);
+        let store = Arc::new(SimpleStore {
+            momentums: vec![genesis.clone()],
+            delegations: vec![PillarDelegationDetail::new("p1", address, weight, backers)],
+        });
+        let chain: Arc<dyn ConsensusChain> = Arc::new(SimpleChain { genesis, store });
+        let clock = Arc::new(MockClock::from_unix(1_700_000_000));
+        let params = Arc::new(ProtocolParams::alphanet().with_clock(clock));
+        let db = Arc::new(ConsensusDb::from_chain_default(halted));
+        let elections = ElectionManager::new(Arc::clone(&chain), db);
+        let signal = Arc::new(SyncSleepSignal::new(CancellationToken::new()));
+        let late = Arc::clone(&signal);
+        let ((), lines) = SaveLogs::of(|| {
+            // Else the test would never end if the loop doesn't.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                late.close();
+            });
+            run_work_loop(
+                chain,
+                params,
+                elections,
+                Arc::default(),
+                Arc::clone(&signal),
+            );
+        });
+        assert!(!signal.is_closed(), "it went on: {lines}");
+        let errors = lines.matches("can't get election result").count();
+        assert_eq!(errors, 1, "{lines}");
+    }
+
     #[test]
     fn from_chain_end_to_end_indexes_seal_verifier_and_rollback() {
         use std::path::PathBuf;
@@ -808,9 +867,7 @@ mod tests {
         use zenon_common::math::U256;
         use zenon_common::types::PILLAR_CONTRACT;
         use zenon_nom::MomentumTransaction;
-        use zenon_store::{
-            FlushPolicy, HeightLog, HeightLogConfig, Patch, StoreConfig, VersionedStore,
-        };
+        use zenon_store::{FlushPolicy, HeightLog, HeightLogConfig, Patch};
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
         struct TmpDir(PathBuf);

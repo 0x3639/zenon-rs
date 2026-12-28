@@ -175,6 +175,7 @@ fn run(dir: &Path, with: impl FnOnce(&Arc<dyn Zenon>, &dyn Fn(&[Arc<DetailedMome
         }
     };
     with(&node, &import);
+    assert_eq!(node.fatal_error(), None);
     runtime.block_on(node.stop()).expect("the node stops");
 }
 
@@ -258,7 +259,12 @@ fn check(base: u64, old: &Plan, new: &Plan) {
     assert!(left.len() > rest.len() && rest.iter().all(|point| left.contains(point)));
 
     let [done, killed] = [("done", done), ("killed", killed)].map(|(how, files)| {
-        // With and without somebody who asks on the way.
+        let started = data_dir(&files);
+        run(started.path(), |_, _| ());
+        assert!(State::read(started.path()).points == rest, "{how}, started");
+
+        // With and without somebody who asks on the way. The branch grows in the node that has
+        // deleted the points itself.
         [true, false].map(|asks| {
             let what = format!("{how}, asks: {asks}");
             let check = |node: &Arc<dyn Zenon>, height| {
@@ -268,9 +274,6 @@ fn check(base: u64, old: &Plan, new: &Plan) {
             };
             let dir = data_dir(&files);
             let dir = dir.path();
-            run(dir, |_, _| ());
-            assert!(State::read(dir).points == rest, "{what}, started");
-
             let next = usize::try_from(restart - 1).expect("a height");
             run(dir, |node, import| {
                 if asks {
