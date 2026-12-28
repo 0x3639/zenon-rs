@@ -19,12 +19,17 @@ again. A run agrees only if
   and as many blocks of it, before and after every momentum;
 - with `-forge P`, both nodes give the same verdict on altered copies of P percent of the momentums,
   and still accept the genuine momentum after refusing them;
+- with `-rivals P`, both nodes give the same verdict on a second block of the same height and choose the same
+  one of the two;
+- with `-mode sync`, both nodes take the same batches of momentums, change to another branch at the same
+  time, and have the same frontier, pools and complete state after every batch;
 - with `-rollbacks 1,100`, both nodes do the same when their chain is taken back by 1 and by 100
   momentums at the end of the run, as by `znnd rollback`, have the same state then, import the momentums
   again, and have the same state as before.
 
 The last line says how much was compared: `dumps` complete states (the first is the genesis), `verdicts` on
-user blocks, `forged` momentums and `rollbacks`. A run that was asked for one of these and compared none ends with
+user blocks, `rivals`, `forged` momentums, `batches`, `reorgs` with the most momentums that one replaced
+(`deepest`), and `rollbacks`. A run that was asked for one of these and compared none ends with
 exit code 2, and so does one without a momentum, or without one made under its `-live` spork. A flag that
 the chosen mode ignores and a value that makes no sense are refused in the same way; `driver/flags.go`
 has one rule for every flag. `peer-only` counts the user blocks that both nodes took only as from a peer.
@@ -32,8 +37,8 @@ has one rule for every flag. `peer-only` counts the user blocks that both nodes 
 It does not prove that both nodes refuse for the same reason. The reasons of forged momentums are
 counted per pair in `stats.json` (`forged`) and those of reverted calls in `reasons`.
 
-Not covered: networking and sync, batches of several momentums (every import is a single one), RPC,
-reorganisations of a running node, the wallet, and mainnet history.
+Not covered: the network, the part of a sync that finds and downloads momentums, RPC, the wallet, and
+mainnet history. What reorgs leave out is [below](#batches-and-branches).
 
 The state is in memory, except with `-rollbacks`, and time and random numbers come from the driver, so equal flags give an equal
 chain, whichever node produces, except with `-secs N`, which ends a random chain after N seconds of real
@@ -44,11 +49,11 @@ time. To look at such a chain again, use the archived one (`-mode replay`).
 ```sh
 ./build.sh /path/to/go-zenon-v1        # any checkout that contains the pinned commit; only read
 ./run.sh try -mode boundary -sporks A2,B2,H2,P2
-./batch.py                             # the standard set, about 12 minutes with 4 jobs
+./batch.py                             # the standard set, about 10 minutes with 4 jobs
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
-./mutate.py                            # changes the Go code in 23 places: 21 must be noticed, 2 change nothing here;
-                                       # and the pool of zenon-rs in 7 ways, which must all be noticed
+./mutate.py                            # changes the Go code in 31 places: 29 must be noticed, 2 change nothing here;
+                                       # and the pool of zenon-rs in 10 ways, which must all be noticed
 ```
 
 Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs/<name>` there. Two runs
@@ -67,7 +72,8 @@ another branch.
 | 3 | the nodes disagree; the last line says where |
 | 2 | the harness itself failed, so the run says nothing. A node whose process ends or hangs also counts here and not as a node that refuses; the last line names the block or momentum it was given |
 
-A run that disagrees keeps its chain. This imports it again:
+A run that disagrees keeps its chain (not with `-mode sync` and `-mode limits`, see below). This imports it
+again:
 
 ```sh
 ./run.sh <same name> -mode replay
@@ -88,9 +94,13 @@ momentums are not kept, so a replay can agree after a run that found a differenc
 | `-mode random -n 400 -seed S` | random calls to all contracts; `-focus bridge\|rewards\|govern` weights a few of them |
 | `-mode pow` | user blocks that pay with PoW, or with PoW and fused plasma, while the work price moves |
 | `-mode pool` | user blocks that the pools drop, at a spork and after 360 momentums; needs `-gossip`, spork `D` and a later one before momentum 40 |
+| `-mode sync -n 20 -rounds 12 -seed S` | batches of momentums and branches, see below; `-n` is the length of the first chain and `-rounds` the number of branches after it; also takes `-ops`, `-focus`, `-pow`, `-live`, `-rivals` and `-limits` |
+| `-mode limits` | an account with as many waiting blocks as a pool takes, of which a momentum takes two |
+| `-limits 5,6,20,12` | in `sync` and `limits` mode, small pools: blocks of an account, accounts, blocks in all, and the momentums that a block may wait. Without it they are those of a real node (500, 16,384, 65,536 and 360) |
 | `-mode known -case C` | the smallest chain for a difference zenon-rs once had, see below |
 | `-pow P` | in random mode, P percent of the user blocks pay with PoW or with PoW and fused plasma |
 | `-gossip` | also offer the user blocks to the node that imports, see below |
+| `-rivals P` | in `random` mode with `-gossip`, and in `sync` mode, P percent of the user blocks get a competing block of the same height, see below |
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them. Without it all but `unhashed-*` and `stale-*` |
@@ -126,9 +136,68 @@ hash of the last block covers all blocks before it, and the number of blocks in 
 is still there that a momentum has. A difference ends the run with exit code 3.
 
 Not compared are the accounts of the pillars and of the contracts, whose waiting blocks only the producer
-has, and what these chains never make: two blocks of the same height, more blocks or accounts than a pool
-holds, and reorgs.
+has. In `sync` and `limits` mode neither node makes blocks, and the contracts are compared, too.
 Without `-gossip` no pool is compared, and a block that the producer loses is not noticed.
+
+### Competing blocks
+
+Of two blocks of one account and height a pool keeps the one that pays the better price, or at the same price
+the one with the smaller hash, whichever came first.
+With `-rivals P` a user block gets a second one now and then: at the height of any block that waits, so that
+those behind it lose their place, or of one of the last two in momentums. It has another amount, receiver,
+acknowledged momentum or plasma, or only one byte more of data. One in five is no new block but one that was
+offered before, also one that has been replaced or whose previous block has.
+
+Sometimes each node gets another one of two such blocks. Then either the next momentum decides, and the
+other node has to give up its own, or each gets the block of the other one, too, and both have to end with
+the same.
+
+### Limits of the pools
+
+`-mode limits` sends blocks of one account until both pools refuse one more, lets a momentum take the first
+two, and waits until the rest is too old. With DynamicPlasma both pools drop it 360 momentums after the one
+that took the others; without, they keep it. Two chains of the standard set do so with the real limits.
+
+The other limits of a real node would take 16,384 accounts or 65,536 blocks. `-limits` gives both nodes small
+ones, through fields that `AccountPoolConfig` of go-zenon-v1 and `ProtocolParams` of zenon-rs have anyway. A
+full pool drops the accounts that have been in it for the longest time, with all their blocks. With small pools
+the last blocks of all accounts are therefore compared after every new user block in `sync` mode.
+
+### Batches and branches
+
+A third node, the maker, makes the momentums of `-mode sync`. It is a go-zenon-v1 node that only the driver
+talks to. It goes back with `MomentumPool.RollbackTo` and makes another branch from there: with other user
+blocks, some of those of the first branch, or older ones, with contract receives, and with `-live` sometimes
+with a new spork.
+
+The two nodes that are compared make nothing. They get the momentums in batches through the function that a
+sync of each node calls with what it has downloaded: `ApplyAttributedBatchPreverified` of go-zenon-v1 and
+`insert_preverified_chain` of zenon-rs. The batches are
+
+- a part of a branch, or all of it, 1 to 444 momentums in the standard set;
+- with known momentums before the new ones, without the first ones, with one missing, or with known ones only;
+- up to 30 seconds too early;
+- with a forged momentum in the first, a middle or the last place, and those behind it sealed again;
+- one that was rejected before, with something before it or without its end.
+
+A branch leaves the chain up to 32 momentums below its end, and is shorter, as long or longer. Both nodes
+replace no more than 30 momentums (`LegacyMaxReorgDepth`), and only for a longer branch that comes in one batch.
+Some rounds go back to the end of an earlier branch. Between the batches both nodes get user blocks: those of
+the branch that is offered next, of another one, and new ones, of which the maker gets none, the first ones or
+all.
+
+After every batch the driver compares the verdict, the momentum it names and the peer it blames, the
+frontier, the pools and the complete state. The reasons of both nodes are counted in `stats.json` (`batches`).
+
+Not covered:
+
+- the downloader and the staging of a branch before it is offered, and what a node does with a peer that it
+  blames;
+- a node that makes momentums itself after a reorg;
+- a spork that the node does not know, in a branch;
+- contract blocks that no node makes, in a branch. After them the nodes differ on purpose, see below;
+- `-mode replay`. If a batch makes the nodes differ, `stats.json` has it (`extra`), and the flags make the
+  same run again. `-v` prints every batch.
 
 ### Forged momentums
 
