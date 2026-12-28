@@ -1648,7 +1648,7 @@
    "error": "wallet: entropy must be 16, 20, 24, 28, or 32 bytes"
   },
   {
-   "name": "go-zenon wrong_password",
+   "name": "go-oracle wrong_password",
    "password": "wrong-pass",
    "keyfile": {
     "Path": "",
@@ -1669,7 +1669,7 @@
    "error": "wallet: keyfile decryption failed"
   },
   {
-   "name": "go-zenon zero_base_address_accepted",
+   "name": "go-oracle zero_base_address_accepted",
    "password": "correct",
    "keyfile": {
     "Path": "",
@@ -1690,7 +1690,7 @@
    "error": ""
   },
   {
-   "name": "go-zenon mismatched_base_address",
+   "name": "go-oracle mismatched_base_address",
    "password": "correct",
    "keyfile": {
     "Path": "",
@@ -1711,7 +1711,7 @@
    "error": "wallet: decrypted baseAddress does not match keyfile baseAddress"
   },
   {
-   "name": "go-zenon invalid_version",
+   "name": "go-oracle invalid_version",
    "password": "",
    "keyfile": {
     "Path": "",
@@ -1732,7 +1732,7 @@
    "error": "wallet: unsupported keyfile version"
   },
   {
-   "name": "go-zenon invalid_cipher",
+   "name": "go-oracle invalid_cipher",
    "password": "",
    "keyfile": {
     "Path": "",
@@ -1753,7 +1753,7 @@
    "error": "wallet: unsupported keyfile cipher"
   },
   {
-   "name": "go-zenon invalid_kdf",
+   "name": "go-oracle invalid_kdf",
    "password": "",
    "keyfile": {
     "Path": "",
@@ -1774,7 +1774,7 @@
    "error": "wallet: unsupported keyfile KDF"
   },
   {
-   "name": "go-zenon invalid_nonce_11_bytes",
+   "name": "go-oracle invalid_nonce_11_bytes",
    "password": "",
    "keyfile": {
     "Path": "",
@@ -1795,7 +1795,7 @@
    "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
   },
   {
-   "name": "go-zenon invalid_nonce_13_bytes",
+   "name": "go-oracle invalid_nonce_13_bytes",
    "password": "",
    "keyfile": {
     "Path": "",
@@ -1814,6 +1814,48 @@
    },
    "base_address": "",
    "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+  },
+  {
+   "name": "go-oracle invalid_salt_7_bytes",
+   "password": "correct",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0x41ac79b4f6fb16246855b82ffad6fcf762159a2db6a9255efe2807ed985855d5",
+     "nonce": "0x0102030405060708090a0b0c",
+     "argon2Params": {
+      "salt": "0x00112233445566"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+  },
+  {
+   "name": "go-oracle invalid_salt_17_bytes",
+   "password": "correct",
+   "keyfile": {
+    "Path": "",
+    "baseAddress": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm",
+    "crypto": {
+     "cipherName": "aes-256-gcm",
+     "kdf": "argon2.IDKey",
+     "cipherData": "0xd1d6b41870f49d31445a230de574fc0891a2a65f2adcef592c23a21d7879a345",
+     "nonce": "0x0102030405060708090a0b0c",
+     "argon2Params": {
+      "salt": "0x00112233445566778899aabbccddeeff11"
+     }
+    },
+    "version": 1,
+    "timestamp": 1700000000
+   },
+   "base_address": "",
+   "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
   }
  ],
  "locked_derive_error": "wallet: keystore is zeroized or uninitialized",

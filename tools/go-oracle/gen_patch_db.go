@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"strings"
 
-	"github.com/zenon-network/go-zenon/common/db"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
 type PatchDBVectors struct {
@@ -34,12 +36,12 @@ type PatchDumpVector struct {
 }
 
 type PrefixPatchVector struct {
-	Name           string        `json:"name"`
-	PrefixHex      string        `json:"prefix_hex"`
-	InputOps       []PatchOpSpec `json:"input_ops"`
-	OutputDumpHex  string        `json:"output_dump_hex"`
-	OutputHash     string        `json:"output_patch_hash"`
-	OutputDebug    string        `json:"output_debug_text"`
+	Name          string        `json:"name"`
+	PrefixHex     string        `json:"prefix_hex"`
+	InputOps      []PatchOpSpec `json:"input_ops"`
+	OutputDumpHex string        `json:"output_dump_hex"`
+	OutputHash    string        `json:"output_patch_hash"`
+	OutputDebug   string        `json:"output_debug_text"`
 }
 
 type RemoveKeysVector struct {
@@ -94,8 +96,8 @@ func delOp(key []byte) PatchOpSpec {
 	return PatchOpSpec{Op: "delete", KeyHex: toHex(key)}
 }
 
-func buildPatchFromSpecs(ops []PatchOpSpec) db.Patch {
-	p := db.NewPatch()
+func buildPatchFromSpecs(ops []PatchOpSpec) *storage.Patch {
+	p := storage.NewPatch()
 	for _, op := range ops {
 		k := mustHex(op.KeyHex)
 		switch op.Op {
@@ -111,26 +113,40 @@ func buildPatchFromSpecs(ops []PatchOpSpec) db.Patch {
 	return p
 }
 
+// debugPatch renders a patch as one "key - value" or "key - DELETE" line per record.
+func debugPatch(p *storage.Patch) string {
+	var out strings.Builder
+	mustNoErr(p.ForEach(func(k, v []byte, deleted bool) error {
+		if deleted {
+			fmt.Fprintf(&out, "%x - DELETE\n", k)
+		} else {
+			fmt.Fprintf(&out, "%x - %x\n", k, v)
+		}
+		return nil
+	}))
+	return out.String()
+}
+
 func makePatchDumpVector(name, desc string, ops []PatchOpSpec) PatchDumpVector {
 	p := buildPatchFromSpecs(ops)
 	dump := p.Dump()
-	hash := db.PatchHash(p)
-	dbg := db.DebugPatch(p)
+	hash := p.PatchHash()
+	dbg := debugPatch(p)
 
-	// Verify roundtrip via db.NewPatchFromDump when non-empty (and observe empty behavior).
+	// Verify roundtrip via storage.DecodePatch when non-empty (and observe empty behavior).
 	if len(dump) > 0 {
-		loaded, err := db.NewPatchFromDump(dump)
+		loaded, err := storage.DecodePatch(dump)
 		if err != nil {
-			panic(fmt.Sprintf("NewPatchFromDump failed on valid patch %s: %v", name, err))
+			panic(fmt.Sprintf("DecodePatch failed on valid patch %s: %v", name, err))
 		}
 		if !bytes.Equal(dump, loaded.Dump()) {
 			panic(fmt.Sprintf("Patch dump roundtrip mismatch for %s", name))
 		}
-		if db.PatchHash(loaded) != hash {
+		if loaded.PatchHash() != hash {
 			panic(fmt.Sprintf("PatchHash roundtrip mismatch for %s", name))
 		}
-		if db.DebugPatch(loaded) != dbg {
-			panic(fmt.Sprintf("DebugPatch roundtrip mismatch for %s", name))
+		if debugPatch(loaded) != dbg {
+			panic(fmt.Sprintf("debugPatch roundtrip mismatch for %s", name))
 		}
 	}
 
@@ -138,7 +154,7 @@ func makePatchDumpVector(name, desc string, ops []PatchOpSpec) PatchDumpVector {
 		Name:        name,
 		Description: desc,
 		Ops:         ops,
-		OpCount:     len(ops),
+		OpCount:     p.Len(),
 		DumpLen:     len(dump),
 		DumpHex:     toHex(dump),
 		PatchHash:   hash.String(),
@@ -151,7 +167,7 @@ func generatePatchDB() *PatchDBVectors {
 		Meta: makeMeta("patch_db"),
 	}
 
-	// 1. Direct db.Patch.Dump() + PatchHash golden vectors
+	// 1. Direct storage.Patch.Dump() + PatchHash golden vectors
 	out.Patches = append(out.Patches,
 		makePatchDumpVector(
 			"empty_patch",
@@ -180,7 +196,7 @@ func generatePatchDB() *PatchDBVectors {
 		),
 		makePatchDumpVector(
 			"put_overwrite_delete_sequence",
-			"Insertion-order preservation: Put, overwrite same key, Delete, re-Put (goleveldb.Batch preserves every operation in order)",
+			"Put, overwrite same key, Delete, re-Put: storage.Patch keeps only the last write of each key",
 			[]PatchOpSpec{
 				putOp([]byte{0x01, 0x02}, []byte{0x10}),
 				putOp([]byte{0x01, 0x02}, []byte{0x20, 0x30}),
@@ -191,7 +207,7 @@ func generatePatchDB() *PatchDBVectors {
 		),
 		makePatchDumpVector(
 			"reverse_key_order_preserved",
-			"Two Puts in descending key order (verifies PatchHash depends on operation order, not sorted key order)",
+			"Two Puts in descending key order (storage.Patch dumps in ascending key order, so Dump and PatchHash equal ascending_key_order_preserved)",
 			[]PatchOpSpec{
 				putOp([]byte("z-key"), []byte("val-z")),
 				putOp([]byte("a-key"), []byte("val-a")),
@@ -199,7 +215,7 @@ func generatePatchDB() *PatchDBVectors {
 		),
 		makePatchDumpVector(
 			"ascending_key_order_preserved",
-			"Same two Puts in ascending key order (distinct Dump and PatchHash from reverse_key_order_preserved)",
+			"Same two Puts in ascending key order",
 			[]PatchOpSpec{
 				putOp([]byte("a-key"), []byte("val-a")),
 				putOp([]byte("z-key"), []byte("val-z")),
@@ -263,14 +279,24 @@ func generatePatchDB() *PatchDBVectors {
 		delOp([]byte{0x02}),
 		putOp([]byte{0x03}, []byte{}),
 	}
-	prefixed := db.PrefixPatchValues(buildPatchFromSpecs(prefixOps), []byte{0x00})
+	// go-zenon-v1 has no PrefixPatchValues: the transformation (Put values gain the prefix,
+	// Deletes stay) is applied here and only Dump and PatchHash come from storage.Patch.
+	prefixed := storage.NewPatch()
+	mustNoErr(buildPatchFromSpecs(prefixOps).ForEach(func(k, v []byte, deleted bool) error {
+		if deleted {
+			prefixed.Delete(k)
+		} else {
+			prefixed.Put(k, append([]byte{0x00}, v...))
+		}
+		return nil
+	}))
 	out.PrefixPatchValues = append(out.PrefixPatchValues, PrefixPatchVector{
 		Name:          "prefix_zero_byte_enable_delete",
 		PrefixHex:     "00",
 		InputOps:      prefixOps,
 		OutputDumpHex: toHex(prefixed.Dump()),
-		OutputHash:    db.PatchHash(prefixed).String(),
-		OutputDebug:   db.DebugPatch(prefixed),
+		OutputHash:    prefixed.PatchHash().String(),
+		OutputDebug:   debugPatch(prefixed),
 	})
 
 	// 3. RemoveKeys
@@ -282,33 +308,31 @@ func generatePatchDB() *PatchDBVectors {
 		putOp([]byte{0x01, 0x02, 0x03}, []byte{0xc8}),
 		putOp([]byte{0x09, 0x09}, []byte{0x02}),
 	}
-	filtered, err := db.RemoveKeys(buildPatchFromSpecs(rmOps), [][]byte{{0x09, 0x09}})
-	if err != nil {
-		panic(err)
-	}
+	filtered := buildPatchFromSpecs(rmOps).RemoveKeys([]byte{0x09, 0x09})
 	out.RemoveKeys = append(out.RemoveKeys, RemoveKeysVector{
 		Name:          "remove_key_0909",
 		InputOps:      rmOps,
 		RemovedKeys:   []string{"0909"},
 		OutputDumpHex: toHex(filtered.Dump()),
-		OutputHash:    db.PatchHash(filtered).String(),
-		OutputDebug:   db.DebugPatch(filtered),
+		OutputHash:    filtered.PatchHash().String(),
+		OutputDebug:   debugPatch(filtered),
 	})
 
-	// 4. RollbackPatch + MemDB Snapshot Changes()
+	// 4. FlatOverlay.Changes() + VersionedStore rollback patch
 	{
-		base := db.NewMemDB()
+		store := must(storage.NewVersionedStore(storage.NewMemEngine(), storage.DefaultVersionedOptions()))
+		defer func() { mustNoErr(store.Close()) }()
 		initPairs := []KVHexPair{
 			{KeyHex: "010203", ValueHex: "64"},
 			{KeyHex: "040102", ValueHex: "000701"},
 			{KeyHex: "071f", ValueHex: "000701"},
 		}
+		initPatch := storage.NewPatch()
 		for _, kv := range initPairs {
-			if err := base.Put(mustHex(kv.KeyHex), mustHex(kv.ValueHex)); err != nil {
-				panic(err)
-			}
+			initPatch.Put(mustHex(kv.KeyHex), mustHex(kv.ValueHex))
 		}
-		snap := base.Snapshot()
+		mustNoErr(store.Add(1, types.Hash{0x11}, initPatch))
+
 		mutations := []PatchOpSpec{
 			delOp([]byte{0x07, 0x1f}),
 			delOp([]byte{0x04, 0x01, 0x02}),
@@ -317,52 +341,42 @@ func generatePatchDB() *PatchDBVectors {
 			delOp([]byte{0x04, 0x01, 0x02}),
 			putOp([]byte{0x09, 0xaa}, []byte{0xfe, 0xed}),
 		}
+		base := store.AcquireView()
+		overlay := storage.NewFlatOverlay(base, nil, nil)
 		for _, m := range mutations {
 			if m.Op == "put" {
-				if err := snap.Put(mustHex(m.KeyHex), mustHex(*m.ValueHex)); err != nil {
-					panic(err)
-				}
+				overlay.Put(mustHex(m.KeyHex), mustHex(*m.ValueHex))
 			} else {
-				if err := snap.Delete(mustHex(m.KeyHex)); err != nil {
-					panic(err)
-				}
+				overlay.Delete(mustHex(m.KeyHex))
 			}
 		}
-		fwd, err := snap.Changes()
-		if err != nil {
-			panic(err)
-		}
-		rb, err := db.RollbackPatch(base, fwd)
-		if err != nil {
-			panic(err)
-		}
-		// Verify ApplyPatch(base, fwd) then ApplyPatch(base, rb) restores initial DB identically.
-		beforeDump := db.DebugDB(base)
-		if err := db.ApplyPatch(base, fwd); err != nil {
-			panic(err)
-		}
-		if err := db.ApplyPatch(base, rb); err != nil {
-			panic(err)
-		}
-		if db.DebugDB(base) != beforeDump {
-			panic("ApplyPatch(fwd) + ApplyPatch(rb) did not restore DB state")
+		fwd := overlay.Changes()
+		base.Release()
+
+		// Add(fwd) then Pop() must restore the initial key set exactly.
+		before := dumpFrontier(store)
+		mustNoErr(store.Add(2, types.Hash{0x22}, fwd))
+		rb := must(store.GetRollbackPatch(2))
+		mustNoErr(store.Pop())
+		if dumpFrontier(store) != before {
+			panic("Add(fwd) + Pop() did not restore the frontier state")
 		}
 		out.RollbackScenarios = append(out.RollbackScenarios, RollbackPatchVector{
 			Name:            "memdb_snapshot_changes_and_rollback",
-			Description:     "Snapshot mutations collapse to ascending-key Changes() patch; RollbackPatch restores existing keys and deletes newly inserted key 09aa",
+			Description:     "Overlay mutations collapse to ascending-key Changes() patch; the rollback patch restores existing keys and deletes newly inserted key 09aa",
 			InitialDB:       initPairs,
 			Mutations:       mutations,
 			ForwardDumpHex:  toHex(fwd.Dump()),
-			ForwardHash:     db.PatchHash(fwd).String(),
-			ForwardDebug:    db.DebugPatch(fwd),
+			ForwardHash:     fwd.PatchHash().String(),
+			ForwardDebug:    debugPatch(fwd),
 			RollbackDumpHex: toHex(rb.Dump()),
-			RollbackHash:    db.PatchHash(rb).String(),
-			RollbackDebug:   db.DebugPatch(rb),
+			RollbackHash:    rb.PatchHash().String(),
+			RollbackDebug:   debugPatch(rb),
 		})
 	}
 
-	// 5. Malformed dump inputs for db.NewPatchFromDump
-	// Format of goleveldb.Batch.Dump() is a flat sequence of records with NO 12-byte header:
+	// 5. Malformed dump inputs for storage.DecodePatch
+	// The dump format is a flat sequence of records with NO 12-byte header:
 	//   Put:    0x01 || uvarint(len(k)) || k || uvarint(len(v)) || v
 	//   Delete: 0x00 || uvarint(len(k)) || k
 	malformed := []struct {
@@ -384,11 +398,7 @@ func generatePatchDB() *PatchDBVectors {
 		{"varint_overflow_key_len", "Delete with 10-byte overflowing uvarint key length", []byte{0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02}},
 	}
 	for _, mc := range malformed {
-		p, err := db.NewPatchFromDump(mc.raw)
-		if err == nil && p != nil {
-			// Also check Replay (goleveldb Batch.Load checks header + record structure; Replay walks records)
-			err = p.Replay(db.NewPatch())
-		}
+		_, err := storage.DecodePatch(mc.raw)
 		out.MalformedPatchDumps = append(out.MalformedPatchDumps, MalformedDumpVector{
 			Name:        mc.name,
 			Description: mc.desc,
@@ -399,4 +409,18 @@ func generatePatchDB() *PatchDBVectors {
 	}
 
 	return out
+}
+
+// dumpFrontier renders every logical frontier key of store in ascending order.
+func dumpFrontier(store *storage.VersionedStore) string {
+	view := store.AcquireView()
+	defer view.Release()
+	it := must(view.NewIter(nil, nil))
+	defer it.Close()
+	var out strings.Builder
+	for ok := it.First(); ok; ok = it.Next() {
+		fmt.Fprintf(&out, "%x - %x\n", it.Key(), it.Value())
+	}
+	mustNoErr(it.Error())
+	return out.String()
 }

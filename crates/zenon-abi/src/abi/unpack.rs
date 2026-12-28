@@ -1,9 +1,9 @@
 //! ABI binary unpacking with exact Go parity (including unsigned `int256` decode,
 //! strict `read_bool` padding, inline `T[N]` dynamic arrays, and issue #269 aliasing guard).
 //!
-//! 1:1 port of Go `vm/abi/unpack.go`.
+//! Port of go-zenon-v1 `internal/codec/abi/unpack.go`.
 
-use zenon_common::math::{I512, U256, U512};
+use zenon_common::math::{I512, U256};
 use zenon_common::types::{
     Address, Hash, ZenonTokenStandard, ADDRESS_SIZE, HASH_SIZE, ZENON_TOKEN_STANDARD_SIZE,
 };
@@ -81,14 +81,9 @@ fn for_each_unpack(
     start: usize,
     size: usize,
 ) -> Result<AbiValue, AbiError> {
-    let end = WORD_SIZE
-        .checked_mul(size)
-        .and_then(|s| start.checked_add(s));
-    if end.is_none_or(|e| e > output.len()) {
-        return Err(AbiError::ArrayOffsetOverflow {
-            offset: start.saturating_add(WORD_SIZE.saturating_mul(size)),
-            output_len: output.len(),
-        });
+    let remaining = output.len() - start;
+    if size > remaining / WORD_SIZE {
+        return Err(AbiError::ArrayTooLong { size, remaining });
     }
 
     if t.kind != AbiTypeKind::Slice && t.kind != AbiTypeKind::Array {
@@ -104,20 +99,32 @@ fn for_each_unpack(
 
     let dynamic_elems = elem_ty.requires_length_prefix();
     let mut decoded = 0usize;
-    let mut items = Vec::with_capacity(size.min(output.len() / WORD_SIZE + 1));
+    let mut items = Vec::with_capacity(size);
 
     let mut i = start;
-    for _ in 0..size {
+    for index in 0..size {
         if dynamic_elems {
-            let (_, length) = length_prefix_points_to(i, output)?;
-            if length > output.len() - decoded {
-                return Err(AbiError::AliasedDynamicElements {
-                    decoded,
-                    length,
+            let offset = read_offset_or_len(&output[i..i + WORD_SIZE])?;
+            if offset > output.len() - WORD_SIZE {
+                return Err(AbiError::ElementOffsetOutOfBounds {
+                    index,
+                    offset,
                     output_len: output.len(),
                 });
             }
+            let begin = offset + WORD_SIZE;
+            let length = read_offset_or_len(&output[offset..begin])?;
+            if length > output.len() - decoded {
+                return Err(AbiError::AliasedDynamicElements);
+            }
             decoded += length;
+            if length > output.len() - begin {
+                return Err(AbiError::ElementTooLong {
+                    index,
+                    len: length,
+                    remaining: output.len() - begin,
+                });
+            }
         }
         items.push(to_abi_value(i, elem_ty, output)?);
         i = i.saturating_add(elem_size);
@@ -131,7 +138,7 @@ fn for_each_unpack(
 }
 
 /// Decodes one ABI value of type `t` starting at byte offset `index` inside `output`
-/// (`vm/abi/unpack.go:toGoType`).
+/// (`unpackElement`).
 pub fn to_abi_value(index: usize, t: &AbiType, output: &[u8]) -> Result<AbiValue, AbiError> {
     if index
         .checked_add(WORD_SIZE)
@@ -144,17 +151,17 @@ pub fn to_abi_value(index: usize, t: &AbiType, output: &[u8]) -> Result<AbiValue
     }
 
     if t.requires_length_prefix() {
-        let (begin, length) = length_prefix_points_to(index, output)?;
+        let (length, tail) = length_prefixed(index, output)?;
         match t.kind {
-            AbiTypeKind::Slice => for_each_unpack(t, &output[begin..], 0, length),
+            AbiTypeKind::Slice => for_each_unpack(t, tail, 0, length),
             AbiTypeKind::String => {
-                let slice = &output[begin..begin + length];
-                match std::str::from_utf8(slice) {
+                let raw = payload("string", length, tail)?;
+                match std::str::from_utf8(raw) {
                     Ok(s) => Ok(AbiValue::String(s.to_owned())),
-                    Err(_) => Ok(AbiValue::RawString(slice.to_vec())),
+                    Err(_) => Ok(AbiValue::RawString(raw.to_vec())),
                 }
             }
-            AbiTypeKind::Bytes => Ok(AbiValue::Bytes(output[begin..begin + length].to_vec())),
+            AbiTypeKind::Bytes => Ok(AbiValue::Bytes(payload("bytes", length, tail)?.to_vec())),
             _ => Err(AbiError::UnknownType(t.to_string())),
         }
     } else {
@@ -184,46 +191,44 @@ pub fn to_abi_value(index: usize, t: &AbiType, output: &[u8]) -> Result<AbiValue
     }
 }
 
-/// Interprets the 32-byte word at `output[index..index + 32]` as a byte offset to a length-prefixed
-/// dynamic element and returns `(payload_start, element_length)` (`vm/abi/unpack.go:lengthPrefixPointsTo`).
-///
-/// Uses stack `U512` arithmetic so `U256::MAX + 32` (257 bits) never overflows and formats
-/// error numbers byte-for-byte identically to Go `math/big.Int`.
-pub(crate) fn length_prefix_points_to(
-    index: usize,
-    output: &[u8],
-) -> Result<(usize, usize), AbiError> {
-    let big_offset = U256::from_be_slice(&output[index..index + WORD_SIZE])
-        .expect("32-byte word")
-        .widen::<8>();
-    let big_offset_end = big_offset.wrapping_add(U512::from_u64(WORD_SIZE as u64));
-    let output_len_u512 = U512::from_u64(output.len() as u64);
-
-    if big_offset_end > output_len_u512 {
-        return Err(AbiError::BigSliceOffsetOverflow {
-            offset_end: big_offset_end,
+/// Follows the offset word at `index`: the length it points to, and what comes behind that length.
+fn length_prefixed(index: usize, output: &[u8]) -> Result<(usize, &[u8]), AbiError> {
+    let offset = read_offset_or_len(&output[index..index + WORD_SIZE])?;
+    if offset > output.len() - WORD_SIZE {
+        return Err(AbiError::OffsetOutOfBounds {
+            offset,
             output_len: output.len(),
         });
     }
-    if big_offset_end.bit_len() > 63 {
-        return Err(AbiError::BigOffsetOverflow(big_offset_end));
-    }
+    let (prefix, tail) = output[offset..].split_at(WORD_SIZE);
+    Ok((read_offset_or_len(prefix)?, tail))
+}
 
-    let offset_end = big_offset_end.low_u64() as usize;
-    let length_u512 = U256::from_be_slice(&output[offset_end - WORD_SIZE..offset_end])
-        .expect("32-byte word")
-        .widen::<8>();
+fn payload<'a>(kind: &'static str, length: usize, tail: &'a [u8]) -> Result<&'a [u8], AbiError> {
+    tail.get(..length).ok_or(AbiError::PayloadTooLong {
+        kind,
+        len: length,
+        remaining: tail.len(),
+    })
+}
 
-    let total_size = big_offset_end.wrapping_add(length_u512);
-    if total_size.bit_len() > 63 {
-        return Err(AbiError::BigLengthOverflow(total_size));
-    }
-    if total_size > output_len_u512 {
-        return Err(AbiError::InsufficientBigLength {
-            output_len: output.len(),
-            require: total_size,
-        });
-    }
+/// The bytes of the `string` or `bytes` value whose offset word is at `index`, not copied. `None`
+/// where decoding fails.
+pub(crate) fn peek_payload(index: usize, output: &[u8]) -> Option<&[u8]> {
+    output.get(index..)?.get(..WORD_SIZE)?;
+    let (length, tail) = length_prefixed(index, output).ok()?;
+    tail.get(..length)
+}
 
-    Ok((offset_end, length_u512.low_u64() as usize))
+/// Reads a 32-byte offset or length word, which must fit Go's `int` (`readOffsetOrLen`).
+fn read_offset_or_len(word: &[u8]) -> Result<usize, AbiError> {
+    let (high, low) = word.split_at(WORD_SIZE - 8);
+    if high.iter().any(|&b| b != 0) {
+        return Err(AbiError::WordOverflowsInt(None));
+    }
+    let n = u64::from_be_bytes(low.try_into().expect("8 low bytes"));
+    if n > i64::MAX as u64 {
+        return Err(AbiError::WordOverflowsInt(Some(n)));
+    }
+    Ok(n as usize)
 }

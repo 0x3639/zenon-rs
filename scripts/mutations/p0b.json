@@ -73,8 +73,8 @@
   },
   {
     "name": "nom_account_block_rlp_allows_negative_amount",
-    "file": "crates/zenon-nom/src/rlp.rs",
-    "find": "if node.amount.is_negative() {",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "if self.amount.is_negative() {",
     "replace": "if false {",
     "package": "zenon-nom",
     "test_target": "prop_tests",
@@ -101,8 +101,8 @@
   {
     "name": "nom_amount_length_bound_off_by_one",
     "file": "crates/zenon-nom/src/account_block.rs",
-    "find": "if node.amount.len() > MAX_AMOUNT_DIGITS {",
-    "replace": "if node.amount.len() > MAX_AMOUNT_DIGITS + 1 {",
+    "find": "if digits.len() > MAX_AMOUNT_DIGITS {",
+    "replace": "if digits.len() > MAX_AMOUNT_DIGITS + 1 {",
     "package": "zenon-nom",
     "test_target": "prop_tests",
     "test": "prop_decode_account_block_json_in_52cda4"

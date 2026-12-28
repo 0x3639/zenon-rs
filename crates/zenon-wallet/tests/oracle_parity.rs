@@ -1,6 +1,6 @@
 //! Differential parity integration tests against the deterministic Go-oracle golden vectors
-//! in `testdata/vectors/wallet.json` (generated from `go-zenon/dev` commit
-//! `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+//! in `testdata/vectors/wallet.json` (generated from go-zenon-v1 by
+//! `tools/go-oracle`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -323,8 +323,7 @@ fn oracle_custom_and_invalid_paths_parity() {
             "invalid path {}: is_valid_path",
             ip.name
         );
-        // The texts of go-zenon-v1 are in `go_v1_parity.rs`.
-        assert!(!ip.error.is_empty(), "invalid path {}: error", ip.name);
+        assert!(!ip.error.is_empty(), "invalid path {}: v1 answer", ip.name);
         derive_for_path(&ip.path, &seed).expect_err(&format!("invalid path {} must fail", ip.name));
     }
 }

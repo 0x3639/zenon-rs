@@ -3,8 +3,9 @@
 
 Every entry of MUTANTS changes one place of the Go reference through a build overlay (the exported tree
 stays unchanged) and runs up to nine chains; at least one of them has to diverge. RUST_MUTANTS changes the
-pool of zenon-rs, in a copy: it does something else, or it panics, which is no verdict of the node and has
-to end the run with a harness error. The contracts of zenon-rs are covered by scripts/mutations/v1_execution.json.
+pool and the sync of zenon-rs, in a copy: they do something else, or the pool panics, which is no verdict of
+the node and has to end the run with a harness error. The contracts of zenon-rs are covered by
+scripts/mutations/v1_execution.json.
 Usage: mutate.py [name ...], after build.sh.
 """
 import json
@@ -171,6 +172,84 @@ MUTANTS = [
     ),
 ]
 
+# Changes that only one kind of chain of batch.py notices: it has the chain instead of the sporks.
+POOL = "../chain/account_pool.go"
+REORG = "../protocol/reorg.go"
+OWN_CHAIN = [
+    (
+        "rival-with-larger-hash", POOL,
+        "if bytes.Compare(incoming.Hash[:], existing.Hash[:]) < 0 {",
+        "if bytes.Compare(incoming.Hash[:], existing.Hash[:]) > 0 {",
+        "rivals-7200-go",
+    ),
+    (
+        "pool-drops-youngest", POOL,
+        "for e := ap.evictOrder.Front(); e != nil && ((needNewAccount && simManagers >= ap.maxUncommittedAccounts) || simBlocks+1 > ap.maxUncommittedBlocksTotal); e = e.Next() {",
+        "for e := ap.evictOrder.Back(); e != nil && ((needNewAccount && simManagers >= ap.maxUncommittedAccounts) || simBlocks+1 > ap.maxUncommittedBlocksTotal); e = e.Prev() {",
+        "sync-7301",
+    ),
+    (
+        "pool-holds-499", POOL,
+        "MaxUncommittedBlocksPerAccount = 500",
+        "MaxUncommittedBlocksPerAccount = 499",
+        "limits-none",
+    ),
+    (
+        "pool-holds-501", POOL,
+        "if mgr != nil && len(mgr.entries) >= ap.maxUncommitted {",
+        "if mgr != nil && len(mgr.entries) > ap.maxUncommitted {",
+        "limits-none",
+    ),
+    (
+        "cheap-block-begins-the-age-again", POOL,
+        "if priceValidAtFrontier {",
+        "if priceValidAtFrontier || true {",
+        "pool-go",
+    ),
+    (
+        "replaced-block-keeps-the-age", POOL,
+        "if priceValidAtFrontier {",
+        "if priceValidAtFrontier && false {",
+        "limits-dp",
+    ),
+    (
+        "second-block-begins-the-age-again", POOL,
+        "\tif replaceIdx == 0 {\n\t\t// Only reset",
+        "\tif replaceIdx >= 0 {\n\t\t// Only reset",
+        "limits-dp",
+    ),
+    (
+        "rest-keeps-its-age", POOL,
+        "\t\t\tmgr.headSinceHeight = prog.momentumHeight\n",
+        "",
+        "limits-dp",
+    ),
+    (
+        "reorg-of-29", "../consensus/engine/seam.go",
+        "return LegacyMaxReorgDepth\n",
+        "return LegacyMaxReorgDepth - 1\n",
+        "sync-7310",
+    ),
+    (
+        "reorg-to-equal-height", REORG,
+        "if rm.mp.Height() <= ourHeight {",
+        "if rm.mp.Height() < ourHeight {",
+        "sync-7301",
+    ),
+    (
+        "failed-reorg-empties-pool", REORG,
+        "endWindow(apSnap)",
+        "_ = apSnap\n\t\t\tendWindow(nil)",
+        "sync-7300",
+    ),
+    (
+        "batch-from-the-future", REORG,
+        "nowUnix := uint64(rm.clock.Now().Unix())",
+        "nowUnix := uint64(rm.clock.Now().Unix()) + 1000",
+        "sync-7302",
+    ),
+]
+
 CHAINS = [
     "-mode boundary -producer go",
     "-mode boundary -producer rust",
@@ -183,9 +262,10 @@ CHAINS = [
     "-mode random -n 30 -seed 33 -producer go -pow 100 -gossip",
 ]
 
-# A pool that keeps blocks it has to drop, or drops blocks it has to keep, or that ends the producer. Name,
-# texts of RUST_POOL with what replaces them, a chain of batch.py and the exit code it must have.
-RUST_POOL = "crates/zenon-chain/src/account_pool.rs"
+# A pool that keeps blocks it has to drop, or drops blocks it has to keep, or that ends the producer, and a
+# sync that quarantines nobody. Name, texts of one of the files with what replaces them, a chain of batch.py
+# and the exit code it must have.
+RUST_FILES = ("crates/zenon-chain/src/account_pool.rs", "crates/zenon-protocol/src/chain_bridge.rs")
 KEEP_STALE = "            self.evict_failing_acknowledgements_locked(&mut state);\n"
 KEEP_EXPIRED = "            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);\n"
 LIST_BLOCKS = """        for address in addresses {
@@ -194,6 +274,12 @@ LIST_BLOCKS = """        for address in addresses {
 """
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
 SCREEN = "prices.check(&cheapest, PriceGrace::ParentMomentum)"
+SMALLER_HASH = " && a.hash.bytes() >= b.hash.bytes()"
+REST_BEGINS_AGAIN = "old_manager.head_since = detailed.momentum.height;"
+OLDEST = "for &address in state.order.values() {"
+TOO_MANY = "pending >= self.params.max_uncommitted_blocks_per_account"
+AGE_BEGINS_AGAIN = "if is_oldest && restarts_clock {"
+REJECT = "    ProtocolError::side_chain_rejected(detailed.momentum.identifier(), cause)\n"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
     ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go", 3),
@@ -201,6 +287,14 @@ RUST_MUTANTS = [
     ("rust-pool-keeps-confirmed", {KEEP_CONFIRMED: "if let Err(err) = Ok::<(), ChainError>(()) {"}, "random-few-blocks-go", 3),
     ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go", 3),
     ("rust-pool-screens-peers-by-the-last-price", {SCREEN: SCREEN.replace("ParentMomentum", "Strict")}, "pow-gossip-go", 3),
+    ("rust-pool-keeps-the-first-rival", {SMALLER_HASH: ""}, "rivals-7200-go", 3),
+    ("rust-pool-drops-the-youngest", {OLDEST: OLDEST.replace("values()", "values().rev()")}, "sync-7301", 3),
+    ("rust-pool-keeps-the-age-of-the-rest", {REST_BEGINS_AGAIN: ""}, "limits-dp", 3),
+    ("rust-pool-holds-501", {TOO_MANY: TOO_MANY.replace(">=", ">")}, "limits-dp", 3),
+    ("rust-cheap-block-begins-the-age-again", {AGE_BEGINS_AGAIN: "if is_oldest {"}, "pool-go", 3),
+    ("rust-replaced-block-keeps-the-age", {AGE_BEGINS_AGAIN: "if is_oldest && restarts_clock && false {"}, "limits-dp", 3),
+    ("rust-second-block-begins-the-age-again", {AGE_BEGINS_AGAIN: "if (is_oldest || true) && restarts_clock {"}, "limits-dp", 3),
+    ("rust-sync-quarantines-nobody", {REJECT: "    cause\n"}, "sync-7300", 3),
     ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
 
@@ -225,12 +319,14 @@ def build(chains, name, file, text, replacement):
 
 def check(chains, mutant):
     name, file, text, replacement, sporks = mutant
+    own = dict(standard()).get(sporks)
+    runs = [own] if own else [f"{chain} -sporks {sporks}" for chain in CHAINS]
     binary, error = build(chains, name, file, text, replacement)
     if binary is None:
         return name, "ERROR", error
-    for chain in CHAINS:
+    for chain in runs:
         code, out, err = chains.run(
-            [HERE / "run.sh", f"mutant-{name}", *chain.split(), "-sporks", sporks],
+            [HERE / "run.sh", f"mutant-{name}", *chain.split()],
             env=dict(os.environ, EXECDIFF_BIN=str(binary)),
         )
         if code == 3:
@@ -252,12 +348,11 @@ def build_rust(chains, name, changes, jobs):
     shutil.copy2(REPO / "Cargo.toml", stage)
     node = "tools/go-oracle/execdiff/rsnode"
     shutil.copytree(WORK / "stage" / node, stage / node)
-    source = (stage / RUST_POOL).read_text()
     for text, replacement in changes.items():
-        if source.count(text) != 1:
-            return None, f"the text is not once in {RUST_POOL}"
-        source = source.replace(text, replacement)
-    (stage / RUST_POOL).write_text(source)
+        files = [stage / file for file in RUST_FILES if (stage / file).read_text().count(text) == 1]
+        if len(files) != 1:
+            return None, f"the text is not once in one of {', '.join(RUST_FILES)}"
+        files[0].write_text(files[0].read_text().replace(text, replacement))
     command = ["cargo", "build", "--release", "--jobs", str(jobs), "--manifest-path", stage / node / "Cargo.toml"]
     code, _, err = chains.run(command, env=dict(os.environ, CARGO_TARGET_DIR=str(WORK / "cargo")))
     if code != 0:
@@ -288,7 +383,7 @@ def check_rust(chains, mutant, built):
 
 def main():
     selected, rust = (
-        [m for m in mutants if len(sys.argv) < 2 or m[0] in sys.argv[1:]] for mutants in (MUTANTS, RUST_MUTANTS)
+        [m for m in mutants if len(sys.argv) < 2 or m[0] in sys.argv[1:]] for mutants in (MUTANTS + OWN_CHAIN, RUST_MUTANTS)
     )
     jobs = int(os.environ.get("JOBS", "4"))
     bad = 0

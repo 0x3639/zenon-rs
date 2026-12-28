@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 
+from batch import other_reasons
 from chains import Chains
 
 HERE = Path(__file__).resolve().parent
@@ -30,6 +31,11 @@ DRIVER = os.environ.get("EXECDIFF_BIN", str(WORK / "bin/execdiff-hook"))
 NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
 SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 RISES = "-mode random -n 30 -seed 33 -sporks A2,B2,H2,P2,D2,E2 -pow 100 -gossip"  # the PoW price rises
+RIVALS = "-mode random -n 20 -seed 3 -sporks A2,B2,H2,P2 -gossip -rivals 50"
+LATE = "-mode random -n 14 -seed 8 -sporks D2 -gossip -rivals 100 -pow 60"  # a momentum takes neither of two blocks
+FIRST = "-mode random -n 84 -seed 8004 -sporks A2,B2,H2,P2,D40,R50,E60 -gossip -rivals 40 -pow 50"  # which are the first that wait
+SYNC = "-mode sync -n 5 -rounds 6 -seed 13 -sporks A2,B2,H2,P2"
+SMALL = "-mode limits -sporks D2 -limits 5,6,20,12"
 NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
@@ -66,7 +72,7 @@ CASES = [
     ("late-clock", f"{SHORT} -forge 100 -forge-kinds ^early-11s$", "import 1 late-clock", DIVERGED, r"\(early-11s\): go says .* in the future .* rust says <nil>"),
     ("late-clock-next-slot", f"{SHORT} -forge 100 -forge-kinds ^next-slot-11s$", "import 1 late-clock", DIVERGED, r"\(next-slot-11s\): go says .* in the future .* rust says <nil>"),
     ("pool-without-gossip", "-mode pool -sporks A2,B2,H2,P2,D2,R30", NO_FAULT, BROKEN, "-mode pool: needs -gossip"),
-    ("pool-without-spork", "-mode pool -sporks A2,B2,H2,P2,D2 -gossip", NO_FAULT, BROKEN, r"^HARNESS ERROR after momentum 40 account \w+ has 1 blocks and 1 in the pool, not 1 and 0 "),
+    ("pool-without-spork", "-mode pool -sporks A2,B2,H2,P2,D2 -gossip", NO_FAULT, BROKEN, r"^HARNESS ERROR after momentum 40 account \w+ has 1 blocks and 1 in the pool, and the last one is 2, not 1 and 0 "),
     ("gossip-without-block", "-mode empty -n 5 -gossip", NO_FAULT, BROKEN, "-gossip compared no verdict"),
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
     # This script sends its last block, the 323rd, after its last momentum.
@@ -119,10 +125,49 @@ CASES = [
     ("last-block-after-momentum", f"{SHORT} -gossip", "last_blocks 2 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 2: .*, rust has \d+ 0{64} .* verdicts=10 "),
     ("last-block-at-the-end", "-mode empty -n 5 -gossip", "last_blocks 11 other-hash", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 6: "),
     ("last-block-still-waits", f"{SHORT} -gossip", "last_blocks 2 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 2: go has (\d+ \w{64}) \(0 waiting\), rust has \1 \(1 waiting\) "),
+    ("last-block-without-number", "-mode empty -n 5 -gossip", "last_blocks 2 no-waiting", BROKEN, r"^HARNESS ERROR the rust node failed: no number of waiting blocks for z1\w+ "),
     ("last-block-missing", "-mode empty -n 5 -gossip", "last_blocks 2 no-last-block", BROKEN, r"^HARNESS ERROR the rust node failed: the last blocks of \d+ accounts instead of \d+ "),
     # Without -gossip, too, an account goes on after the spork at height 10 has dropped its waiting block.
     ("send-after-dropped-block", "-mode random -n 30 -ops 150 -seed 3 -sporks A2,B2,H2,P2,D2,E10,R17,L25", NO_FAULT, *AGREE),
     ("send-after-lost-block", f"{SHORT} -producer rust", "last_block 1 other-height", BROKEN, r"^HARNESS ERROR block 3 of \w+ does not follow the last one that rust has: .*previous block is missing"),
+    # Competing blocks: the verdict on one, and which one both have after they got each other's.
+    ("rivals", RIVALS, NO_FAULT, 0, r"^AGREE .* rivals=[1-9]\d*$"),
+    ("rival-refused", RIVALS, "submit 31 refuse", DIVERGED, "for a rival of a waiting block: go says <nil>, rust says refused"),
+    ("rival-accepted", RIVALS, "refused-submit 1 accept", DIVERGED, "for a rival .*: go says .*, rust says <nil>"),
+    ("rival-not-exchanged", RIVALS, "last_block 24 other-hash", DIVERGED, "after the first got block"),
+    ("rivals-of-an-older-momentum", LATE, NO_FAULT, 0, r"^AGREE .* rivals=[1-9]\d*$"),
+    ("third-block-refused", FIRST, "submit 1000 refuse", DIVERGED, "for a third block: go says <nil>, rust says refused"),
+    ("rivals-without-gossip", f"{SHORT} -rivals 50", NO_FAULT, BROKEN, "-rivals 50: needs -gossip"),
+    ("rivals-of-nobody", f"{SHORT} -gossip -rivals 1 -n 2", NO_FAULT, BROKEN, "-rivals offered no competing block"),
+    # Batches: the verdict, the momentum and the peer it names, the frontier, the pools and the state.
+    ("sync", SYNC, NO_FAULT, 0, r"^AGREE .* batches=[1-9]\d* reorgs=[1-9]\d* deepest=[1-9]\d*$"),
+    ("sync-without-branch", "-mode sync -n 5 -rounds 1 -seed 2", NO_FAULT, BROKEN, "-mode sync replaced no momentum"),
+    ("batch-not-taken", SYNC, "taken-batch 1 other-verdict", DIVERGED, r"^DIVERGED a batch of \d+ to momentum .*: go says taken .*, rust says misplaced "),
+    ("batch-other-momentum", SYNC, "rejected-batch 1 blames-other-momentum", DIVERGED, r"go says rejected because of momentum (\d+) \w{64} .*, rust says rejected because of momentum \1 0{64} "),
+    ("batch-other-height", SYNC, "rejected-batch 1 blames-next-momentum", DIVERGED, "go says rejected .*, rust says rejected "),
+    ("batch-other-peer", SYNC, "rejected-batch 1 blames-other-peer", DIVERGED, r"go says rejected because of (momentum \d+ \w{64}) from peer .*, rust says rejected because of \1 from peer "),
+    ("batch-without-quarantine", SYNC, "rejected-batch 1 dropped", DIVERGED, r"go says rejected because of (momentum \d+ \w{64} from peer \d+) .*, rust says dropped because of \1 "),
+    ("batch-refused", SYNC.replace("13", "17"), NO_FAULT, *AGREE),
+    ("batch-refused-otherwise", SYNC.replace("13", "17"), "refused-batch 1 other-reason", DIVERGED, r"go says refused \(auto-received block .*, rust says refused \(refused by "),
+    ("batch-other-frontier", SYNC, "taken-batch 1 other-frontier", DIVERGED, "go says taken .* rust says taken .* and is at \\d+ 0{64} "),
+    ("batch-taken-in-part", SYNC, "taken-batch 1 takes-fewer", DIVERGED, r"go says taken .* and is at (\d+) (\w{64}), rust says taken .* and is at (?!\1 )\d+ \2 "),
+    ("batch-without-its-end", SYNC, "import_batch 1 without-last", DIVERGED, "go says taken .* rust says taken "),
+    ("batch-from-the-future", SYNC, "import_batch all late-clock", DIVERGED, r"\(too early\).*go says rejected .* in the future .*, rust says taken "),
+    ("batch-without-verdict", SYNC, "import_batch 2 no-verdict", BROKEN, "^HARNESS ERROR the rust node failed: no verdict on a batch "),
+    ("dead-on-batch", SYNC, "import_batch 2 die", BROKEN, r"exit status 9.*, on a batch of \d+ to momentum "),
+    ("batch-leaves-other-pool", SYNC, "last_blocks 4 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs .*, after a batch of "),
+    ("batch-leaves-other-state", SYNC, "dump 4 drop-line", DIVERGED, "^DIVERGED state differs .*rust=<absent>.*, after a batch of "),
+    ("sync-of-two-momentums", "-mode sync -n 2", NO_FAULT, BROKEN, "-n 2: must be at least 3"),
+    # The limits of the pools: one block too many, and one that has waited too long.
+    ("limits", SMALL, NO_FAULT, *AGREE),
+    ("pool-takes-one-more", SMALL, "refused-submit 1 accept", DIVERGED, "send admission from RPC differs .*: go says chain: account uncommitted pool limit reached, rust says <nil>"),
+    ("pool-refuses-otherwise", SMALL, "refused-submit 1 refuse", DIVERGED, "one block too many .* as from RPC, .*: go says chain: account uncommitted pool limit reached, rust says refused by "),
+    ("pool-refuses-peers-otherwise", SMALL, "peer-submit 1 refuse", DIVERGED, "one block too many .* as from a peer, .*: go says chain: account uncommitted pool limit reached, rust says refused by "),
+    ("block-waits-too-long", SMALL, "last_blocks 6 one-more-waits", DIVERGED, r"^DIVERGED last block of \w+ differs after momentum 22: go has .* \(0 waiting\), rust has .* \(1 waiting\), "),
+    ("limits-of-zero", "-mode sync -limits 5,0,20,12", NO_FAULT, BROKEN, "-limits 5,0,20,12: needs four numbers from 1 on"),
+    ("limits-too-small", "-mode limits -limits 2,6,20,12", NO_FAULT, BROKEN, "-limits 2,6,20,12: -mode limits needs room for three blocks of an account, "),
+    ("limits-too-short", "-mode limits -limits 5,6,20,3", NO_FAULT, BROKEN, "-limits 5,6,20,3: -mode limits needs room for .* and four momentums"),
+    ("limits-ignored", f"{SHORT} -limits 5,6,20,12", NO_FAULT, BROKEN, "-mode random ignores -limits"),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),
@@ -203,6 +248,16 @@ VECTORS = [("command-of-vector", RISES)]
 
 # Name and flags of a chain that is written as a test vector, and fault of a second run for the same files.
 KEPT = [("vector-of-failed-run", f"{SHORT} -gossip", "import 5 refuse")]
+
+# Name, content of a stats.json, and the reasons that batch.py has to read there.
+READ = [
+    (
+        "reasons-added-up",
+        '{"batches": {"whole|misplaced|a|b": 2, "some|misplaced|a|b": 3, "some|taken||": 4, "some|refused|a|b|c": 1, "some|refused|a|a": 5}}',
+        {"misplaced: go says a, rust says b": 5, "refused: go says a, rust says b|c": 1},
+    ),
+    ("reasons-of-a-killed-run", '{"batches": {"whole|mispl', {}),
+]
 
 
 def left_behind(log, folders):
@@ -338,13 +393,22 @@ def keep(chains, case):
     return name, right, f"exit {got}: {sizes[0]}, then {sizes[1]}", left_behind(log, [folder / "scratch"])
 
 
+def read(_, case):
+    name, stats, expected = case
+    folder = WORK / "runs" / f"selftest-{name}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "stats.json").write_text(stats)
+    got = other_reasons(folder.name)
+    return name, got == expected, str(dict(got)), []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--match", default="")
     args = parser.parse_args()
     signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell script starts its jobs without it
-    kinds = ((run, CASES), (again, VECTORS), (keep, KEPT), (stop, STOPPED), (leave, LEFT))
+    kinds = ((run, CASES), (again, VECTORS), (keep, KEPT), (stop, STOPPED), (leave, LEFT), (read, READ))
     selected = [(f, c) for f, cases in kinds for c in cases if re.search(args.match, c[0])]
     wrong = 0
     with Chains(args.jobs) as chains:
