@@ -183,8 +183,9 @@ impl ModernPeerId {
     /// Wraps raw multihash PeerId bytes, accepting the multihashes that go-multiaddr takes for
     /// libp2p PeerIds: an identity multihash (`0x00 || len || key`, here with a `len` of one byte)
     /// or a sha2-256 multihash (`0x12 || 0x20 || digest`), with the declared length matching the
-    /// payload.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, NoiseError> {
+    /// payload. Nothing else is copied, however long it is: others may have chosen it.
+    pub fn from_bytes(id: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<Self, NoiseError> {
+        let bytes = id.as_ref();
         if bytes.len() < 2 {
             return Err(NoiseError::InvalidIdentityKey(
                 "peer id multihash too short".into(),
@@ -203,7 +204,7 @@ impl ModernPeerId {
                 bytes.len()
             )));
         }
-        Ok(Self(bytes))
+        Ok(Self(id.into()))
     }
 
     /// Returns the raw multihash PeerId bytes (matches `libp2p::PeerId::to_bytes()` 1:1).
@@ -1103,6 +1104,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who asks for a peer chooses the key, which may be as long as a message.
+    #[test]
+    fn what_is_no_peer_id_is_not_copied() {
+        struct Key([u8; 35]);
+        impl AsRef<[u8]> for Key {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl From<Key> for Vec<u8> {
+            fn from(_: Key) -> Self {
+                panic!("copied");
+            }
+        }
+        for code in [MULTIHASH_IDENTITY_CODE, MULTIHASH_SHA2_256_CODE, 0x7f] {
+            let mut key = Key([32; 35]);
+            key.0[0] = code;
+            assert!(ModernPeerId::from_bytes(key).is_err(), "{code:#04x}");
+        }
+    }
 
     #[tokio::test]
     async fn noise_xx_secp256k1_and_ed25519_handshake_and_large_transport() {

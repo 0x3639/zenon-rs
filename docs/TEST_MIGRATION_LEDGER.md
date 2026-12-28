@@ -2530,3 +2530,11 @@ A program that was missing. `tools/go-v1-plasma-setvars` has recorded the real o
 What the recording leaves out: the lines `User-Agent` and `Accept-Encoding` of a request, which this program does not send, and how often it has asked by the time it gives up. A piece of a URL that can be a password is hidden here, and shown by `go-zenon-v1`.
 
 New next to the helpers: `zenon-common` `go_url::tests::a_url_is_read_and_written_like_in_go`, `zenon-node` `rpc::server::raw::tests::a_whole_value_is_one_value`, `zenon-app` `goflag::tests::a_duration_is_read_like_in_go_and_shown_as_it_was_given`, and `plasma_setvars::rpc::tests` `nothing_is_sent_after_the_deadline` and `a_slow_server_does_not_move_the_deadline`, which failed before. 60 mutations in `operator_tools.json`.
+
+## 36. go-zenon-v1 Parity: P2P Follow-Ups (`fix/p2p-follow-ups`)
+
+Small points that reviews of the P2P branches had left over.
+
+| Test in `crates/zenon-p2p/src/` | Verdict | Reason and what it binds |
+|---|---|---|
+| `modern::noise::tests::what_is_no_peer_id_is_not_copied` | New | A peer chooses the key of its `FIND_NODE`, up to the `256` KiB of a message. It was copied before anybody looked whether it is a peer id. Mutation `p8k_a_key_is_copied_before_it_is_looked_at` |
