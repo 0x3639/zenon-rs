@@ -2291,6 +2291,7 @@ mod tests {
         let store = VersionedStore::open_mem(&dir.0, test_store_cfg()).unwrap();
         let chain = crate::chain::new_chain(store, "mem", false, None);
         commit_chain(&chain.momentum_pool(), 4);
+        chain.put_consensus(b"old", b"value").unwrap();
         chain.momentum_pool().store.lock().finality().advance(3);
         let guard = chain.acquire_insert("a side chain");
         let cause = chain.rollback_to(&guard, test_hash_height(1)).unwrap_err();
@@ -2307,6 +2308,7 @@ mod tests {
             ..Default::default()
         };
         let block = zenon_nom::AccountBlockTransaction::new(block, Patch::new());
+        let batch = [TableWrite::Put(b"new".to_vec(), b"value".to_vec())];
         for (what, refused) in [
             ("add", chain.add_momentum_transaction(&guard, next)),
             ("roll back", chain.rollback_to(&guard, test_hash_height(3))),
@@ -2315,9 +2317,9 @@ mod tests {
                 chain.force_add_account_block_transaction(&guard, block),
             ),
             ("write to disk", chain.drain_storage()),
-            ("put", chain.put_consensus(b"key", b"value")),
-            ("delete", chain.delete_consensus(b"key")),
-            ("put a batch", chain.put_consensus_batch(&[])),
+            ("put", chain.put_consensus(b"new", b"value")),
+            ("delete", chain.delete_consensus(b"old")),
+            ("put a batch", chain.put_consensus_batch(&batch)),
         ] {
             let err = refused.expect_err(what);
             assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
@@ -2330,6 +2332,9 @@ mod tests {
             "the first cause stays"
         );
         assert_eq!(frontier(), test_hash_height(3));
+        let consensus = |key| chain.get_consensus(key).unwrap();
+        assert_eq!(consensus(b"new"), None);
+        assert_eq!(consensus(b"old").as_deref(), Some(&b"value"[..]));
     }
 
     /// A panic ends no more than the task it is in, so nobody else tells the node that the chain is

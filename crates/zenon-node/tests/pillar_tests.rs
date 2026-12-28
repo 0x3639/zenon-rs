@@ -97,6 +97,8 @@ impl Node {
             }),
             params,
         );
+        z.chain()
+            .on_halt(|msg, err| panic!("the chain is halted: {msg}: {err:?}"));
         let bridge = new_chain_bridge_with_clock(
             z.chain(),
             Arc::new(Producers(z.consensus())),
