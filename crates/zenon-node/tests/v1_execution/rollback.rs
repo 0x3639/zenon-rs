@@ -649,11 +649,8 @@ fn a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got() {
         patch: good.patch[..good.patch.len() - 3].to_vec(),
         ..good.clone()
     };
-    use CacheAction::{Rebuilt, Unchanged};
-    for (blocks, action, reached, step) in [
-        (150, Rebuilt, 49, "rebuild ChainCache"),
-        (100, Unchanged, 0, "pop ChainCache to 160"),
-    ] {
+    // A cache that goes back by 100 is made again, too.
+    for (blocks, step) in [(150, "rebuild ChainCache"), (100, "pop ChainCache to 160")] {
         let target = height - blocks;
         let dir = data_dir(&FULL.files);
         let dir = dir.path();
@@ -673,7 +670,7 @@ fn a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got() {
         );
         let so_far = RollbackResult {
             consensus_pruned: false,
-            ..result(dir, target, (action, reached))
+            ..result(dir, target, (CacheAction::Rebuilt, 49))
         };
         assert_eq!(failed.reached.as_deref(), Some(&so_far));
 

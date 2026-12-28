@@ -59,6 +59,8 @@ All reproducible benchmark and archive generator sources are committed under `to
 ./tools/v1-baseline/go-bench/run.sh tier2 -- -batch 100
 
 # 4. Run Rust v1 (--release) Tier 1 micro-benchmarks and Tier 2a/2b offline replay + DB micro-benchmarks
+#    Note: it measures v1, so it needs the tree of commit 6862402d. The storage and the numbers that it
+#    uses are not in the crates any more, and it does not compile with later ones.
 #    Note: CARGO_TARGET_DIR stays under test/.scratch/ so tools/v1-baseline/rust-bench/ stays clean.
 CARGO_TARGET_DIR=test/.scratch/v1-baseline/rust-bench/target \
   cargo run --locked --release --manifest-path tools/v1-baseline/rust-bench/Cargo.toml -- --data-dir "$ZENON_BASELINE_DIR"

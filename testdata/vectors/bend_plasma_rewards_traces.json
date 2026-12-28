@@ -1,12 +1,12 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "bend_plasma_rewards_traces"
   },
-  "bend_version_note": "Verified line-for-line against Bend 2.0.40 (test/bend/{plasma,rewards}/trace.bend) and go-zenon/dev (zenon/mock), with all 8 plasma/rewards faulted_node_line outputs observed via real `go run -overlay` execution against the read-only go-zenon/dev snapshot",
+  "bend_version_note": "Verified line-for-line against Bend 2.0.40 (test/bend/{plasma,rewards}/trace.bend) and go-zenon-v1, with all 8 plasma/rewards faulted_node_line outputs observed by running go-zenon-v1 built with `go build -overlay`",
   "plasma_scenarios": [
     {
       "rule": "plasma",
@@ -36,7 +36,7 @@
       "matched": true,
       "direct_checks": [],
       "faulted_node_line": "ARAARA 899980 0 0 fused 20000 20 0 used 0 0 0 fusions 1 pending 0 h 5 spork 0 prices 1000 1000",
-      "fault_overlay_target": "vm/vm.go: Bypass block.TotalPlasma \u003c block.BasePlasma check in vm.enoughPlasma"
+      "fault_overlay_target": "internal/vm/supervisor/vm.go: Bypass the TotalPlasma \u003c BasePlasma check in VM.EnoughPlasma"
     },
     {
       "rule": "plasma",
@@ -81,7 +81,7 @@
       "faulted_direct_checks": [
         "step 6: beneficiary fused plasma after cancel = [20000 100 0]"
       ],
-      "fault_overlay_target": "vm/embedded/implementation/plasma.go: Skip debiting/saving beneficiary FusedAmount in CancelFuseMethod.ReceiveBlock"
+      "fault_overlay_target": "internal/vm/contracts/plasma/methods.go: Skip debiting the beneficiary's fused amount in CancelFuseMethod.ReceiveBlock"
     },
     {
       "rule": "plasma",
@@ -121,13 +121,13 @@
       "matched": true,
       "direct_checks": [],
       "faulted_node_line": "RAAAAARRAR 899980 0 0 fused 20000 0 20 used 0 0 0 fusions 0 pending 0 h 13 spork 1 prices 1000 1000",
-      "fault_overlay_target": "verifier/account_block.go: Drop strictPoW and post-DynamicPlasmaSpork MaxDifficultyForAccountBlock cap in verifier/account_block.go"
+      "fault_overlay_target": "internal/vm/verifier/account_block.go: Drop the strictPoW and post-DynamicPlasmaSpork difficulty cap in account-block verification"
     },
     {
       "rule": "plasma",
       "name": "dp-multiplier",
       "fault_hook": "plasma-dp-price-skipped",
-      "description": "Ramps Dynamic Plasma fusion_price via SetVariables (1000-\u003e1500-\u003e2250), proves H2 pool admission keeping used[1]=20 \u0026 pending=1 across Tick when underpriced (2250-\u003e1125), rejects underpriced Confirm via real verifier.Momentum, and confirms 2x block releasing used[2] while ramping price (1125-\u003e1687).",
+      "description": "Ramps Dynamic Plasma fusion_price via SetVariables (1000-\u003e1500-\u003e2250-\u003e3375), rejects an underpriced Confirm via the real momentum verifier, and keeps User6's block, priced for 1500 but crowded out of a full momentum, pending with used[1]=30 across a Tick at 2250 that confirms a 3x block.",
       "scaling": {
         "diff_scale": 1575000,
         "plasma_scale": 1050,
@@ -137,26 +137,34 @@
       "bend_actions": [
         "P.Submit{2n, 20n, 20n, 0n, 0n}",
         "P.Tick{}",
-        "P.Submit{2n, 20n, 40n, 0n, 0n}",
-        "P.Tick{}",
-        "P.Submit{1n, 20n, 20n, 0n, 0n}",
-        "P.Tick{}",
         "P.Confirm{2n, 20n, 20n, 0n, 0n}",
-        "P.Submit{2n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{1n, 20n, 30n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{2n, 20n, 60n, 0n, 0n}",
         "P.Tick{}"
       ],
-      "node_line": "AAARA 899800 0 0 fused 20000 100 100 used 0 20 0 fusions 0 pending 1 h 18 spork 1 prices 1687 1000",
-      "model_line": "AAARA 899800 0 0 fused 20000 100 100 used 0 20 0 fusions 0 pending 1 h 18 spork 1 prices 1687 1000",
+      "node_line": "ARAAAAAAAAAAAA 899800 0 0 fused 20000 100 100 used 0 30 0 fusions 0 pending 1 h 17 spork 1 prices 3375 1000",
+      "model_line": "ARAAAAAAAAAAAA 899800 0 0 fused 20000 100 100 used 0 30 0 fusions 0 pending 1 h 17 spork 1 prices 3375 1000",
       "matched": true,
       "direct_checks": [],
-      "faulted_node_line": "AAAAA 899800 0 0 fused 20000 100 100 used 0 20 0 fusions 0 pending 1 h 18 spork 1 prices 1687 1000",
-      "fault_overlay_target": "verifier/momentum.go: Skip plasma.ValidPrice(\u0026priced) check in verifier/momentum.go"
+      "faulted_node_line": "AAAAAAAAAAAAAA 899800 0 0 fused 20000 100 100 used 0 30 0 fusions 0 pending 1 h 17 spork 1 prices 3375 1000",
+      "fault_overlay_target": "internal/vm/verifier/momentum.go: Skip the pow.ValidPrice check on the content of a momentum"
     },
     {
       "rule": "plasma",
       "name": "same-account-skip",
       "fault_hook": "",
-      "description": "Blocker 2(a): Under elevated fusion_price=2250, User6 submits an underpriced 1x block followed by a well-priced 3x block from the same account while User7 submits a well-priced 3x block; Tick skips BOTH User6 blocks (no height gap, used[1]=80, pending=2) and confirms User7 (used[2]=0, fp=3375).",
+      "description": "Blocker 2(a): Under elevated fusion_price=2250, User6 has a now underpriced 1.5x block pending and submits a well-priced 3x block from the same account while User7 submits a well-priced 3x block; Tick skips BOTH User6 blocks (no height gap, used[1]=90, pending=2) and confirms User7 (used[2]=0, fp=3375).",
       "scaling": {
         "diff_scale": 1575000,
         "plasma_scale": 1050,
@@ -166,15 +174,24 @@
       "bend_actions": [
         "P.Submit{2n, 20n, 20n, 0n, 0n}",
         "P.Tick{}",
-        "P.Submit{2n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{0n, 20n, 40n, 0n, 0n}",
+        "P.Submit{1n, 20n, 30n, 0n, 0n}",
         "P.Tick{}",
-        "P.Submit{1n, 20n, 20n, 0n, 0n}",
         "P.Submit{1n, 20n, 60n, 0n, 0n}",
         "P.Submit{2n, 20n, 60n, 0n, 0n}",
         "P.Tick{}"
       ],
-      "node_line": "AAAAA 899800 0 0 fused 20000 100 100 used 0 80 0 fusions 0 pending 2 h 17 spork 1 prices 3375 1000",
-      "model_line": "AAAAA 899800 0 0 fused 20000 100 100 used 0 80 0 fusions 0 pending 2 h 17 spork 1 prices 3375 1000",
+      "node_line": "AAAAAAAAAAAAAA 899800 0 0 fused 20000 100 100 used 0 90 0 fusions 0 pending 2 h 17 spork 1 prices 3375 1000",
+      "model_line": "AAAAAAAAAAAAAA 899800 0 0 fused 20000 100 100 used 0 90 0 fusions 0 pending 2 h 17 spork 1 prices 3375 1000",
       "matched": true,
       "direct_checks": []
     },
@@ -227,7 +244,7 @@
       "matched": true,
       "direct_checks": [],
       "faulted_node_line": "AAAAAR 2 2 2 24 16 2 1 1 del 50 epochs 1 1 0 0 pdeps 10487866627 10575999960 10575999960 6854400000 4569600000 576000000 288000000 288000000 sdeps 0 0 0 0 0 0 0 0 stdeps 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0",
-      "fault_overlay_target": "vm/embedded/implementation/pillars.go: Skip delegation.Delete(context.Storage()) in UndelegateMethod.ReceiveBlock"
+      "fault_overlay_target": "internal/vm/contracts/pillar/methods.go: Skip DeleteDelegationInfo in UndelegateMethod.ReceiveBlock"
     },
     {
       "rule": "rewards",
@@ -259,7 +276,7 @@
       "faulted_direct_checks": [
         "step 4: Stake deposit preserved at 2000000000000 after Pillar Collect"
       ],
-      "fault_overlay_target": "vm/embedded/implementation/common.go: Skip deposit.Delete(context.Storage()) in CollectRewardMethod.ReceiveBlock"
+      "fault_overlay_target": "internal/vm/abi_common/methods.go: Skip DeleteRewardDeposit in CollectRewardMethod.ReceiveBlock"
     },
     {
       "rule": "rewards",
@@ -281,18 +298,18 @@
         "R.UpdatePillar{0n, 0n, 101n, 0n}",
         "R.UpdatePillar{0n, 0n, 0n, 0n}",
         "R.SettlePillar{Nat.add(Nat.mul(29n, 1000000000n), 999999880n), Nat.add(Nat.mul(14n, 1000000000n), 400000000n)}",
-        "R.SettleSentinel{Nat.add(Nat.mul(187n, 1000000000n), 200000000n)}",
+        "R.SettleSentinel{Nat.add(Nat.mul(7n, 1000000000n), 800000000n)}",
         "R.AdvanceEpoch{}",
         "R.AdvanceEpoch{}",
         "R.SettlePillar{Nat.add(Nat.mul(29n, 1000000000n), 999999880n), Nat.add(Nat.mul(14n, 1000000000n), 400000000n)}",
-        "R.SettleSentinel{Nat.add(Nat.mul(187n, 1000000000n), 200000000n)}"
+        "R.SettleSentinel{Nat.add(Nat.mul(7n, 1000000000n), 800000000n)}"
       ],
-      "node_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 187200000000 0 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
-      "model_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 187200000000 0 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
+      "node_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 7800000000 0 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
+      "model_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 7800000000 0 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
       "matched": true,
       "direct_checks": [],
-      "faulted_node_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 374400000000 187200000000 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
-      "fault_overlay_target": "vm/embedded/implementation/sentinel.go: Ignore info.RevokeTimestamp in getWeightedSentinel so revoked sentinels keep earning"
+      "faulted_node_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 15600000000 7800000000 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
+      "fault_overlay_target": "internal/vm/contracts/sentinel/storage.go: Ignore RevokeTimestamp in IsEligibleForEpoch so revoked sentinels keep earning"
     },
     {
       "rule": "rewards",
@@ -330,7 +347,7 @@
         "step 5: stake_ep after draining remaining epoch = 6",
         "step 6: stake_ep after repeat due==0 settle = 8"
       ],
-      "fault_overlay_target": "vm/embedded/implementation/common.go: Bypass ErrEpochUpdateTooRecent in CanPerformEpochUpdate"
+      "fault_overlay_target": "internal/vm/abi_common/methods.go: Bypass ErrEpochUpdateTooRecent in CheckAndPerformUpdateEpochRecord"
     }
   ]
 }

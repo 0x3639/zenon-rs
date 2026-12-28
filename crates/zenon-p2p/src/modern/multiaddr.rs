@@ -281,7 +281,7 @@ impl Multiaddr {
                 CODE_SNI => Protocol::Sni(take_string(&mut input)?),
                 CODE_P2P => {
                     let raw = take_var(&mut input)?;
-                    let pid = ModernPeerId::from_bytes(raw.to_vec())
+                    let pid = ModernPeerId::from_bytes(raw)
                         .map_err(|e| err(format!("p2p component: {e}")))?;
                     Protocol::P2p(pid)
                 }

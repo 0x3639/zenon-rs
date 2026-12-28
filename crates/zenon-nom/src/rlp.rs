@@ -38,7 +38,7 @@ fn map_rlp_err(err: RlpError) -> NomError {
         RlpError::DepthExceeded => {
             NomError::RlpDecode("descendant blocks nested deeper than max depth".into())
         }
-        RlpError::NegativeInteger => NomError::RlpNegativeAmount,
+        RlpError::NegativeInteger => NomError::NegativeAmount,
         other => NomError::RlpDecode(other.to_string()),
     }
 }
@@ -212,9 +212,7 @@ struct BlockRlpPlan<'a> {
 
 #[inline]
 fn check_rlp_node(node: &AccountBlock, depth: usize, max_depth: usize) -> Result<(), NomError> {
-    if node.amount.is_negative() {
-        return Err(NomError::RlpNegativeAmount);
-    }
+    node.check_amount()?;
     if !node.descendant_blocks.is_empty() && depth + 1 > max_depth {
         return Err(NomError::DescendantDepthExceeded { max: max_depth });
     }

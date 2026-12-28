@@ -23,6 +23,9 @@ use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::utils::newest_page;
 use crate::rpc::server::{GoLenCounter, RpcCallError, RpcContext};
 
+/// How deep the paired blocks of an answer may be nested. A node nests one.
+pub(crate) const MAX_PAIRED_DEPTH: usize = 16;
+
 /// Momentum-store reads behind the ledger RPC wire conversions (implemented by every
 /// [`MomentumStore`]; unit tests decorate it to observe which reads a call performs).
 pub trait LedgerReads {
@@ -331,8 +334,8 @@ impl AccountBlock {
         self.block.compute_hash()
     }
 
-    /// Iterative, stack-safe JSON decoder matching Go's `AccountBlock.UnmarshalJSON`
-    /// (O(N) time and O(1) Rust call stack across arbitrary descendant/paired depths).
+    /// Iterative, stack-safe JSON decoder for what a node answers. Each paired block reads all that
+    /// is nested in it once more, so [`MAX_PAIRED_DEPTH`] keeps the time linear.
     pub fn unmarshal_json(data: &[u8]) -> Result<Self, String> {
         let mut chain_frames: Vec<(
             NomAccountBlock,
@@ -422,6 +425,11 @@ impl AccountBlock {
                 Some(next_raw) if trim_json_ws(next_raw) != b"null" => {
                     current = next_raw;
                     depth += 1;
+                    if depth > MAX_PAIRED_DEPTH {
+                        return Err(format!(
+                            "paired block at depth {depth}: too many paired blocks"
+                        ));
+                    }
                 }
                 _ => break,
             }

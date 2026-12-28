@@ -6,12 +6,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use zenon_common::go_net::ipv6_options;
+use zenon_common::go_net::{ipv6_options, BACKLOG};
 
 use crate::discover::node::normalize_ip;
-
-/// Connections the kernel keeps until they are accepted, as `TcpListener::bind` has it.
-const BACKLOG: u32 = 1024;
 
 /// A socket at `addr`. If it is to be `shared`, others of its kind can have the same port
 /// (`reuseport.Control`).

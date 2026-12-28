@@ -838,7 +838,7 @@ fn embedded_scenarios() -> Vec<(Vec<PAction>, Vec<Admitted>)> {
     };
     let force = |batch| PAction::Insert { batch, force: true };
     let next = || add(contract_batch(2, 40, (0, 0), 8));
-    // The same two blocks on a user's account, with the block types of a contract's.
+    // The same two blocks on a user's account. The second one still has the type of a contract's.
     let user = |plasma| {
         let mut batch = contract_batch(0, 30, plasma, 0);
         batch.blocks = batch.blocks.into_iter().map(|b| b.with_sig(1)).collect();

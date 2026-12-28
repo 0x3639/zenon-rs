@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "p2p"
   },
   "discv4_packets": [
@@ -193,77 +193,77 @@
   "disc_reasons": [
     {
       "code": 0,
-      "name": "Disconnect requested",
+      "name": "disconnect requested",
       "rlp_hex": "c180"
     },
     {
       "code": 1,
-      "name": "Network error",
+      "name": "network error",
       "rlp_hex": "c101"
     },
     {
       "code": 2,
-      "name": "Breach of protocol",
+      "name": "breach of protocol",
       "rlp_hex": "c102"
     },
     {
       "code": 3,
-      "name": "Useless peer",
+      "name": "useless peer",
       "rlp_hex": "c103"
     },
     {
       "code": 4,
-      "name": "Too many peers",
+      "name": "too many peers",
       "rlp_hex": "c104"
     },
     {
       "code": 5,
-      "name": "Already connected",
+      "name": "already connected",
       "rlp_hex": "c105"
     },
     {
       "code": 6,
-      "name": "Incompatible P2P protocol version",
+      "name": "incompatible p2p protocol version",
       "rlp_hex": "c106"
     },
     {
       "code": 7,
-      "name": "Invalid node identity",
+      "name": "invalid node identity",
       "rlp_hex": "c107"
     },
     {
       "code": 8,
-      "name": "Client quitting",
+      "name": "client quitting",
       "rlp_hex": "c108"
     },
     {
       "code": 9,
-      "name": "Unexpected identity",
+      "name": "unexpected identity",
       "rlp_hex": "c109"
     },
     {
       "code": 10,
-      "name": "Connected to self",
+      "name": "connected to self",
       "rlp_hex": "c10a"
     },
     {
       "code": 11,
-      "name": "Read timeout",
+      "name": "read timeout",
       "rlp_hex": "c10b"
     },
     {
       "code": 12,
-      "name": "Subprotocol error",
+      "name": "subprotocol error",
       "rlp_hex": "c10c"
     },
     {
       "code": 16,
-      "name": "Unknown Reason(16)",
+      "name": "unknown disconnect reason 16",
       "rlp_hex": "c110"
     },
     {
       "code": 255,
-      "name": "Unknown Reason(255)",
+      "name": "unknown disconnect reason 255",
       "rlp_hex": "c281ff"
     }
   ],
@@ -284,48 +284,43 @@
       "name": "extra_list_element_c20304",
       "input_hex": "c20304",
       "decode_bytes_reason": 3,
-      "decode_bytes_error": "rlp: input list has too many elements for [1]p2p.DiscReason",
-      "decode_reader_reason": 3,
-      "decode_reader_error": "rlp: input list has too many elements for [1]p2p.DiscReason"
+      "decode_reader_reason": 3
     },
     {
       "name": "trailing_byte_c10300",
       "input_hex": "c10300",
-      "decode_bytes_reason": 3,
-      "decode_bytes_error": "rlp: input contains more than one value",
-      "decode_reader_reason": 3
+      "decode_bytes_reason": 2,
+      "decode_bytes_error": "p2p: disc payload: rlp: trailing garbage bytes",
+      "decode_reader_reason": 2,
+      "decode_reader_error": "p2p: disc payload: rlp: trailing garbage bytes"
     },
     {
       "name": "empty_list_c0",
       "input_hex": "c0",
       "decode_bytes_reason": 0,
-      "decode_bytes_error": "rlp: input list has too few elements for [1]p2p.DiscReason",
-      "decode_reader_reason": 0,
-      "decode_reader_error": "rlp: input list has too few elements for [1]p2p.DiscReason"
+      "decode_reader_reason": 0
     },
     {
       "name": "truncated_list_c203",
       "input_hex": "c203",
-      "decode_bytes_reason": 0,
-      "decode_bytes_error": "rlp: value size exceeds available input length",
-      "decode_reader_reason": 0,
-      "decode_reader_error": "rlp: value size exceeds available input length"
+      "decode_bytes_reason": 2,
+      "decode_bytes_error": "p2p: disc payload: rlp: truncated input",
+      "decode_reader_reason": 2,
+      "decode_reader_error": "p2p: disc payload: rlp: truncated input"
     },
     {
       "name": "non_list_03",
       "input_hex": "03",
-      "decode_bytes_reason": 0,
-      "decode_bytes_error": "rlp: expected input list for [1]p2p.DiscReason",
-      "decode_reader_reason": 0,
-      "decode_reader_error": "rlp: expected input list for [1]p2p.DiscReason"
+      "decode_bytes_reason": 3,
+      "decode_reader_reason": 3
     },
     {
       "name": "empty_bytes",
       "input_hex": "",
-      "decode_bytes_reason": 0,
-      "decode_bytes_error": "EOF",
-      "decode_reader_reason": 0,
-      "decode_reader_error": "EOF"
+      "decode_bytes_reason": 2,
+      "decode_bytes_error": "p2p: empty disc payload",
+      "decode_reader_reason": 2,
+      "decode_reader_error": "p2p: empty disc payload"
     }
   ],
   "node_rlp_cases": [
@@ -376,7 +371,7 @@
       "udp": 0,
       "tcp": 0,
       "id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "enode_url": "enode://a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f@:0",
+      "enode_url": "enode://a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f@\u003cnil\u003e:0",
       "rlp_hex": "f845808080b840a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f"
     }
   ],
@@ -386,47 +381,71 @@
       "node_id_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
       "field": "version",
       "key_hex": "76657273696f6e",
+      "split_ok": false,
       "split_node_id_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "split_field": "version"
+      "split_field": ""
     },
     {
       "name": "node_discover_root",
       "node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
       "field": ":discover",
       "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a646973636f766572",
+      "split_ok": true,
       "split_node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
       "split_field": ":discover"
     },
     {
       "name": "node_discover_lastping",
       "node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "field": ":discover:lastping",
-      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a646973636f7665723a6c61737470696e67",
+      "field": ":lastping",
+      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a6c61737470696e67",
+      "split_ok": true,
       "split_node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "split_field": ":discover:lastping"
+      "split_field": ":lastping"
     },
     {
       "name": "node_discover_lastpong",
       "node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "field": ":discover:lastpong",
-      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a646973636f7665723a6c617374706f6e67",
+      "field": ":lastpong",
+      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a6c617374706f6e67",
+      "split_ok": true,
       "split_node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "split_field": ":discover:lastpong"
+      "split_field": ":lastpong"
     },
     {
       "name": "node_discover_findfail",
       "node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "field": ":discover:findfail",
-      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a646973636f7665723a66696e646661696c",
+      "field": ":findfail",
+      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a66696e646661696c",
+      "split_ok": true,
       "split_node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "split_field": ":discover:findfail"
+      "split_field": ":findfail"
     },
     {
       "name": "node_empty_field",
       "node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
       "field": "",
       "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
-      "split_node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
+      "split_ok": false,
+      "split_node_id_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "split_field": ""
+    },
+    {
+      "name": "node_colon_only",
+      "node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
+      "field": ":",
+      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f3a",
+      "split_ok": false,
+      "split_node_id_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "split_field": ""
+    },
+    {
+      "name": "node_field_without_colon",
+      "node_id_hex": "a4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f",
+      "field": "discover",
+      "key_hex": "6e3aa4a2a586b2605b7b78a718db107235edc6ddfab29610f4259eccf3719afc13b24ce5094f96c883d671e25659afc27bf66422ba256648376715f096190d466f7f646973636f766572",
+      "split_ok": false,
+      "split_node_id_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
       "split_field": ""
     }
   ],

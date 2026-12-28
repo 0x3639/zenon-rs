@@ -156,7 +156,7 @@ impl std::str::FromStr for ModernPeerId {
         } else {
             super::cid::peer_id_of_cid(s)
         };
-        Self::from_bytes(raw.map_err(NoiseError::InvalidIdentityKey)?)
+        Self::from_bytes(&raw.map_err(NoiseError::InvalidIdentityKey)?)
     }
 }
 
@@ -183,8 +183,8 @@ impl ModernPeerId {
     /// Wraps raw multihash PeerId bytes, accepting the multihashes that go-multiaddr takes for
     /// libp2p PeerIds: an identity multihash (`0x00 || len || key`, here with a `len` of one byte)
     /// or a sha2-256 multihash (`0x12 || 0x20 || digest`), with the declared length matching the
-    /// payload.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, NoiseError> {
+    /// payload. Nothing else is copied, however long it is: others may have chosen it.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, NoiseError> {
         if bytes.len() < 2 {
             return Err(NoiseError::InvalidIdentityKey(
                 "peer id multihash too short".into(),
@@ -203,7 +203,7 @@ impl ModernPeerId {
                 bytes.len()
             )));
         }
-        Ok(Self(bytes))
+        Ok(Self(bytes.to_vec()))
     }
 
     /// Returns the raw multihash PeerId bytes (matches `libp2p::PeerId::to_bytes()` 1:1).
@@ -1103,6 +1103,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Others choose what is looked at here, and it may be as long as a message.
+    #[test]
+    fn a_peer_id_is_as_long_as_it_says() {
+        for (code, len, digest, good) in [
+            (MULTIHASH_IDENTITY_CODE, 37, 37, true),
+            (MULTIHASH_IDENTITY_CODE, 37, 36, false),
+            (MULTIHASH_IDENTITY_CODE, 37, 38, false),
+            // Goes on in the next byte.
+            (MULTIHASH_IDENTITY_CODE, 0x80, 0x80, false),
+            (MULTIHASH_SHA2_256_CODE, 32, 32, true),
+            (MULTIHASH_SHA2_256_CODE, 32, 31, false),
+            (MULTIHASH_SHA2_256_CODE, 32, 33, false),
+            (MULTIHASH_SHA2_256_CODE, 31, 31, false),
+            (0x7f, 32, 32, false),
+        ] {
+            let id = [&[code, len][..], &vec![0; digest]].concat();
+            let is_good = ModernPeerId::from_bytes(&id).is_ok_and(|peer| peer.as_bytes() == id);
+            assert_eq!(is_good, good, "{code:#04x}, {len}, {digest}");
+        }
+    }
 
     #[tokio::test]
     async fn noise_xx_secp256k1_and_ed25519_handshake_and_large_transport() {

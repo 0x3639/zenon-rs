@@ -1,6 +1,6 @@
 //! Differential oracle parity tests against `testdata/vectors/genesis.json`.
 //!
-//! Verifies 100% byte-for-byte parity with the real `go-zenon/dev` oracle for:
+//! Verifies 100% byte-for-byte parity with the real go-zenon-v1 for:
 //! - Mainnet Alphanet embedded genesis (chain ID 1, momentum hash, ChangesHash, 14,094 content
 //!   headers, content hash, full Protobuf serialization, and `Chain::init`).
 //! - Mock genesis (chain ID 100, config JSON, momentum hash, ChangesHash, Protobuf, JSON, and

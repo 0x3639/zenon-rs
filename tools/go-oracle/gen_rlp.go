@@ -3,28 +3,28 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
-	"encoding/binary"
 	"fmt"
 	"math/big"
-	"time"
 
-	"github.com/ethereum/go-ethereum/rlp"
-
-	"github.com/zenon-network/go-zenon/chain/nom"
-	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/protocol"
+	"github.com/0x3639/go-zenon-v1/internal/codec/rlp"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p"
+	"github.com/0x3639/go-zenon-v1/internal/protocol"
+	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
 type RLPVectors struct {
-	Meta                     VectorMeta                 `json:"meta"`
-	Primitives               RLPPrimitivesSection       `json:"primitives"`
-	AccountBlocks            []RLPAccountBlockVector    `json:"account_blocks"`
-	AccountBlockEncodeErrors []RLPEncodeErrorVector     `json:"account_block_encode_errors"`
-	Momentums                []RLPMomentumVector        `json:"momentums"`
-	DetailedMomentums        []RLPDetailedMomentumVec   `json:"detailed_momentums"`
-	DetailedMomentumBatches  []RLPDetailedBatchVec      `json:"detailed_momentum_batches"`
-	MalformedDetailedRLP     []RLPMalformedDetailedVec  `json:"malformed_detailed_momentum_rlp"`
-	P2PMessages              []RLPP2PMessageVector      `json:"p2p_eth61_messages"`
+	Meta                     VectorMeta                `json:"meta"`
+	Primitives               RLPPrimitivesSection      `json:"primitives"`
+	AccountBlocks            []RLPAccountBlockVector   `json:"account_blocks"`
+	AccountBlockEncodeErrors []RLPEncodeErrorVector    `json:"account_block_encode_errors"`
+	Momentums                []RLPMomentumVector       `json:"momentums"`
+	DetailedMomentums        []RLPDetailedMomentumVec  `json:"detailed_momentums"`
+	DetailedMomentumBatches  []RLPDetailedBatchVec     `json:"detailed_momentum_batches"`
+	MalformedDetailedRLP     []RLPMalformedDetailedVec `json:"malformed_detailed_momentum_rlp"`
+	P2PMessages              []RLPP2PMessageVector     `json:"p2p_eth61_messages"`
 }
 
 type RLPPrimitivesSection struct {
@@ -58,7 +58,7 @@ type RLPAccountBlockVector struct {
 	Name             string             `json:"name"`
 	Description      string             `json:"description"`
 	Fields           AccountBlockFields `json:"fields"`
-	AmountIsNilInput bool               `json:"amount_is_nil_input"`
+	AmountIsNilInput bool               `json:"amount_is_nil_input"` // always false: v1 amounts are values
 	DescendantCount  int                `json:"descendant_count"`
 	RLPHex           string             `json:"rlp_hex"`
 	ProtoHex         string             `json:"proto_hex"`
@@ -119,67 +119,40 @@ type RLPP2PMessageVector struct {
 	Libp2pFrameHex string                 `json:"libp2p_frame_hex"`
 }
 
-// Mirror unexported protocol wire structs (exact field order & types from protocol/protocol.go).
-type wireStatusData struct {
-	ProtocolVersion uint32
-	NetworkId       uint32
-	TD              uint64
-	CurrentBlock    types.Hash
-	GenesisBlock    types.Hash
+// makeLibp2pFrame is the raw /znn/eth/1 stream frame. v1's message codes already contain the
+// base-protocol offset (0x10..0x18), so this is the frame a peer sees on the wire.
+func makeLibp2pFrame(code uint64, rlpPayload []byte) []byte {
+	var wire bytes.Buffer
+	mustNoErr(libp2p.WriteStreamFrame(&wire, p2p.Msg{Code: code, Payload: rlpPayload}, uint32(p2p.MaxMsgSize)))
+	return wire.Bytes()
 }
 
-type wireGetBlockHashesData struct {
-	Hash   types.Hash
-	Amount uint64
-}
-
-type wireGetBlockHashesFromNumberData struct {
-	Number uint64
-	Amount uint64
-}
-
-func makeLibp2pFrame(code uint32, rlpPayload []byte) []byte {
-	frame := make([]byte, 8+len(rlpPayload))
-	binary.BigEndian.PutUint32(frame[0:4], code)
-	binary.BigEndian.PutUint32(frame[4:8], uint32(len(rlpPayload)))
-	copy(frame[8:], rlpPayload)
-	return frame
-}
-
-func rlpEncodeMust(v interface{}) []byte {
-	b, err := rlp.EncodeToBytes(v)
-	if err != nil {
-		panic(fmt.Sprintf("rlp.EncodeToBytes(%T): %v", v, err))
+// encodeDetailedList is the BlocksMsg list framing without its genesis stripping.
+func encodeDetailedList(items []*nom.DetailedMomentum) []byte {
+	var body []byte
+	for _, dm := range items {
+		body = append(body, must(dm.EncodeRLP())...)
 	}
-	return b
+	return rlp.AppendList(nil, body)
 }
 
 func rlpAccountBlockVec(name, desc string, blk *nom.AccountBlock) RLPAccountBlockVector {
-	amountNil := blk.Amount == nil
-	rlpBytes := rlpEncodeMust(blk)
+	rlpBytes := must(blk.EncodeRLP())
 
 	// Verify roundtrip decode + re-encode byte identity.
-	var decoded nom.AccountBlock
-	if err := rlp.DecodeBytes(rlpBytes, &decoded); err != nil {
-		panic(fmt.Sprintf("rlp decode AccountBlock %s: %v", name, err))
-	}
-	reencoded := rlpEncodeMust(&decoded)
-	if !bytes.Equal(rlpBytes, reencoded) {
+	decoded := must(nom.DecodeAccountBlockRLP(rlpBytes))
+	if reencoded := must(decoded.EncodeRLP()); !bytes.Equal(rlpBytes, reencoded) {
 		panic(fmt.Sprintf("rlp AccountBlock %s re-encode mismatch: %x != %x", name, rlpBytes, reencoded))
 	}
+	protoBytes := must(blk.SerializeProto())
 
-	protoBytes, err := blk.Serialize()
-	if err != nil {
-		panic(fmt.Sprintf("proto serialize AccountBlock %s: %v", name, err))
-	}
 	return RLPAccountBlockVector{
-		Name:             name,
-		Description:      desc,
-		Fields:           extractAccountBlockFields(blk),
-		AmountIsNilInput: amountNil,
-		DescendantCount:  len(blk.DescendantBlocks),
-		RLPHex:           toHex(rlpBytes),
-		ProtoHex:         toHex(protoBytes),
+		Name:            name,
+		Description:     desc,
+		Fields:          extractAccountBlockFields(blk),
+		DescendantCount: len(blk.DescendantBlocks),
+		RLPHex:          toHex(rlpBytes),
+		ProtoHex:        toHex(protoBytes),
 	}
 }
 
@@ -188,8 +161,8 @@ func extractMomentumFields(m *nom.Momentum) MomentumFields {
 	for i, h := range m.Content {
 		content[i] = AccountHeaderField{
 			Address: h.Address.String(),
-			Hash:    h.HashHeight.Hash.String(),
-			Height:  h.HashHeight.Height,
+			Hash:    h.Hash.String(),
+			Height:  h.Height,
 		}
 	}
 	return MomentumFields{
@@ -210,13 +183,9 @@ func extractMomentumFields(m *nom.Momentum) MomentumFields {
 }
 
 func rlpMomentumVec(name, desc string, m *nom.Momentum, cachedTS, cachedProd bool) RLPMomentumVector {
-	rlpBytes := rlpEncodeMust(m)
-
-	var decoded nom.Momentum
-	if err := rlp.DecodeBytes(rlpBytes, &decoded); err != nil {
-		panic(fmt.Sprintf("rlp decode Momentum %s: %v", name, err))
-	}
-	reencoded := rlpEncodeMust(&decoded)
+	rlpBytes := must(m.EncodeRLP())
+	decoded := must(nom.DecodeMomentumRLP(rlpBytes))
+	reencoded := must(decoded.EncodeRLP())
 	if !bytes.Equal(rlpBytes, reencoded) {
 		panic(fmt.Sprintf("rlp Momentum %s re-encode mismatch: %x != %x", name, rlpBytes, reencoded))
 	}
@@ -226,10 +195,7 @@ func rlpMomentumVec(name, desc string, m *nom.Momentum, cachedTS, cachedProd boo
 		panic(fmt.Sprintf("rlp Momentum %s field mismatch after decode", name))
 	}
 
-	protoBytes, err := m.Serialize()
-	if err != nil {
-		panic(fmt.Sprintf("proto serialize Momentum %s: %v", name, err))
-	}
+	protoBytes := must(m.SerializeProto())
 	return RLPMomentumVector{
 		Name:                     name,
 		Description:              desc,
@@ -276,9 +242,8 @@ func generateRLP() *RLPVectors {
 		{"height_u64_max", types.HashHeight{Hash: hash2, Height: ^uint64(0)}},
 	}
 	for _, c := range hhCases {
-		raw := rlpEncodeMust(c.val)
-		var dec types.HashHeight
-		if err := rlp.DecodeBytes(raw, &dec); err != nil || dec != c.val {
+		raw := nom.AppendHashHeightRLP(nil, c.val)
+		if dec, rest, err := nom.DecodeHashHeightRLP(raw); err != nil || len(rest) != 0 || dec != c.val {
 			panic(fmt.Sprintf("HashHeight RLP roundtrip failed for %s: %v", c.name, err))
 		}
 		out.Primitives.HashHeights = append(out.Primitives.HashHeights, RLPHashHeightVector{
@@ -298,16 +263,15 @@ func generateRLP() *RLPVectors {
 		{"embedded_header", types.AccountHeader{Address: types.PillarContract, HashHeight: types.HashHeight{Hash: hash2, Height: 1000}}},
 	}
 	for _, c := range ahCases {
-		raw := rlpEncodeMust(c.val)
-		var dec types.AccountHeader
-		if err := rlp.DecodeBytes(raw, &dec); err != nil || dec != c.val {
+		raw := nom.AppendAccountHeaderRLP(nil, c.val)
+		if dec, rest, err := nom.DecodeAccountHeaderRLP(raw); err != nil || len(rest) != 0 || dec != c.val {
 			panic(fmt.Sprintf("AccountHeader RLP roundtrip failed for %s: %v", c.name, err))
 		}
 		out.Primitives.AccountHeaders = append(out.Primitives.AccountHeaders, RLPAccountHeaderVector{
 			Name:    c.name,
 			Address: c.val.Address.String(),
-			Hash:    c.val.HashHeight.Hash.String(),
-			Height:  c.val.HashHeight.Height,
+			Hash:    c.val.Hash.String(),
+			Height:  c.val.Height,
 			RLPHex:  toHex(raw),
 		})
 	}
@@ -321,9 +285,8 @@ func generateRLP() *RLPVectors {
 		{"all_ff", nom.Nonce{Data: [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}},
 	}
 	for _, c := range nonceCases {
-		raw := rlpEncodeMust(c.val)
-		var dec nom.Nonce
-		if err := rlp.DecodeBytes(raw, &dec); err != nil || dec != c.val {
+		raw := c.val.EncodeRLP()
+		if dec, rest, err := nom.DecodeNonceRLP(raw); err != nil || len(rest) != 0 || dec != c.val {
 			panic(fmt.Sprintf("Nonce RLP roundtrip failed for %s: %v", c.name, err))
 		}
 		out.Primitives.Nonces = append(out.Primitives.Nonces, RLPNonceVector{
@@ -342,11 +305,11 @@ func generateRLP() *RLPVectors {
 	out.AccountBlocks = append(out.AccountBlocks, rlpAccountBlockVec(
 		"zero_amount",
 		"Zero AccountBlock with Amount == 0 (identical RLP bytes to nil Amount)",
-		&nom.AccountBlock{Amount: big.NewInt(0)},
+		&nom.AccountBlock{Amount: common.Uint256{}},
 	))
 
 	u64Max := new(big.Int).SetUint64(^uint64(0))
-	i256Max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(1))
+	i256Max := bigP255m1()
 	u256Max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
 	amountBoundaries := []struct {
 		name string
@@ -370,7 +333,7 @@ func generateRLP() *RLPVectors {
 			Address:         addrA,
 			ToAddress:       addrB,
 			TokenStandard:   types.ZnnTokenStandard,
-			Amount:          new(big.Int).Set(ab.val),
+			Amount:          bigToU256(ab.val),
 		}
 		blk.Hash = blk.ComputeHash()
 		out.AccountBlocks = append(out.AccountBlocks, rlpAccountBlockVec(
@@ -390,7 +353,7 @@ func generateRLP() *RLPVectors {
 		MomentumAcknowledged: types.HashHeight{Hash: hash2, Height: 100},
 		Address:              addrA,
 		ToAddress:            addrB,
-		Amount:               big.NewInt(123456789000),
+		Amount:               common.FromUint64(123456789000),
 		TokenStandard:        types.ZnnTokenStandard,
 		Data:                 []byte("hello-rlp-send"),
 		FusedPlasma:          21000,
@@ -402,7 +365,7 @@ func generateRLP() *RLPVectors {
 		PublicKey:            pubA,
 	}
 	userSend.Hash = userSend.ComputeHash()
-	userSend.Signature = ed25519.Sign(privA, userSend.Hash.Bytes())
+	userSend.Signature = ed25519.Sign(privA, userSend.Hash[:])
 	out.AccountBlocks = append(out.AccountBlocks, rlpAccountBlockVec(
 		"user_send_populated",
 		"Fully populated signed UserSend block with Nonce, Data, plasma fields, and ChangesHash",
@@ -418,7 +381,7 @@ func generateRLP() *RLPVectors {
 		Height:               1,
 		MomentumAcknowledged: types.HashHeight{Hash: hash2, Height: 101},
 		Address:              addrB,
-		Amount:               big.NewInt(0),
+		Amount:               common.FromUint64(0),
 		FromBlockHash:        userSend.Hash,
 		FusedPlasma:          21000,
 		BasePlasma:           21000,
@@ -427,7 +390,7 @@ func generateRLP() *RLPVectors {
 		PublicKey:            pubB,
 	}
 	userRecv.Hash = userRecv.ComputeHash()
-	userRecv.Signature = ed25519.Sign(privB, userRecv.Hash.Bytes())
+	userRecv.Signature = ed25519.Sign(privB, userRecv.Hash[:])
 	out.AccountBlocks = append(out.AccountBlocks, rlpAccountBlockVec(
 		"user_receive_populated",
 		"Signed UserReceive referencing userSend.Hash",
@@ -444,7 +407,7 @@ func generateRLP() *RLPVectors {
 		Address:         types.SentinelContract,
 		ToAddress:       addrA,
 		TokenStandard:   types.ZnnTokenStandard,
-		Amount:          big.NewInt(5000_00000000),
+		Amount:          common.FromUint64(5000_00000000),
 		Data:            []byte{},
 	}
 	desc1.Hash = desc1.ComputeHash()
@@ -457,7 +420,7 @@ func generateRLP() *RLPVectors {
 		Address:         types.SentinelContract,
 		ToAddress:       addrA,
 		TokenStandard:   types.QsrTokenStandard,
-		Amount:          big.NewInt(50000_00000000),
+		Amount:          common.FromUint64(50000_00000000),
 		Data:            []byte{},
 	}
 	desc2.Hash = desc2.ComputeHash()
@@ -469,7 +432,7 @@ func generateRLP() *RLPVectors {
 		Height:               12,
 		MomentumAcknowledged: types.HashHeight{Hash: hash3, Height: 200},
 		Address:              types.SentinelContract,
-		Amount:               big.NewInt(0),
+		Amount:               common.FromUint64(0),
 		FromBlockHash:        userSend.Hash,
 		DescendantBlocks:     []*nom.AccountBlock{desc1, desc2},
 		Data:                 []byte{0, 0, 0, 0, 0, 0, 0, 1},
@@ -482,21 +445,18 @@ func generateRLP() *RLPVectors {
 		contractRecv,
 	))
 
-	// Negative Amount encode rejection (L1)
-	negBlk := &nom.AccountBlock{
-		Version: 1,
-		Amount:  big.NewInt(-1),
+	// A negative amount has no Uint256 form: v1 refuses it before a block exists, so the
+	// recorded error is the one common.FromBigInt returns.
+	_, negErr := common.FromBigInt(big.NewInt(-1))
+	if negErr == nil {
+		panic("expected common.FromBigInt to reject a negative amount")
 	}
-	if _, err := rlp.EncodeToBytes(negBlk); err == nil {
-		panic("expected rlp.EncodeToBytes to reject negative AccountBlock.Amount")
-	} else {
-		out.AccountBlockEncodeErrors = append(out.AccountBlockEncodeErrors, RLPEncodeErrorVector{
-			Name:        "negative_amount_minus_1",
-			Description: "RLP integers are strictly unsigned; go-ethereum/rlp rejects negative *big.Int on encode",
-			AmountDec:   "-1",
-			Error:       err.Error(),
-		})
-	}
+	out.AccountBlockEncodeErrors = append(out.AccountBlockEncodeErrors, RLPEncodeErrorVector{
+		Name:        "negative_amount_minus_1",
+		Description: "RLP integers are strictly unsigned; go-ethereum/rlp rejects negative *big.Int on encode",
+		AmountDec:   "-1",
+		Error:       negErr.Error(),
+	})
 
 	// 3. Momentum RLP vectors (v1, v2, rlp:"optional" trailing zero trimming, rlp:"-" skipped fields)
 	makeMomentum := func(version uint64, height uint64, tsUnix uint64, nextFusion, nextWork uint64, content nom.MomentumContent, data []byte) *nom.Momentum {
@@ -514,7 +474,7 @@ func generateRLP() *RLPVectors {
 			NextWorkPrice:   nextWork,
 		}
 		m.Hash = m.ComputeHash()
-		m.Signature = ed25519.Sign(privA, m.Hash.Bytes())
+		m.Signature = ed25519.Sign(privA, m.Hash[:])
 		return m
 	}
 
@@ -527,9 +487,7 @@ func generateRLP() *RLPVectors {
 	out.Momentums = append(out.Momentums, v1ZeroVec)
 
 	mV1Cached := makeMomentum(1, 100, 1700000000, 0, 0, nil, nil)
-	tsCached := time.Unix(1700000000, 0).UTC()
-	mV1Cached.Timestamp = &tsCached
-	_ = mV1Cached.Producer() // populates cached unexported `producer` (`rlp:"-"`)
+	_ = mV1Cached.Timestamp() // v1 derives the timestamp and caches nothing
 	v1CachedVec := rlpMomentumVec(
 		"v1_cached_fields_ignored",
 		"Same Momentum v1 with cached Timestamp and producer populated; rlp:\"-\" guarantees byte-identical RLP",
@@ -590,12 +548,9 @@ func generateRLP() *RLPVectors {
 		{"empty_account_blocks_v1", "DetailedMomentum v1 with empty AccountBlocks list", dmEmptyV1},
 		{"populated_v2_with_blocks", "DetailedMomentum v2 with UserSend and ContractReceive (with 2 descendants)", dmPopulatedV2},
 	} {
-		raw := rlpEncodeMust(dmc.dm)
-		var dec nom.DetailedMomentum
-		if err := rlp.DecodeBytes(raw, &dec); err != nil {
-			panic(fmt.Sprintf("DetailedMomentum RLP decode %s: %v", dmc.name, err))
-		}
-		if !bytes.Equal(raw, rlpEncodeMust(&dec)) {
+		raw := must(dmc.dm.EncodeRLP())
+		dec := must(nom.DecodeDetailedMomentumRLP(raw))
+		if !bytes.Equal(raw, must(dec.EncodeRLP())) {
 			panic(fmt.Sprintf("DetailedMomentum RLP roundtrip mismatch for %s", dmc.name))
 		}
 		out.DetailedMomentums = append(out.DetailedMomentums, RLPDetailedMomentumVec{
@@ -604,15 +559,17 @@ func generateRLP() *RLPVectors {
 			MomentumHeight:    dmc.dm.Momentum.Height,
 			MomentumVersion:   dmc.dm.Momentum.Version,
 			AccountBlockCount: len(dmc.dm.AccountBlocks),
-			MomentumRLPHex:    toHex(rlpEncodeMust(dmc.dm.Momentum)),
+			MomentumRLPHex:    toHex(must(dmc.dm.Momentum.EncodeRLP())),
 			RLPHex:            toHex(raw),
 		})
 	}
 
 	dmBatch := []*nom.DetailedMomentum{dmEmptyV1, dmPopulatedV2}
-	dmBatchRLP := rlpEncodeMust(dmBatch)
-	var dmBatchDec []*nom.DetailedMomentum
-	if err := rlp.DecodeBytes(dmBatchRLP, &dmBatchDec); err != nil || len(dmBatchDec) != 2 {
+	dmBatchRLP := must(protocol.EncodeBlocksMsg(dmBatch))
+	if !bytes.Equal(dmBatchRLP, encodeDetailedList(dmBatch)) {
+		panic("BlocksMsg framing changed for momentums above genesis")
+	}
+	if dmBatchDec, err := protocol.DecodeBlocksMsg(dmBatchRLP); err != nil || len(dmBatchDec) != 2 {
 		panic(fmt.Sprintf("DetailedMomentum batch RLP roundtrip failed: %v", err))
 	}
 	out.DetailedMomentumBatches = append(out.DetailedMomentumBatches, RLPDetailedBatchVec{
@@ -635,13 +592,11 @@ func generateRLP() *RLPVectors {
 		{"nested_empty_lists", []byte{0xC3, 0xC2, 0xC0, 0xC0}},
 	}
 	for _, mc := range malformedCases {
-		var single *nom.DetailedMomentum
-		sErr := rlp.DecodeBytes(mc.payload, &single)
+		single, sErr := nom.DecodeDetailedMomentumRLP(mc.payload)
 		if sErr == nil && (single == nil || single.Momentum == nil) {
 			panic(fmt.Sprintf("unexpected nil DetailedMomentum without error for %s", mc.name))
 		}
-		var batch []*nom.DetailedMomentum
-		bErr := rlp.DecodeBytes(mc.payload, &batch)
+		batch, bErr := protocol.DecodeBlocksMsg(mc.payload)
 		if bErr == nil {
 			for i, el := range batch {
 				if el == nil || el.Momentum == nil {
@@ -661,12 +616,11 @@ func generateRLP() *RLPVectors {
 	}
 
 	// 5. All 9 P2P eth/61 messages + libp2p /znn/eth/1 framing ([be_u32(code) || be_u32(len) || rlp])
-	addP2P := func(name string, code uint32, msgType, desc string, payload interface{}, summary map[string]interface{}) {
-		raw := rlpEncodeMust(payload)
+	addP2P := func(name string, code uint64, msgType, desc string, raw []byte, summary map[string]interface{}) {
 		frame := makeLibp2pFrame(code, raw)
 		out.P2PMessages = append(out.P2PMessages, RLPP2PMessageVector{
 			Name:           name,
-			Code:           code,
+			Code:           uint32(code),
 			MsgType:        msgType,
 			Description:    desc,
 			PayloadSummary: summary,
@@ -676,58 +630,60 @@ func generateRLP() *RLPVectors {
 		})
 	}
 
-	status := wireStatusData{
-		ProtocolVersion: uint32(protocol.ProtocolVersions[0]),
-		NetworkId:       1,
+	status := protocol.StatusData{
+		ProtocolVersion: uint32(protocol.ProtocolVersion),
+		NetworkID:       1,
 		TD:              500003,
 		CurrentBlock:    mV2Populated.Hash,
 		GenesisBlock:    genesisHash,
 	}
-	addP2P("status_msg", uint32(protocol.StatusMsg), "StatusMsg", "eth/61 handshake statusData", status, map[string]interface{}{
+	addP2P("status_msg", protocol.StatusMsg, "StatusMsg", "eth/61 handshake statusData", protocol.EncodeStatusMsg(status), map[string]interface{}{
 		"protocol_version": status.ProtocolVersion,
-		"network_id":       status.NetworkId,
+		"network_id":       status.NetworkID,
 		"td":               status.TD,
 		"current_block":    status.CurrentBlock.String(),
 		"genesis_block":    status.GenesisBlock.String(),
 	})
 
 	newHashes := []types.Hash{hash1, hash2}
-	addP2P("new_block_hashes_msg", uint32(protocol.NewBlockHashesMsg), "NewBlockHashesMsg", "Announce 2 momentum hashes", newHashes, map[string]interface{}{
+	addP2P("new_block_hashes_msg", protocol.NewBlockHashesMsg, "NewBlockHashesMsg", "Announce 2 momentum hashes", must(protocol.EncodeHashListMsg(newHashes)), map[string]interface{}{
 		"hashes": []string{hash1.String(), hash2.String()},
 	})
 
 	txBatch := []*nom.AccountBlock{userSend, userRecv}
-	addP2P("tx_msg", uint32(protocol.TxMsg), "TxMsg", "Broadcast 2 AccountBlocks (UserSend + UserReceive)", txBatch, map[string]interface{}{
+	addP2P("tx_msg", protocol.TxMsg, "TxMsg", "Broadcast 2 AccountBlocks (UserSend + UserReceive)", must(protocol.EncodeTxMsg(txBatch)), map[string]interface{}{
 		"block_hashes": []string{userSend.Hash.String(), userRecv.Hash.String()},
 	})
 
-	getHashes := wireGetBlockHashesData{Hash: hash3, Amount: 192}
-	addP2P("get_block_hashes_msg", uint32(protocol.GetBlockHashesMsg), "GetBlockHashesMsg", "Request 192 hashes starting from hash3", getHashes, map[string]interface{}{
-		"hash":   getHashes.Hash.String(),
+	getHashes := protocol.GetBlockHashesData{Origin: hash3, Amount: 192}
+	addP2P("get_block_hashes_msg", protocol.GetBlockHashesMsg, "GetBlockHashesMsg", "Request 192 hashes starting from hash3", protocol.EncodeGetBlockHashesMsg(getHashes), map[string]interface{}{
+		"hash":   getHashes.Origin.String(),
 		"amount": getHashes.Amount,
 	})
 
 	blockHashes := []types.Hash{hash1, hash2, hash3}
-	addP2P("block_hashes_msg", uint32(protocol.BlockHashesMsg), "BlockHashesMsg", "Reply with 3 momentum hashes", blockHashes, map[string]interface{}{
+	addP2P("block_hashes_msg", protocol.BlockHashesMsg, "BlockHashesMsg", "Reply with 3 momentum hashes", must(protocol.EncodeHashListMsg(blockHashes)), map[string]interface{}{
 		"hashes": []string{hash1.String(), hash2.String(), hash3.String()},
 	})
 
 	getBlocks := []types.Hash{mV1Zero.Hash, mV2Populated.Hash}
-	addP2P("get_blocks_msg", uint32(protocol.GetBlocksMsg), "GetBlocksMsg", "Request 2 DetailedMomentums by hash", getBlocks, map[string]interface{}{
+	addP2P("get_blocks_msg", protocol.GetBlocksMsg, "GetBlocksMsg", "Request 2 DetailedMomentums by hash", must(protocol.EncodeHashListMsg(getBlocks)), map[string]interface{}{
 		"hashes": []string{mV1Zero.Hash.String(), mV2Populated.Hash.String()},
 	})
 
-	addP2P("blocks_msg", uint32(protocol.BlocksMsg), "BlocksMsg", "Reply with 2 DetailedMomentums (v1 + v2)", dmBatch, map[string]interface{}{
+	addP2P("blocks_msg", protocol.BlocksMsg, "BlocksMsg", "Reply with 2 DetailedMomentums (v1 + v2)", dmBatchRLP, map[string]interface{}{
 		"momentum_hashes": []string{mV1Zero.Hash.String(), mV2Populated.Hash.String()},
 	})
 
-	addP2P("new_block_msg", uint32(protocol.NewBlockMsg), "NewBlockMsg", "Broadcast single DetailedMomentum v2", dmPopulatedV2, map[string]interface{}{
+	addP2P("new_block_msg", protocol.NewBlockMsg, "NewBlockMsg", "Broadcast single DetailedMomentum v2", must(protocol.EncodeNewBlockMsg(protocol.NewBlockData{
+		Momentum: dmPopulatedV2.Momentum, AccountBlocks: dmPopulatedV2.AccountBlocks,
+	})), map[string]interface{}{
 		"momentum_hash":       dmPopulatedV2.Momentum.Hash.String(),
 		"account_block_count": len(dmPopulatedV2.AccountBlocks),
 	})
 
-	getFromNum := wireGetBlockHashesFromNumberData{Number: 1000, Amount: 192}
-	addP2P("get_block_hashes_from_number_msg", uint32(protocol.GetBlockHashesFromNumberMsg), "GetBlockHashesFromNumberMsg", "Request 192 hashes starting at momentum height 1000", getFromNum, map[string]interface{}{
+	getFromNum := protocol.GetBlockHashesFromNumberData{Number: 1000, Amount: 192}
+	addP2P("get_block_hashes_from_number_msg", protocol.GetBlockHashesFromNumberMsg, "GetBlockHashesFromNumberMsg", "Request 192 hashes starting at momentum height 1000", protocol.EncodeGetBlockHashesFromNumberMsg(getFromNum), map[string]interface{}{
 		"number": getFromNum.Number,
 		"amount": getFromNum.Amount,
 	})

@@ -128,8 +128,8 @@
  {
   "name": "keygen_nobody_else_may_read_the_genesis",
   "file": "crates/zenon-app/src/bin/devnet_keygen.rs",
-  "find": "&marshal_genesis_json(&genesis), 0o644)",
-  "replace": "&marshal_genesis_json(&genesis), 0o600)",
+  "find": "write_file(&genesis_file, &json, 0o644)",
+  "replace": "write_file(&genesis_file, &json, 0o600)",
   "package": "zenon-app",
   "test_target": "devnet_keygen",
   "test": "devnets_are_those_of_go_v1"
@@ -763,5 +763,86 @@
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "a_url_in_a_wrong_place_is_not_shown"
+ },
+ {
+  "name": "client_reads_a_whole_chunk",
+  "file": "crates/zenon-node/src/rpc/transport/client.rs",
+  "find": "self.take(size.min(room))",
+  "replace": "self.take(size)",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::transport::client::tests::no_more_of_a_chunk_is_read_than_is_kept"
+ },
+ {
+  "name": "client_line_without_a_limit",
+  "file": "crates/zenon-node/src/rpc/transport/client.rs",
+  "find": "if end.unwrap_or(self.buf.len()) >= MAX_LINE_LENGTH {",
+  "replace": "if false {",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::transport::client::tests::a_line_between_chunks_has_a_limit"
+ },
+ {
+  "name": "ended_client_subscriptions_stay",
+  "file": "crates/zenon-node/src/rpc/server/handler.rs",
+  "find": "        subs.retain(|_, sub| !sub.forward_done.is_cancelled());\n",
+  "replace": "",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::server::tests_parity::test_ended_client_subscriptions_are_forgotten"
+ },
+ {
+  "name": "one_more_paired_block",
+  "file": "crates/zenon-node/src/rpc/api/ledger_types.rs",
+  "find": "if depth > MAX_PAIRED_DEPTH {",
+  "replace": "if depth > MAX_PAIRED_DEPTH + 1 {",
+  "package": "zenon-node",
+  "lib": true,
+  "test": "rpc::api::tests::test_account_block_unmarshal_json_paired_blocks_have_a_limit"
+ },
+ {
+  "name": "genesis_is_written_unchecked",
+  "file": "crates/zenon-genesis/src/config.rs",
+  "find": "    check_writable(config)?;\n",
+  "replace": "",
+  "package": "zenon-genesis",
+  "test_target": "go_v1_parity",
+  "test": "a_genesis_that_cannot_be_written_has_the_errors_of_go_v1"
+ },
+ {
+  "name": "genesis_amount_of_77_digits_is_not_written",
+  "file": "crates/zenon-genesis/src/config.rs",
+  "find": "amount.to_dec_string().len() <= MAX_AMOUNT_DIGITS",
+  "replace": "amount.to_dec_string().len() < MAX_AMOUNT_DIGITS",
+  "package": "zenon-genesis",
+  "test_target": "go_v1_parity",
+  "test": "a_genesis_is_written_like_by_go_v1"
+ },
+ {
+  "name": "setvars_escaped_at_in_a_password_hides_the_url",
+  "file": "crates/zenon-app/src/plasma_setvars/rpc.rs",
+  "find": "let hides = Hides::all_of(&url);",
+  "replace": "let hides = Hides(Hides::all_of(&url).0 || trimmed.contains(\"%40\"));",
+  "package": "zenon-app",
+  "test_target": "plasma_setvars",
+  "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "genesishash_panics_without_a_reader",
+  "file": "crates/zenon-app/src/bin/genesishash.rs",
+  "find": "let _ = writeln!(io::stderr(), \"{line}\");",
+  "replace": "eprintln!(\"{line}\");",
+  "package": "zenon-app",
+  "test_target": "cli_smoke",
+  "test": "genesishash_needs_no_reader"
+ },
+ {
+  "name": "genesishash_panics_without_a_reader_of_the_hash",
+  "file": "crates/zenon-app/src/bin/genesishash.rs",
+  "find": "let _ = writeln!(io::stdout(), \"{hash}\");",
+  "replace": "println!(\"{hash}\");",
+  "package": "zenon-app",
+  "test_target": "cli_smoke",
+  "test": "genesishash_needs_no_reader"
  }
 ]

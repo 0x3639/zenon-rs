@@ -7,12 +7,13 @@
 //!
 //! Usage: `genesishash <genesis.json>`
 
-use std::env;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use zenon_genesis::read_genesis_config_from_file;
 
-fn compute_genesis_hash(path: &str) -> Result<String, String> {
+fn compute_genesis_hash(path: &OsStr) -> Result<String, String> {
     let genesis = read_genesis_config_from_file(path).map_err(|err| err.to_string())?;
     let momentum = genesis.get_genesis_momentum();
     if momentum.height != 1 {
@@ -21,30 +22,30 @@ fn compute_genesis_hash(path: &str) -> Result<String, String> {
     Ok(momentum.hash.to_string())
 }
 
-fn run_args<I, S>(args: I) -> ExitCode
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
-    if args.len() != 2 {
-        eprintln!("usage: genesishash <genesis.json>");
+fn run_args(args: &[OsString]) -> ExitCode {
+    let [path] = args else {
+        complain("usage: genesishash <genesis.json>");
         return ExitCode::from(2);
-    }
-    match compute_genesis_hash(&args[1]) {
+    };
+    match compute_genesis_hash(path) {
         Ok(hash) => {
-            println!("{hash}");
+            let _ = writeln!(io::stdout(), "{hash}");
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            complain(&format!("error: {err}"));
             ExitCode::from(1)
         }
     }
 }
 
+/// Whoever closed the output does not want it.
+fn complain(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
 fn main() -> ExitCode {
-    run_args(env::args())
+    run_args(&std::env::args_os().skip(1).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -59,7 +60,7 @@ mod tests {
         let path = dir.path().join("genesis.json");
         std::fs::write(&path, EMBEDDED_GENESIS_JSON).unwrap();
 
-        let hash = compute_genesis_hash(path.to_str().unwrap()).unwrap();
+        let hash = compute_genesis_hash(path.as_os_str()).unwrap();
         assert_eq!(hash.len(), 64);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
 
@@ -72,13 +73,13 @@ mod tests {
     fn rejects_missing_and_empty_paths() {
         let dir = ScratchDir::new("zenon-app-genesishash").unwrap();
         let missing = dir.path().join("missing.json");
-        assert!(compute_genesis_hash(missing.to_str().unwrap()).is_err());
-        assert!(compute_genesis_hash("").is_err());
+        assert!(compute_genesis_hash(missing.as_os_str()).is_err());
+        assert!(compute_genesis_hash(OsStr::new("")).is_err());
     }
 
     #[test]
     fn wrong_arg_count_returns_exit_2() {
-        assert_eq!(run_args(["genesishash"]), ExitCode::from(2));
-        assert_eq!(run_args(["genesishash", "a", "b"]), ExitCode::from(2));
+        assert_eq!(run_args(&[]), ExitCode::from(2));
+        assert_eq!(run_args(&["a".into(), "b".into()]), ExitCode::from(2));
     }
 }

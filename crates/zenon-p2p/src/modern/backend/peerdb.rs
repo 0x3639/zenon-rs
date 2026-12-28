@@ -460,7 +460,7 @@ impl PeerDb {
         let before = inner.map.len();
         let mut groups: BTreeMap<String, Vec<(PeerDbRecord, ModernPeerId)>> = BTreeMap::new();
         inner.map.retain(|key, data| {
-            let id = ModernPeerId::from_bytes(key.clone()).ok();
+            let id = ModernPeerId::from_bytes(key).ok();
             let Some((rec, id)) = decode_record(data).zip(id) else {
                 return false;
             };

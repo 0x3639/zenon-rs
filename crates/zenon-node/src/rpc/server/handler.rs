@@ -171,12 +171,10 @@ impl Handler {
 
     pub fn register_client_sub(&self, sub_id: String, entry: ClientSubEntry) -> Result<(), String> {
         let mut subs = self.client_subs.lock();
-        if let Some(existing) = subs.get(&sub_id) {
-            if !existing.forward_done.is_cancelled() {
-                return Err(
-                    crate::rpc::server::subscription::ERR_DUPLICATE_SUBSCRIPTION_ID.to_owned(),
-                );
-            }
+        // An entry is left behind when its subscription ends.
+        subs.retain(|_, sub| !sub.forward_done.is_cancelled());
+        if subs.contains_key(&sub_id) {
+            return Err(crate::rpc::server::subscription::ERR_DUPLICATE_SUBSCRIPTION_ID.to_owned());
         }
         subs.insert(sub_id, entry);
         Ok(())

@@ -1,7 +1,6 @@
 //! Golden Go-oracle differential parity tests against `testdata/vectors/pow_dp.json`.
 //!
-//! Verifies 100% parity across all sections generated from `github.com/zenon-network/go-zenon`
-//! (`dev`, commit `175f30560fa7347880f0c98cabb1ad27ba849f06`):
+//! Verifies all sections, which `tools/go-oracle` generates from go-zenon-v1:
 //! - 27 protocol constants
 //! - 14 PoW thresholds (post-DP unsigned `u64` vs PR #346 legacy signed `int64` wraparound)
 //! - 12 `CheckPoWNonce` vs `CheckPoWNonceLegacy` checks

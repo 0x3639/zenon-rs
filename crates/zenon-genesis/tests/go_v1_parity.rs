@@ -9,8 +9,9 @@ use serde_json::Value;
 use zenon_abi::definition::VARIABLES_KEY_PREFIX;
 use zenon_abi::GoString;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::math::U256;
 use zenon_common::params::{PlasmaProfile, ProtocolParams};
-use zenon_common::types::PLASMA_CONTRACT;
+use zenon_common::types::{PLASMA_CONTRACT, ZNN_TOKEN_STANDARD};
 use zenon_genesis::{
     check_genesis, decode_genesis_config_json, marshal_genesis_json, new_genesis_concrete,
     GenesisConfig, GenesisImpl, GenesisPillarInfo, PillarContractConfig, EMBEDDED_GENESIS_JSON,
@@ -163,7 +164,7 @@ fn a_genesis_is_written_like_by_go_v1() {
     for case in cases("marshalled") {
         let cfg = decode_genesis_config_json(text(case, "json").as_bytes()).unwrap();
         assert_eq!(
-            marshal_genesis_json(&cfg),
+            marshal_genesis_json(&cfg).unwrap(),
             text(case, "marshalled"),
             "{}",
             text(case, "name")
@@ -184,9 +185,73 @@ fn a_genesis_is_written_like_by_go_v1() {
         ..Default::default()
     };
     assert_eq!(
-        marshal_genesis_json(&cfg),
+        marshal_genesis_json(&cfg).unwrap(),
         text(&VECTORS, "marshalled_name")
     );
+}
+
+/// What is said about a genesis that cannot be written, for one that gets worse from its last entry
+/// to its first: always the newest problem.
+#[test]
+fn a_genesis_that_cannot_be_written_has_the_errors_of_go_v1() {
+    type Spoil = fn(&mut GenesisConfig, U256);
+    let steps: [Spoil; 15] = [
+        |g, _| g.genesis_blocks.as_mut().unwrap().blocks.push(None),
+        |g, amount| {
+            let block = g.genesis_blocks.as_mut().unwrap().blocks[0].as_mut();
+            let balances = &mut block.unwrap().balance_list;
+            balances.insert(ZNN_TOKEN_STANDARD, amount);
+        },
+        |g, _| g.swap_config.as_mut().unwrap().entries.push(None),
+        |g, amount| {
+            let entry = &mut g.swap_config.as_mut().unwrap().entries[0];
+            entry.as_mut().unwrap().qsr = amount;
+        },
+        |g, amount| {
+            let entry = &mut g.swap_config.as_mut().unwrap().entries[0];
+            entry.as_mut().unwrap().znn = amount;
+        },
+        |g, _| g.plasma_config.as_mut().unwrap().fusions.push(None),
+        |g, amount| {
+            let fusion = &mut g.plasma_config.as_mut().unwrap().fusions[0];
+            fusion.as_mut().unwrap().amount = amount;
+        },
+        |g, _| g.token_config.as_mut().unwrap().tokens.push(None),
+        |g, amount| {
+            let token = &mut g.token_config.as_mut().unwrap().tokens[0];
+            token.as_mut().unwrap().max_supply = amount;
+        },
+        |g, amount| {
+            let token = &mut g.token_config.as_mut().unwrap().tokens[0];
+            token.as_mut().unwrap().total_supply = amount;
+        },
+        |g, _| g.pillar_config.as_mut().unwrap().pillars.push(None),
+        |g, amount| {
+            let pillar = &mut g.pillar_config.as_mut().unwrap().pillars[0];
+            let pillar = pillar.as_mut().unwrap();
+            pillar.name = GoString(b"\"\xff".to_vec());
+            pillar.amount = amount;
+        },
+        |g, _| g.pillar_config.as_mut().unwrap().legacy_entries.push(None),
+        |g, _| g.pillar_config.as_mut().unwrap().delegations.push(None),
+        |g, _| {
+            let sporks = g.spork_config.as_mut().unwrap().sporks.as_mut();
+            sporks.unwrap().push(None);
+        },
+    ];
+    let entries = &cases("marshalled")[1];
+    assert_eq!(text(entries, "name"), "entries");
+    let mut cfg = decode_genesis_config_json(text(entries, "json").as_bytes()).unwrap();
+    let too_long = U256::from_dec_str(&format!("1{}", "0".repeat(77))).unwrap();
+    let errors = steps.map(|spoil| {
+        spoil(&mut cfg, too_long);
+        marshal_genesis_json(&cfg).map_err(|err| err.to_string())
+    });
+    let expected: Vec<_> = cases("marshal_errors")
+        .iter()
+        .map(|text| Err(text.as_str().unwrap().to_owned()))
+        .collect();
+    assert_eq!(errors.as_slice(), expected);
 }
 
 /// Every sequence of one to four tokens, on its own and at nesting depth 63: the first of the syntax,

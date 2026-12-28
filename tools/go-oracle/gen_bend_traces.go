@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,27 +11,28 @@ import (
 	"strings"
 	"time"
 
-	g "github.com/zenon-network/go-zenon/chain/genesis/mock"
-	"github.com/zenon-network/go-zenon/chain/nom"
-	"github.com/zenon-network/go-zenon/common"
-	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/dp"
-	"github.com/zenon-network/go-zenon/pow"
-	"github.com/zenon-network/go-zenon/rpc/api"
-	"github.com/zenon-network/go-zenon/rpc/api/embedded"
-	"github.com/zenon-network/go-zenon/verifier"
-	"github.com/zenon-network/go-zenon/vm"
-	"github.com/zenon-network/go-zenon/vm/constants"
-	"github.com/zenon-network/go-zenon/vm/embedded/definition"
-	"github.com/zenon-network/go-zenon/wallet"
-	"github.com/zenon-network/go-zenon/zenon/mock"
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/sentinel"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/spork"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/stake"
+	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
 type BendPlasmaRewardsTraces struct {
-	Meta             VectorMeta            `json:"meta"`
-	BendVersionNote  string                `json:"bend_version_note"`
-	PlasmaScenarios  []BendTraceScenario   `json:"plasma_scenarios"`
-	RewardsScenarios []BendTraceScenario   `json:"rewards_scenarios"`
+	Meta             VectorMeta          `json:"meta"`
+	BendVersionNote  string              `json:"bend_version_note"`
+	PlasmaScenarios  []BendTraceScenario `json:"plasma_scenarios"`
+	RewardsScenarios []BendTraceScenario `json:"rewards_scenarios"`
 }
 
 type BendTraceScenario struct {
@@ -102,22 +101,26 @@ func findBendBinary() string {
 	panic("bend binary not found (set BEND_BIN or install at ~/.bend/bin/bend)")
 }
 
+// bendDir is this repository's test/bend, set by -bend-dir. go-zenon-v1 ships models of its
+// own; the traces check v1 against the models zenon-rs is verified with.
+var bendDir string
+
 func runBendProgram(tag, program string, wantLines int) []string {
 	bendBin := findBendBinary()
-	bendDir, err := filepath.Abs(filepath.Join("..", "..", "test", "bend"))
-	if err != nil {
-		panic(err)
-	}
-	scratchDir, err := os.MkdirTemp(bendDir, ".oracle-h3-"+tag+"-*")
-	if err != nil {
-		panic(err)
-	}
+	scratchDir := must(os.MkdirTemp("", "go-oracle-bend-*"))
 	defer os.RemoveAll(scratchDir)
-
-	progPath := filepath.Join(scratchDir, "driver.bend")
-	if err := os.WriteFile(progPath, []byte(program), 0o644); err != nil {
-		panic(err)
+	models := must(filepath.Glob(filepath.Join(bendDir, "*", "*.bend")))
+	if len(models) == 0 {
+		panic(fmt.Sprintf("no Bend models in -bend-dir %q", bendDir))
 	}
+	for _, model := range models {
+		target := filepath.Join(scratchDir, must(filepath.Rel(bendDir, model)))
+		mustNoErr(os.MkdirAll(filepath.Dir(target), 0o755))
+		mustNoErr(os.WriteFile(target, must(os.ReadFile(model)), 0o644))
+	}
+	mustNoErr(os.Mkdir(filepath.Join(scratchDir, "driver"), 0o755))
+	progPath := filepath.Join(scratchDir, "driver", "driver.bend")
+	mustNoErr(os.WriteFile(progPath, []byte(program), 0o644))
 
 	cmd := exec.Command(bendBin, progPath)
 	var stdout, stderr bytes.Buffer
@@ -142,30 +145,8 @@ func runBendProgram(tag, program string, wantLines int) []string {
 	return lines
 }
 
-// snapshotBendGlobals saves all mutable globals touched by plasma/rewards scenarios.
-func snapshotBendGlobals() func() {
-	restoreBase := snapshotGlobals()
-	savedWUpdate := append([]types.Address(nil), types.EmbeddedWUpdate...)
-	savedMaxEp := constants.MaxRewardEpochsPerCall
-	savedMaxBase := definition.DefaultMaxBasePlasmaInMomentum
-	savedFusedT := definition.DefaultFusedPlasmaTarget
-	savedPowT := definition.DefaultPowPlasmaTarget
-	savedMaxPct := definition.DefaultMaxPriceChangePercent
-	savedDenom := definition.DefaultPriceChangeDenominator
-	return func() {
-		restoreBase()
-		types.EmbeddedWUpdate = savedWUpdate
-		constants.MaxRewardEpochsPerCall = savedMaxEp
-		definition.DefaultMaxBasePlasmaInMomentum = savedMaxBase
-		definition.DefaultFusedPlasmaTarget = savedFusedT
-		definition.DefaultPowPlasmaTarget = savedPowT
-		definition.DefaultMaxPriceChangePercent = savedMaxPct
-		definition.DefaultPriceChangeDenominator = savedDenom
-	}
-}
-
 // =====================================================================
-// Suite 1: Plasma Differential Scenarios (plasma/trace.bend vs go-zenon)
+// Suite 1: Plasma Differential Scenarios (plasma/trace.bend vs go-zenon-v1)
 // =====================================================================
 // Exact lossless scaling fitting Bend's 48-bit immediate Nat limit (2^48 - 1):
 //   - 1 model plasma unit = 1050 real plasma (= 0.5 QSR fusion plasma)
@@ -173,31 +154,37 @@ func snapshotBendGlobals() func() {
 //   - 0.5 QSR (5*10^7 base units) = 1 model unit (exact non-multiple of fuse_unit = 2)
 //   - AccountBlockBasePlasma (21000) = 20 model units (fuse_min = 20 = 10 QSR)
 //   - 1 model difficulty unit = 1,575,000 real difficulty (= 1500 * 1050, so pow_rate = 1)
-//   - dp.MaxPoWPlasmaForAccountBlock = 200,000,000 (2e8 * 1000 * 1000 = 2e14 < 2^48 - 1)
+//   - PostDPMaxPoWPlasmaForAccountBlock = 200,000,000 (2e8 * 1000 * 1000 = 2e14 < 2^48 - 1)
 //   - pow_space = floor(2^64 / 1,575,000) = 11,712,218,459,498
 //   - half_space = floor(2^63 / 1,575,000) = 5,856,109,229,749
 const (
 	plasmaModelScale uint64 = 1050
-	diffModelScale   uint64 = constants.PoWDifficultyPerPlasma * plasmaModelScale // 1,575,000
-	plasmaPowSpace   uint64 = 11_712_218_459_498                                  // floor(2^64 / 1,575,000)
-	plasmaHalfSpace  uint64 = 5_856_109_229_749                                   // floor(2^63 / 1,575,000)
+	diffModelScale   uint64 = 1500 * plasmaModelScale // 1,575,000 (PoWDifficultyPerPlasma = 1500)
+	plasmaPowSpace   uint64 = 11_712_218_459_498      // floor(2^64 / 1,575,000)
+	plasmaHalfSpace  uint64 = 5_856_109_229_749       // floor(2^63 / 1,575,000)
 )
 
-func qsrBigToModel(qsr *big.Int) uint64 {
-	// model = qsr * 2 / 100_000_000 (exact when qsr is a multiple of 0.5 QSR)
-	num := new(big.Int).Mul(qsr, big.NewInt(2))
-	den := big.NewInt(constants.CostPerFusionUnit)
-	q, rem := new(big.Int).QuoRem(num, den, new(big.Int))
-	if rem.Sign() != 0 {
-		panic(fmt.Sprintf("QSR amount %s not representable in 0.5-QSR plasma units", qsr.String()))
+// halfQsr is one model unit: 0.5 QSR buys 1050 plasma.
+const halfQsr = Zexp / 2
+
+func asUint64(v common.Uint256) uint64 {
+	out, ok := v.Uint64()
+	if !ok {
+		panic(fmt.Sprintf("%s exceeds 64 bits", v))
 	}
-	return q.Uint64()
+	return out
 }
 
-func modelToQsrBig(m uint64) *big.Int {
-	// qsr = m * 50_000_000 (exact: 1 model unit = 0.5 QSR)
-	return new(big.Int).Mul(new(big.Int).SetUint64(m), big.NewInt(constants.CostPerFusionUnit/2))
+func qsrToModel(qsr common.Uint256) uint64 {
+	units, rest, err := qsr.DivMod(common.FromUint64(halfQsr))
+	mustNoErr(err)
+	if !rest.IsZero() {
+		panic(fmt.Sprintf("QSR amount %s not representable in 0.5-QSR plasma units", qsr))
+	}
+	return asUint64(units)
 }
+
+func modelToQsr(m uint64) common.Uint256 { return common.FromUint64(m * halfQsr) }
 
 type plasmaParamsSpec struct {
 	maxFusedAcc  uint64
@@ -211,12 +198,29 @@ type plasmaParamsSpec struct {
 	sporkDelay   uint64
 }
 
-func (p plasmaParamsSpec) bend() string {
+// plasmaParams returns the default model parameters under the caps of before or after
+// DynamicPlasmaSpork.
+func (h *plasmaHarness) plasmaParams() plasmaParamsSpec {
+	cfg := h.z.params.Config()
+	return plasmaParamsSpec{
+		maxFusedAcc:  cfg.PreDPMaxFusionPlasmaForAccount / plasmaModelScale, // 10_000
+		fuseExpiry:   cfg.FuseExpirationMomentums,
+		maxBaseInMom: cfg.DefaultMaxBasePlasmaInMomentum / plasmaModelScale,
+		fusedTarget:  cfg.DefaultFusedPlasmaTarget / plasmaModelScale,
+		powTarget:    cfg.DefaultPowPlasmaTarget / plasmaModelScale,
+		maxPct:       uint64(cfg.DefaultMaxPriceChangePercent),
+		priceDenom:   uint64(cfg.DefaultPriceChangeDenominator),
+		sporkAdmin:   0,
+		sporkDelay:   cfg.SporkEnforcementDelay,
+	}
+}
+
+func (p plasmaParamsSpec) bend(cfg common.ProtocolParamsConfig) string {
 	return fmt.Sprintf("P.Params{%s, %s, %s, 1n, 90n, 10000n, %s, %s, 20n, 2n, %s, %s, %s, %s, %s, %s, %s, %s}",
 		bendNat(plasmaPowSpace),
 		bendNat(plasmaHalfSpace),
-		bendNat(dp.MaxDifficultyForAccountBlock/diffModelScale), // 200_000_000
-		bendNat(dp.MaxPoWPlasmaForAccountBlock/plasmaModelScale), // 200_000_000
+		bendNat(cfg.PostDPMaxDifficultyForAccountBlock/diffModelScale),  // 200_000_000
+		bendNat(cfg.PostDPMaxPoWPlasmaForAccountBlock/plasmaModelScale), // 200_000_000
 		bendNat(p.maxFusedAcc),
 		bendNat(p.fuseExpiry),
 		bendNat(p.maxBaseInMom),
@@ -230,11 +234,7 @@ func (p plasmaParamsSpec) bend() string {
 }
 
 type plasmaHarness struct {
-	z        mock.MockZenon
-	sup      *vm.Supervisor
-	ver      verifier.Verifier
-	ledger   *api.LedgerApi
-	plasma   *embedded.PlasmaApi
+	z        *mockChain
 	accounts []*wallet.KeyPair // [0=Spork, 1=User6, 2=User7]
 	fusions  []types.Hash
 	marks    strings.Builder
@@ -243,56 +243,18 @@ type plasmaHarness struct {
 	sporkId  types.Hash
 }
 
-func newPlasmaHarness(name string, fuseExpiry uint64) *plasmaHarness {
-	constants.FuseExpiration = fuseExpiry
-	types.EmbeddedWUpdate = nil // keep momentum heights & base plasma pure
-	ot := newOracleT("bend_plasma_" + name)
-	z := mock.NewMockZenon(ot)
-	return &plasmaHarness{
-		z:        z,
-		sup:      vm.NewSupervisor(z.Chain(), z.Consensus()),
-		ver:      verifier.NewVerifier(z.Chain(), z.Consensus(), vm.CanonicalBasePlasma),
-		ledger:   api.NewLedgerApi(z),
-		plasma:   embedded.NewPlasmaApi(z),
-		accounts: []*wallet.KeyPair{g.Spork, g.User6, g.User7},
-	}
-}
-
-func (h *plasmaHarness) frontierHeight() uint64 {
-	m, err := h.z.Chain().GetFrontierMomentumStore().GetFrontierMomentum()
-	if err != nil {
-		panic(err)
-	}
-	return m.Height
-}
-
-func (h *plasmaHarness) frontierPrices() (uint64, uint64) {
-	m, err := h.z.Chain().GetFrontierMomentumStore().GetFrontierMomentum()
-	if err != nil {
-		panic(err)
-	}
-	if m.Version >= nom.DynamicPlasmaMomentumVersion {
-		return m.NextFusionPrice, m.NextWorkPrice
-	}
-	return dp.MinResourcePrice, dp.MinResourcePrice
+func newPlasmaHarness(z *mockChain) *plasmaHarness {
+	return &plasmaHarness{z: z, accounts: []*wallet.KeyPair{Spork, User6, User7}}
 }
 
 func (h *plasmaHarness) sporkEnforced() bool {
-	active, err := h.z.Chain().GetFrontierMomentumStore().IsSporkActive(types.DynamicPlasmaSpork)
-	if err != nil {
-		panic(err)
-	}
-	return active
+	return h.z.isSporkActive(h.z.params.Config().DynamicPlasmaSporkID)
 }
 
 func (h *plasmaHarness) qsrBalancesModel() []uint64 {
 	out := make([]uint64, len(h.accounts))
 	for i, kp := range h.accounts {
-		bal, err := h.z.Chain().GetFrontierAccountStore(kp.Address).GetBalance(types.QsrTokenStandard)
-		if err != nil {
-			panic(err)
-		}
-		out[i] = qsrBigToModel(bal)
+		out[i] = qsrToModel(h.z.balance(kp.Address, types.QsrTokenStandard))
 	}
 	return out
 }
@@ -300,51 +262,42 @@ func (h *plasmaHarness) qsrBalancesModel() []uint64 {
 func (h *plasmaHarness) fusedModel() []uint64 {
 	out := make([]uint64, len(h.accounts))
 	for i, kp := range h.accounts {
-		amt, err := h.z.Chain().GetFrontierCacheStore().GetStakeBeneficialAmount(kp.Address)
-		if err != nil {
-			panic(err)
-		}
-		out[i] = qsrBigToModel(amt)
+		out[i] = qsrToModel(must(h.z.chainCache.GetBeneficiaryFusedQsr(kp.Address, h.z.frontier().Height)))
 	}
 	return out
 }
 
 func (h *plasmaHarness) usedModel() []uint64 {
 	out := make([]uint64, len(h.accounts))
-	cache := h.z.Chain().GetFrontierCacheStore()
 	for i, kp := range h.accounts {
-		committed, err := cache.GetChainPlasma(kp.Address)
-		if err != nil {
-			panic(err)
+		committed := must(h.z.chainCache.GetChainPlasma(kp.Address, h.z.frontier().Height))
+		withUnconfirmed := withFrontierAccount(h.z, kp.Address, func(as *chain.AccountStore) common.Uint256 {
+			return must(as.ChainPlasma())
+		})
+		used := asUint64(withUnconfirmed) - asUint64(committed)
+		if used%plasmaModelScale != 0 {
+			panic(fmt.Sprintf("used plasma %d of %s is not a multiple of %d", used, kp.Address, plasmaModelScale))
 		}
-		uncommitted, err := h.z.Chain().GetFrontierAccountStore(kp.Address).GetChainPlasma()
-		if err != nil {
-			panic(err)
-		}
-		diff := new(big.Int).Sub(uncommitted, committed)
-		if diff.Sign() < 0 {
-			panic(fmt.Sprintf("negative used plasma for acc %d: %s", i, diff.String()))
-		}
-		if new(big.Int).Mod(diff, big.NewInt(int64(plasmaModelScale))).Sign() != 0 {
-			panic(fmt.Sprintf("used plasma %s not multiple of %d", diff.String(), plasmaModelScale))
-		}
-		out[i] = diff.Uint64() / plasmaModelScale
+		out[i] = used / plasmaModelScale
 	}
 	return out
 }
 
+// activeFusionsCount counts the fusions of this trace that are not cancelled.
 func (h *plasmaHarness) activeFusionsCount() uint64 {
-	_, ctx, err := api.GetFrontierContext(h.z.Chain(), types.PlasmaContract)
-	if err != nil {
-		panic(err)
-	}
 	var count uint64
-	for _, fHash := range h.fusions {
-		// Check if still held by any tracked account
-		for _, kp := range h.accounts {
-			if _, err := definition.GetFusionInfo(ctx.Storage(), kp.Address, fHash); err == nil {
-				count++
-				break
+	for _, kp := range h.accounts {
+		var entries struct {
+			List []struct {
+				ID types.Hash `json:"id"`
+			} `json:"list"`
+		}
+		h.z.rpc(&entries, "embedded.plasma.getEntriesByAddress", kp.Address.String(), 0, 50)
+		for _, entry := range entries.List {
+			for _, id := range h.fusions {
+				if entry.ID == id {
+					count++
+				}
 			}
 		}
 	}
@@ -354,9 +307,19 @@ func (h *plasmaHarness) activeFusionsCount() uint64 {
 func (h *plasmaHarness) pendingCount() uint64 {
 	var count uint64
 	for _, kp := range h.accounts {
-		count += uint64(len(h.z.Chain().GetUncommittedAccountBlocksByAddress(kp.Address)))
+		count += uint64(len(h.z.accounts.GetUncommittedAccountBlocksByAddress(kp.Address)))
 	}
 	return count
+}
+
+func (h *plasmaHarness) mark(accepted bool, actions ...string) bool {
+	if accepted {
+		h.marks.WriteByte('A')
+	} else {
+		h.marks.WriteByte('R')
+	}
+	h.actions = append(h.actions, actions...)
+	return accepted
 }
 
 func (h *plasmaHarness) nodeLine() string {
@@ -377,427 +340,251 @@ func (h *plasmaHarness) nodeLine() string {
 	if h.sporkEnforced() {
 		spBit = 1
 	}
-	fp, wp := h.frontierPrices()
+	frontier := h.z.frontier()
+	fp, wp := pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 	fmt.Fprintf(&b, " fusions %d pending %d h %d spork %d prices %d %d",
-		h.activeFusionsCount(), h.pendingCount(), h.frontierHeight(), spBit, fp, wp)
+		h.activeFusionsCount(), h.pendingCount(), frontier.Height, spBit, fp, wp)
 	return b.String()
 }
 
 func (h *plasmaHarness) tick() {
-	h.z.InsertNewMomentum()
+	h.z.insertMomentum()
 	h.actions = append(h.actions, "P.Tick{}")
-}
-
-func (h *plasmaHarness) settleContractSend(recvAddrs ...types.Address) {
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	for _, addr := range recvAddrs {
-		unr, err := h.ledger.GetUnreceivedBlocksByAddress(addr, 0, 50)
-		if err != nil {
-			panic(err)
-		}
-		for _, blk := range unr.List {
-			h.z.InsertReceiveBlock(blk.AccountBlock.Header(), nil, nil, mock.SkipVmChanges)
-		}
-	}
-	// If any receive blocks were added to account pool, note: InsertReceiveBlock uses
-	// fused plasma until confirmed; for Spork (acc 0) confirm only if requested or leave
-	// ReceiveBlock to settle cleanly via one extra momentum if needed — wait:
-	// let's confirm Spork's refund receive in the SAME 2-momentum window by receiving
-	// right after momentum 1 (when ContractReceive + ContractSend are ALREADY in frontier
-	// after momentum 2 -> wait: ContractSend isn't confirmed until momentum 2!).
-	// Checking: if a refund arrived, we want used[0] == 0 too! So when refund exists,
-	// we confirm it with one Tick AFTER CancelFuse, OR keep Refund receive inside settle!
 }
 
 // buildSignedPlainSend constructs a fully signed plain UserSend block (base=21000)
 // with explicit FusedPlasma, Difficulty, and deterministic Nonce.
-func (h *plasmaHarness) buildSignedPlainSend(fromIdx, toIdx int, fusedReal, diffReal uint64, nonce nom.Nonce) *nom.AccountBlock {
+func (h *plasmaHarness) buildSignedPlainSend(fromIdx, toIdx int, fusedReal, diffReal uint64) *nom.AccountBlock {
 	kp := h.accounts[fromIdx]
-	to := h.accounts[toIdx].Address
-	frMom, err := h.z.Chain().GetFrontierMomentumStore().GetFrontierMomentum()
-	if err != nil {
-		panic(err)
-	}
-	st := h.z.Chain().GetFrontierAccountStore(kp.Address)
-	fr, err := st.Frontier()
-	if err != nil {
-		panic(err)
-	}
-	prevHash := types.ZeroHash
-	height := uint64(1)
-	if fr != nil {
-		prevHash = fr.Hash
-		height = fr.Height + 1
-	}
+	previous := withFrontierAccount(h.z, kp.Address, func(as *chain.AccountStore) types.HashHeight {
+		return must(as.Identifier())
+	})
 	ab := &nom.AccountBlock{
 		Version:              1,
-		ChainIdentifier:      h.z.Chain().ChainIdentifier(),
+		ChainIdentifier:      h.z.params.ChainIdentifier(),
 		BlockType:            nom.BlockTypeUserSend,
-		PreviousHash:         prevHash,
-		Height:               height,
-		MomentumAcknowledged: frMom.Identifier(),
+		PreviousHash:         previous.Hash,
+		Height:               previous.Height + 1,
+		MomentumAcknowledged: h.z.frontier().Identifier(),
 		Address:              kp.Address,
-		ToAddress:            to,
-		Amount:               big.NewInt(0),
+		ToAddress:            h.accounts[toIdx].Address,
 		TokenStandard:        types.ZnnTokenStandard,
 		Data:                 []byte{},
 		FusedPlasma:          fusedReal,
 		Difficulty:           diffReal,
-		Nonce:                nonce,
 	}
-	ab.Hash = ab.ComputeHash()
-	ab.PublicKey = kp.Public
-	ab.Signature = kp.Sign(ab.Hash.Bytes())
+	h.sign(fromIdx, ab)
 	return ab
 }
 
-func powDigest64(ab *nom.AccountBlock) uint64 {
-	dataHash := pow.GetAccountBlockHash(ab)
-	h := types.NewHash(common.JoinBytes(ab.Nonce.Data[:], dataHash.Bytes()))
-	return binary.LittleEndian.Uint64(h.Bytes()[:8])
+func (h *plasmaHarness) sign(fromIdx int, ab *nom.AccountBlock) {
+	kp := h.accounts[fromIdx]
+	ab.Hash = ab.ComputeHash()
+	ab.PublicKey = kp.Public
+	ab.Signature = mustSign(kp, ab.Hash[:])
 }
 
-func mineNonceMeeting(ab *nom.AccountBlock, legacy bool) (nom.Nonce, uint64) {
-	dataHash := pow.GetAccountBlockHash(ab)
+func powDigest64(ab *nom.AccountBlock) uint64 {
+	digest := pow.GetPoWDigest(ab.Nonce, pow.GetDataHash(ab.Address, ab.PreviousHash))
+	return binary.LittleEndian.Uint64(digest[:8])
+}
+
+func mineNonceMeeting(ab *nom.AccountBlock, valid func(*nom.AccountBlock) bool) uint64 {
 	for i := uint64(0); i < 50_000_000; i++ {
-		var n nom.Nonce
-		binary.LittleEndian.PutUint64(n.Data[:], i)
-		ab.Nonce = n
-		var ok bool
-		if legacy {
-			ok = pow.CheckPoWNonceLegacy(ab)
-		} else {
-			ok = pow.CheckPoWNonce(ab)
-		}
-		if ok {
-			h := types.NewHash(common.JoinBytes(n.Data[:], dataHash.Bytes()))
-			d64 := binary.LittleEndian.Uint64(h.Bytes()[:8])
-			return n, d64
+		binary.LittleEndian.PutUint64(ab.Nonce.Data[:], i)
+		if valid(ab) {
+			return powDigest64(ab)
 		}
 	}
-	panic(fmt.Sprintf("failed to mine deterministic PoW nonce for diff=%d legacy=%v", ab.Difficulty, legacy))
+	panic(fmt.Sprintf("failed to mine deterministic PoW nonce for diff=%d", ab.Difficulty))
+}
+
+// call sends a contract call and lets the contract receive it. The send reports false when it
+// is refused at admission.
+func (z *mockChain) call(b *nom.AccountBlock) (send *nom.AccountBlock, sent, succeeded bool) {
+	b.BlockType = nom.BlockTypeUserSend
+	send, err := z.submit(b)
+	if err != nil {
+		return nil, false, false
+	}
+	z.insertMomentums(2)
+	receive := z.blockWhichReceives(send.Hash)
+	return send, true, receive != nil && len(receive.Data) == 8 && binary.BigEndian.Uint64(receive.Data) == 1
 }
 
 func (h *plasmaHarness) doFuse(fromIdx, benIdx int, amountModel uint64) bool {
-	kp := h.accounts[fromIdx]
-	ben := h.accounts[benIdx].Address
-	qsrAmt := modelToQsrBig(amountModel)
-	data := definition.ABIPlasma.PackMethodPanic(definition.FuseMethodName, ben)
-
-	tx, err := h.sup.GenerateFromTemplate(&nom.AccountBlock{
-		BlockType:     nom.BlockTypeUserSend,
-		Address:       kp.Address,
+	action := fmt.Sprintf("P.Fuse{%dn, %dn, %s}", fromIdx, benIdx, bendNat(amountModel))
+	send, sent, ok := h.z.call(&nom.AccountBlock{
+		Address:       h.accounts[fromIdx].Address,
 		ToAddress:     types.PlasmaContract,
 		TokenStandard: types.QsrTokenStandard,
-		Amount:        qsrAmt,
-		Data:          data,
-	}, kp.Signer)
-	actionStr := fmt.Sprintf("P.Fuse{%dn, %dn, %s}", fromIdx, benIdx, bendNat(amountModel))
-	if err != nil {
-		h.marks.WriteByte('R')
-		h.actions = append(h.actions, actionStr)
-		return false
+		Amount:        modelToQsr(amountModel),
+		Data:          pack(plasma.ABI(), "Fuse", h.accounts[benIdx].Address),
+	})
+	if !sent {
+		return h.mark(false, action)
 	}
-	insert := h.z.Chain().AcquireInsert("bend-h3-fuse")
-	err = h.z.Chain().AddAccountBlockTransaction(insert, tx)
-	insert.Unlock()
-	if err != nil {
-		h.marks.WriteByte('R')
-		h.actions = append(h.actions, actionStr)
-		return false
-	}
-
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	cr := snapContractReceive(h.z, tx.Block.Hash, nil)
-	ok := cr != nil && cr.StatusCode == 1
 	if ok {
-		h.fusions = append(h.fusions, tx.Block.Hash)
-		h.marks.WriteByte('A')
-	} else {
-		h.marks.WriteByte('R')
+		h.fusions = append(h.fusions, send.Hash)
 	}
-	h.actions = append(h.actions, "P.Tick{}", actionStr, "P.Tick{}")
-	return ok
+	return h.mark(ok, "P.Tick{}", action, "P.Tick{}")
 }
 
 func (h *plasmaHarness) doCancelFuse(fromIdx, fusionId int, stepIdx int) bool {
 	kp := h.accounts[fromIdx]
-	fHash := types.NewHash([]byte(fmt.Sprintf("nonexistent-fusion-%d", fusionId)))
+	fHash := types.Hash(crypto.SHA3256([]byte(fmt.Sprintf("nonexistent-fusion-%d", fusionId))))
 	if fusionId < len(h.fusions) {
 		fHash = h.fusions[fusionId]
 	}
-	data := definition.ABIPlasma.PackMethodPanic(definition.CancelFuseMethodName, fHash)
-	tx, err := h.sup.GenerateFromTemplate(&nom.AccountBlock{
-		BlockType:     nom.BlockTypeUserSend,
+	action := fmt.Sprintf("P.CancelFuse{%dn, %dn}", fromIdx, fusionId)
+	_, sent, ok := h.z.call(&nom.AccountBlock{
 		Address:       kp.Address,
 		ToAddress:     types.PlasmaContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        big.NewInt(0),
-		Data:          data,
-	}, kp.Signer)
-	actionStr := fmt.Sprintf("P.CancelFuse{%dn, %dn}", fromIdx, fusionId)
-	if err != nil {
-		h.marks.WriteByte('R')
-		h.actions = append(h.actions, actionStr)
-		return false
+		Data:          pack(plasma.ABI(), "CancelFuse", fHash),
+	})
+	if !sent {
+		return h.mark(false, action)
 	}
-	insert := h.z.Chain().AcquireInsert("bend-h3-cancel")
-	err = h.z.Chain().AddAccountBlockTransaction(insert, tx)
-	insert.Unlock()
-	if err != nil {
-		h.marks.WriteByte('R')
-		h.actions = append(h.actions, actionStr)
-		return false
+	if !ok {
+		return h.mark(false, "P.Tick{}", action, "P.Tick{}")
 	}
-
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	cr := snapContractReceive(h.z, tx.Block.Hash, nil)
-	ok := cr != nil && cr.StatusCode == 1
-	if ok {
-		// Receive the refunded QSR and confirm it cleanly so used[from] returns to 0!
-		unr, err := h.ledger.GetUnreceivedBlocksByAddress(kp.Address, 0, 10)
-		if err != nil || len(unr.List) != 1 {
-			panic(fmt.Sprintf("expected 1 QSR refund block for cancel, got %d err=%v", len(unr.List), err))
-		}
-		h.z.InsertReceiveBlock(unr.List[0].AccountBlock.Header(), nil, nil, mock.SkipVmChanges)
-		h.z.InsertNewMomentum()
-		h.marks.WriteByte('A')
-		h.actions = append(h.actions, "P.Tick{}", actionStr, "P.Tick{}", "P.Tick{}")
-		// Direct check matching node_faults.py regex for cancel-refuse-no-amplification
-		h.checks = append(h.checks, fmt.Sprintf("step %d: beneficiary fused plasma after cancel = %v", stepIdx, h.fusedModel()))
-	} else {
-		h.marks.WriteByte('R')
-		h.actions = append(h.actions, "P.Tick{}", actionStr, "P.Tick{}")
+	// Receive the refunded QSR and confirm it, so used[from] returns to 0.
+	if refunds := h.z.receiveAll(kp.Address); len(refunds) != 1 {
+		panic(fmt.Sprintf("expected 1 QSR refund block for cancel, got %d", len(refunds)))
 	}
-	return ok
+	h.z.insertMomentum()
+	// Direct check matching node_faults.py regex for cancel-refuse-no-amplification
+	h.checks = append(h.checks, fmt.Sprintf("step %d: beneficiary fused plasma after cancel = %v", stepIdx, h.fusedModel()))
+	return h.mark(true, "P.Tick{}", action, "P.Tick{}", "P.Tick{}")
 }
 
 // PoW scaling and honest digest mapping (Medium alignment note):
 //   - On-chain, PoW digests are 64-bit unsigned little-endian prefixes of
-//     SHA3-256(nonce || GetAccountBlockHash(block)) compared against
+//     SHA3-256(nonce || GetDataHash(block)) compared against
 //     target = 2^64 - floor(2^64 / diff) (unsigned) or legacy signed-int64 target
 //     when diff >= 2^63 (target_legacy(2^63) = 2).
 //   - In Bend, 1 model difficulty unit = diffModelScale = 1,575,000 real difficulty
 //     (= PoWDifficultyPerPlasma * plasmaModelScale = 1500 * 1050, so pow_rate = 1),
 //     and the target space scales proportionally:
-//       plasmaPowSpace  = floor(2^64 / 1,575,000) = 11,712,218,459,498
-//       plasmaHalfSpace = floor(2^63 / 1,575,000) =  5,856,109,229,749
-//       max_diff_dp     = dp.MaxDifficultyForAccountBlock / 1,575,000 = 200,000,000
+//     plasmaPowSpace  = floor(2^64 / 1,575,000) = 11,712,218,459,498
+//     plasmaHalfSpace = floor(2^63 / 1,575,000) =  5,856,109,229,749
+//     max_diff_dp     = PostDPMaxDifficultyForAccountBlock / 1,575,000 = 200,000,000
 //   - Every scenario passes the REAL scaled digest `powDigest64(ab) / diffModelScale`
 //     derived from the actual block nonce (ZERO synthetic plasmaPowSpace or constant
 //     substitutions):
-//     * "valid_unsigned": mines a real nonce passing pow.CheckPoWNonce(ab); for
-//       diff >= 2, d64 >= 2^64 - 2^64/diffReal implies d64/diffModelScale >=
-//       plasmaPowSpace - 1 >= Pow.target(plasmaPowSpace, diffModel).
-//     * "valid_legacy": mines a real nonce passing pow.CheckPoWNonceLegacy(ab) for
-//       diff = 2^63 (legacy target = 2; Bend Pow.target_legacy(pow_space, half_space,
-//       half_space) = 2), asserting real d64/diffModelScale >= 2.
-//     * "bad_nonce": selects the first small deterministic nonce whose real hash
-//       fails BOTH pow.CheckPoWNonce(ab) AND Bend's Pow.target(plasmaPowSpace, diffModel).
+//   - "valid_unsigned": mines a real nonce passing pow.CheckPoWNonce(ab); for
+//     diff >= 2, d64 >= 2^64 - 2^64/diffReal implies d64/diffModelScale >=
+//     plasmaPowSpace - 1 >= Pow.target(plasmaPowSpace, diffModel).
+//   - "valid_legacy": mines a real nonce passing pow.CheckPoWNonceLegacy(ab) for
+//     diff = 2^63 (legacy target = 2; Bend Pow.target_legacy(pow_space, half_space,
+//     half_space) = 2), asserting real d64/diffModelScale >= 2.
+//   - "bad_nonce": selects the first small deterministic nonce whose real hash
+//     fails BOTH pow.CheckPoWNonce(ab) AND Bend's Pow.target(plasmaPowSpace, diffModel).
 func (h *plasmaHarness) preparePoWDigest(fromIdx int, ab *nom.AccountBlock, diffModel uint64, nonceMode string) uint64 {
 	if ab.Difficulty == 0 {
 		return 0
 	}
-	resign := func(n nom.Nonce) {
-		ab.Nonce = n
-		ab.Hash = ab.ComputeHash()
-		ab.PublicKey = h.accounts[fromIdx].Public
-		ab.Signature = h.accounts[fromIdx].Sign(ab.Hash.Bytes())
-	}
 	switch nonceMode {
 	case "valid_unsigned":
-		n, d64 := mineNonceMeeting(ab, false)
-		resign(n)
+		d64 := mineNonceMeeting(ab, pow.CheckPoWNonce)
+		h.sign(fromIdx, ab)
 		return d64 / diffModelScale
 	case "valid_legacy":
-		n, d64 := mineNonceMeeting(ab, true)
-		resign(n)
-		digestModel := d64 / diffModelScale
+		digestModel := mineNonceMeeting(ab, pow.CheckPoWNonceLegacy) / diffModelScale
+		h.sign(fromIdx, ab)
 		if digestModel < 2 {
 			panic(fmt.Sprintf("mined legacy nonce unexpectedly produced scaled digest %d < 2", digestModel))
 		}
 		return digestModel
 	case "bad_nonce":
 		bendTarget := plasmaPowSpace - plasmaPowSpace/diffModel
-		for i := uint64(0); i < 10000; i++ {
-			var n nom.Nonce
-			binary.LittleEndian.PutUint64(n.Data[:], i)
-			resign(n)
-			if !pow.CheckPoWNonce(ab) {
-				d64 := powDigest64(ab)
-				digestModel := d64 / diffModelScale
-				if digestModel < bendTarget {
-					return digestModel
-				}
-			}
-		}
-		panic(fmt.Sprintf("failed to find deterministic bad_nonce for diff=%d", ab.Difficulty))
+		d64 := mineNonceMeeting(ab, func(b *nom.AccountBlock) bool {
+			return !pow.CheckPoWNonce(b) && powDigest64(b)/diffModelScale < bendTarget
+		})
+		h.sign(fromIdx, ab)
+		return d64 / diffModelScale
 	default:
 		panic("unknown nonceMode: " + nonceMode)
 	}
 }
 
-// doSubmit tests pool admission (verifier.AccountBlock strictPoW=true + supervisor.ApplyBlock).
-func (h *plasmaHarness) doSubmit(fromIdx, toIdx int, fusedModel, diffModel uint64, diffRealOverride uint64, nonceMode string) bool {
-	fusedReal := fusedModel * plasmaModelScale
-	diffReal := diffModel * diffModelScale
-	if diffRealOverride != 0 {
-		diffReal = diffRealOverride
+// buildTraceSend builds the block of a Submit or Confirm action and its Bend arguments.
+func (h *plasmaHarness) buildTraceSend(fromIdx, toIdx int, fusedModel, diffModel, diffReal uint64, nonceMode string) (*nom.AccountBlock, string) {
+	if diffReal == 0 {
+		diffReal = diffModel * diffModelScale
 	}
-	ab := h.buildSignedPlainSend(fromIdx, toIdx, fusedReal, diffReal, nom.Nonce{})
+	ab := h.buildSignedPlainSend(fromIdx, toIdx, fusedModel*plasmaModelScale, diffReal)
 	digestModel := h.preparePoWDigest(fromIdx, ab, diffModel, nonceMode)
-
-	actionStr := fmt.Sprintf("P.Submit{%dn, 20n, %s, %s, %s}",
-		fromIdx, bendNat(fusedModel), bendNat(diffModel), bendNat(digestModel))
-	h.actions = append(h.actions, actionStr)
-
-	// Step 1: verifier.AccountBlock (strictPoW=true, matching pool admission)
-	if err := h.ver.AccountBlock(ab); err != nil {
-		h.marks.WriteByte('R')
-		return false
-	}
-	// Step 2: supervisor.ApplyBlock (enoughPlasma, AvailablePlasma, MaxPlasma)
-	tx, err := h.sup.ApplyBlock(ab)
-	if err != nil {
-		h.marks.WriteByte('R')
-		return false
-	}
-	insert := h.z.Chain().AcquireInsert("bend-h3-submit")
-	err = h.z.Chain().AddAccountBlockTransaction(insert, tx)
-	insert.Unlock()
-	if err != nil {
-		h.marks.WriteByte('R')
-		return false
-	}
-	h.marks.WriteByte('A')
-	return true
+	return ab, fmt.Sprintf("{%dn, 20n, %s, %s, %s}", fromIdx, bendNat(fusedModel), bendNat(diffModel), bendNat(digestModel))
 }
 
-// doConfirm tests standalone in-momentum verification:
-//   - Pre-spork: supervisor.ApplyBlockInMomentum (verifier.AccountBlockInMomentum strictPoW=false + vm.enoughPlasma)
-//   - Post-spork: supervisor.ApplyBlockInMomentum followed by REAL verifier.Momentum(detailed)
-//     against a stateless candidate DetailedMomentum extending the frontier momentum (so
-//     verifier/momentum.go's dp.ValidPrice & MaxBasePlasmaInMomentum checks execute directly
-//     without mutating chain state, matching Bend's stateless Step.confirm).
-func (h *plasmaHarness) doConfirm(fromIdx, toIdx int, fusedModel, diffModel uint64, diffRealOverride uint64, nonceMode string) bool {
-	fusedReal := fusedModel * plasmaModelScale
-	diffReal := diffModel * diffModelScale
-	if diffRealOverride != 0 {
-		diffReal = diffRealOverride
-	}
-	ab := h.buildSignedPlainSend(fromIdx, toIdx, fusedReal, diffReal, nom.Nonce{})
-	digestModel := h.preparePoWDigest(fromIdx, ab, diffModel, nonceMode)
+// doSubmit tests pool admission: the block arrives from outside under the strict PoW rules.
+// diffReal overrides the difficulty when it is no multiple of the model unit.
+func (h *plasmaHarness) doSubmit(fromIdx, toIdx int, fusedModel, diffModel uint64, diffReal uint64, nonceMode string) bool {
+	ab, args := h.buildTraceSend(fromIdx, toIdx, fusedModel, diffModel, diffReal, nonceMode)
+	return h.mark(h.z.admit(ab) == nil, "P.Submit"+args)
+}
 
-	actionStr := fmt.Sprintf("P.Confirm{%dn, 20n, %s, %s, %s}",
-		fromIdx, bendNat(fusedModel), bendNat(diffModel), bendNat(digestModel))
-	h.actions = append(h.actions, actionStr)
+// doConfirm tests a block as part of a momentum:
+//   - Pre-spork: the block is applied with the legacy PoW rules (strictPoW=false).
+//   - Post-spork: a candidate momentum holding the block and extending the frontier is
+//     verified as well, so the ValidPrice and MaxBasePlasmaInMomentum checks run. Nothing is
+//     stored, matching Bend's stateless Step.confirm.
+func (h *plasmaHarness) doConfirm(fromIdx, toIdx int, fusedModel, diffModel uint64, diffReal uint64, nonceMode string) bool {
+	ab, args := h.buildTraceSend(fromIdx, toIdx, fusedModel, diffModel, diffReal, nonceMode)
+	return h.mark(h.confirm(ab) == nil, "P.Confirm"+args)
+}
 
-	// Step 1: supervisor.ApplyBlockInMomentum (AccountBlockInMomentum strictPoW=false + enoughPlasma)
-	tx, err := h.sup.ApplyBlockInMomentum(ab, h.frontierHeight()+1)
-	if err != nil {
-		h.marks.WriteByte('R')
-		return false
+func (h *plasmaHarness) confirm(ab *nom.AccountBlock) error {
+	ms, release := h.z.momentums.GetFrontierMomentumStore()
+	defer release()
+	ctx := h.z.verifierContext(ms)
+	tx, err := h.z.supervisor.ApplyBlock(ctx, ab, supervisor.ApplyOptions{External: true})
+	if err != nil || !h.sporkEnforced() {
+		return err
 	}
-	// Step 2: Post-DynamicPlasmaSpork, verify a real candidate DetailedMomentum via verifier.Momentum
-	// so verifier/momentum.go (plasma.ValidPrice, MaxBasePlasmaInMomentum, Next*Price) executes directly.
-	if h.sporkEnforced() {
-		ms := h.z.Chain().GetFrontierMomentumStore()
-		fm, err := ms.GetFrontierMomentum()
-		if err != nil {
-			panic(err)
-		}
-		cfg, err := ms.GetPlasmaVariables()
-		if err != nil {
-			panic(err)
-		}
-		dpp := dp.NewDynamicPlasma(fm, cfg)
-		bp := dpp.ComputeBasePlasma(tx.Block)
-		hdr := tx.Block.Header()
-		candMom := &nom.Momentum{
-			Version:         nom.DynamicPlasmaMomentumVersion,
-			ChainIdentifier: h.z.Chain().ChainIdentifier(),
+	fm := must(ms.FrontierHeader())
+	fusionPrice, workPrice := pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
+	var vars pow.PlasmaVariables
+	h.z.rpc(&vars, "embedded.plasma.getVariables")
+	usedFusion, usedWork := pow.ComputeBasePlasma(false, tx.Block.FusedPlasma, tx.Block.Difficulty, tx.Block.BasePlasma,
+		fusionPrice, workPrice, true)
+	return verifier.VerifyMomentum(ctx, &nom.DetailedMomentum{
+		Momentum: &nom.Momentum{
+			Version:         h.z.params.Config().MomentumVersionV2,
+			ChainIdentifier: h.z.params.ChainIdentifier(),
 			Height:          fm.Height + 1,
 			PreviousHash:    fm.Hash,
 			TimestampUnix:   fm.TimestampUnix + 10,
-			Content:         nom.MomentumContent{&hdr},
-			NextFusionPrice: dpp.NextFusionPrice(bp.Fusion),
-			NextWorkPrice:   dpp.NextWorkPrice(bp.Pow),
-		}
-		candMom.EnsureCache()
-		detailed := &nom.DetailedMomentum{
-			Momentum:      candMom,
-			AccountBlocks: []*nom.AccountBlock{tx.Block},
-		}
-		if err := h.ver.Momentum(detailed); err != nil {
-			h.marks.WriteByte('R')
-			return false
-		}
-	}
-	h.marks.WriteByte('A')
-	return true
+			Content:         []types.AccountHeader{tx.Block.Header()},
+			NextFusionPrice: pow.NextResourcePrice(fusionPrice, usedFusion, vars.FusedPlasmaTarget, vars),
+			NextWorkPrice:   pow.NextResourcePrice(workPrice, usedWork, vars.PowPlasmaTarget, vars),
+		},
+		AccountBlocks: []*nom.AccountBlock{tx.Block},
+	}, fm.TimestampUnix+10)
 }
 
 func (h *plasmaHarness) doActivateSpork(callerIdx int) bool {
-	kp := h.accounts[callerIdx]
-	data := definition.ABISpork.PackMethodPanic(definition.SporkActivateMethodName, h.sporkId)
-	actionStr := fmt.Sprintf("P.ActivateSpork{%dn}", callerIdx)
-	tx, err := h.sup.GenerateFromTemplate(&nom.AccountBlock{
-		BlockType:     nom.BlockTypeUserSend,
-		Address:       kp.Address,
+	action := fmt.Sprintf("P.ActivateSpork{%dn}", callerIdx)
+	_, sent, ok := h.z.call(&nom.AccountBlock{
+		Address:       h.accounts[callerIdx].Address,
 		ToAddress:     types.SporkContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        big.NewInt(0),
-		Data:          data,
-	}, kp.Signer)
-	if err != nil {
-		h.marks.WriteByte('R')
-		h.actions = append(h.actions, actionStr)
-		return false
+		Data:          pack(spork.ABI(), "ActivateSpork", h.sporkId),
+	})
+	if !sent {
+		return h.mark(false, action)
 	}
-	insert := h.z.Chain().AcquireInsert("bend-h3-spork")
-	err = h.z.Chain().AddAccountBlockTransaction(insert, tx)
-	insert.Unlock()
-	if err != nil {
-		h.marks.WriteByte('R')
-		h.actions = append(h.actions, actionStr)
-		return false
-	}
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	cr := snapContractReceive(h.z, tx.Block.Hash, nil)
-	ok := cr != nil && cr.StatusCode == 1
-	if ok {
-		types.DynamicPlasmaSpork.SporkId = h.sporkId
-		types.ImplementedSporksMap[h.sporkId] = true
-		h.marks.WriteByte('A')
-	} else {
-		h.marks.WriteByte('R')
-	}
-	h.actions = append(h.actions, "P.Tick{}", actionStr, "P.Tick{}")
-	return ok
+	return h.mark(ok, "P.Tick{}", action, "P.Tick{}")
 }
 
-func runPlasmaZeroPlasma() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	h := newPlasmaHarness("zero-plasma", 4)
-	defer h.z.StopPanic()
+func runPlasmaZeroPlasma(z *mockChain) BendTraceScenario {
+	h := newPlasmaHarness(z)
 
-	params := plasmaParamsSpec{
-		maxFusedAcc:  constants.MaxFusionPlasmaForAccount / plasmaModelScale, // 10_000
-		fuseExpiry:   4,
-		maxBaseInMom: definition.DefaultMaxBasePlasmaInMomentum / plasmaModelScale,
-		fusedTarget:  definition.DefaultFusedPlasmaTarget / plasmaModelScale,
-		powTarget:    definition.DefaultPowPlasmaTarget / plasmaModelScale,
-		maxPct:       uint64(definition.DefaultMaxPriceChangePercent),
-		priceDenom:   uint64(definition.DefaultPriceChangeDenominator),
-		sporkAdmin:   0,
-		sporkDelay:   constants.SporkMinHeightDelay,
-	}
+	params := h.plasmaParams()
 	initState := fmt.Sprintf("P.State{%s, %s, [0n, 0n, 0n], Nil{}, Nil{}, %s, 0n, P.Spork{False{}, 0n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, %s}",
-		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.frontierHeight()), params.bend())
+		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.z.frontier().Height), params.bend(z.params.Config()))
 
 	// 1. User6 (0 fused) submits zero-plasma send -> R
 	h.doSubmit(1, 2, 0, 0, 0, "")
@@ -819,7 +606,6 @@ func runPlasmaZeroPlasma() BendTraceScenario {
 	return BendTraceScenario{
 		Rule:         "plasma",
 		Name:         "zero-plasma",
-		FaultHook:    "plasma-zero-accepted",
 		Description:  "Refuses zero-plasma & unbacked-fusion sends, accepts after 10 QSR fusion, enforces uncommitted used plasma until Tick releases it.",
 		Scaling:      map[string]interface{}{"plasma_scale": plasmaModelScale, "qsr_to_model": "qsr * 2 / 1e8", "diff_scale": diffModelScale},
 		BendState:    initState,
@@ -829,24 +615,12 @@ func runPlasmaZeroPlasma() BendTraceScenario {
 	}
 }
 
-func runPlasmaCancelNoAmplification() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	h := newPlasmaHarness("cancel-refuse-no-amplification", 4)
-	defer h.z.StopPanic()
+func runPlasmaCancelNoAmplification(z *mockChain) BendTraceScenario {
+	h := newPlasmaHarness(z)
 
-	params := plasmaParamsSpec{
-		maxFusedAcc:  constants.MaxFusionPlasmaForAccount / plasmaModelScale, // 10_000
-		fuseExpiry:   4,
-		maxBaseInMom: definition.DefaultMaxBasePlasmaInMomentum / plasmaModelScale,
-		fusedTarget:  definition.DefaultFusedPlasmaTarget / plasmaModelScale,
-		powTarget:    definition.DefaultPowPlasmaTarget / plasmaModelScale,
-		maxPct:       uint64(definition.DefaultMaxPriceChangePercent),
-		priceDenom:   uint64(definition.DefaultPriceChangeDenominator),
-		sporkAdmin:   0,
-		sporkDelay:   constants.SporkMinHeightDelay,
-	}
+	params := h.plasmaParams()
 	initState := fmt.Sprintf("P.State{%s, %s, [0n, 0n, 0n], Nil{}, Nil{}, %s, 0n, P.Spork{False{}, 0n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, %s}",
-		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.frontierHeight()), params.bend())
+		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.z.frontier().Height), params.bend(z.params.Config()))
 
 	// 1. Fuse 9 QSR (18 < 20 min) -> R
 	h.doFuse(0, 1, 18)
@@ -870,7 +644,6 @@ func runPlasmaCancelNoAmplification() BendTraceScenario {
 	return BendTraceScenario{
 		Rule:         "plasma",
 		Name:         "cancel-refuse-no-amplification",
-		FaultHook:    "plasma-cancel-keeps-fused",
 		Description:  "Enforces Fuse min (10 QSR) & unit (1 QSR), early & non-owner CancelFuse refusals, owner cancel debiting beneficiary fused plasma to 0, repeat cancel refusal, and post-cancel Submit refusal.",
 		Scaling:      map[string]interface{}{"plasma_scale": plasmaModelScale, "qsr_to_model": "qsr * 2 / 1e8", "diff_scale": diffModelScale},
 		BendState:    initState,
@@ -880,42 +653,30 @@ func runPlasmaCancelNoAmplification() BendTraceScenario {
 	}
 }
 
-func runPlasmaPostSporkPowCap() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	h := newPlasmaHarness("post-spork-pow-cap", 4)
-	defer h.z.StopPanic()
+func runPlasmaPostSporkPowCap(z *mockChain) BendTraceScenario {
+	h := newPlasmaHarness(z)
 
 	// Setup: Spork creates (but does NOT yet activate) the dynamic-plasma spork so ActivateSpork maps 1:1,
 	// and fuses 10 QSR (21,000 plasma = 20 model) to User7 so hybrid fused+PoW Confirm tests real mined PoW.
-	createSend := h.z.InsertSendBlock(&nom.AccountBlock{
-		Address:   g.Spork.Address,
+	created := z.send(&nom.AccountBlock{
+		Address:   Spork.Address,
 		ToAddress: types.SporkContract,
-		Data:      definition.ABISpork.PackMethodPanic(definition.SporkCreateMethodName, "dynamic-plasma", "Enable Dynamic Plasma"),
-	}, nil, mock.SkipVmChanges)
-	h.z.InsertSendBlock(&nom.AccountBlock{
-		Address:       g.Spork.Address,
+		Data:      pack(spork.ABI(), "CreateSpork", "dynamic-plasma", "Enable Dynamic Plasma"),
+	})
+	z.requireSporkID("DynamicPlasmaSpork", created.Hash)
+	z.send(&nom.AccountBlock{
+		Address:       Spork.Address,
 		ToAddress:     types.PlasmaContract,
 		TokenStandard: types.QsrTokenStandard,
-		Amount:        big.NewInt(10 * g.Zexp),
-		Data:          definition.ABIPlasma.PackMethodPanic(definition.FuseMethodName, g.User7.Address),
-	}, nil, mock.SkipVmChanges)
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	h.sporkId = createSend.Hash
+		Amount:        common.FromUint64(10 * Zexp),
+		Data:          pack(plasma.ABI(), "Fuse", User7.Address),
+	})
+	z.insertMomentums(2)
+	h.sporkId = created.Hash
 
-	params := plasmaParamsSpec{
-		maxFusedAcc:  constants.MaxFusionPlasmaForAccount / plasmaModelScale, // 10_000
-		fuseExpiry:   4,
-		maxBaseInMom: definition.DefaultMaxBasePlasmaInMomentum / plasmaModelScale,
-		fusedTarget:  definition.DefaultFusedPlasmaTarget / plasmaModelScale,
-		powTarget:    definition.DefaultPowPlasmaTarget / plasmaModelScale,
-		maxPct:       uint64(definition.DefaultMaxPriceChangePercent),
-		priceDenom:   uint64(definition.DefaultPriceChangeDenominator),
-		sporkAdmin:   0,
-		sporkDelay:   constants.SporkMinHeightDelay,
-	}
+	params := h.plasmaParams()
 	initState := fmt.Sprintf("P.State{%s, %s, [0n, 0n, 0n], Nil{}, Nil{}, %s, 0n, P.Spork{False{}, 0n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, %s}",
-		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.frontierHeight()), params.bend())
+		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.z.frontier().Height), params.bend(z.params.Config()))
 
 	// 1. Unauthorized caller (User6) tries ActivateSpork -> R
 	h.doActivateSpork(1)
@@ -933,8 +694,9 @@ func runPlasmaPostSporkPowCap() BendTraceScenario {
 	}
 	// 7. Post-spork Confirm with diff = 2^63 (real mined legacy nonce!) -> R (PR #346 rejects >= 2^63 post-spork; catches plasma-post-spork-no-pow-cap!)
 	h.doConfirm(2, 1, 0, plasmaHalfSpace, uint64(1)<<63, "valid_legacy")
-	// 8. Post-spork Confirm with diff = dp.MaxDifficultyForAccountBlock + 1,575,000 (real unmined nonce) -> R
-	h.doConfirm(2, 1, 0, dp.MaxDifficultyForAccountBlock/diffModelScale+1, dp.MaxDifficultyForAccountBlock+diffModelScale, "bad_nonce")
+	maxDifficulty := z.params.Config().PostDPMaxDifficultyForAccountBlock
+	// 8. Post-spork Confirm with diff = maxDifficulty + 1,575,000 (real unmined nonce) -> R
+	h.doConfirm(2, 1, 0, maxDifficulty/diffModelScale+1, maxDifficulty+diffModelScale, "bad_nonce")
 	// 9. Post-spork Confirm with valid hybrid fused=18 (18,900) + diff=2 (3,150,000 -> 2,100 PoW plasma) but bad nonce -> R
 	h.doConfirm(2, 1, 18, 2, 0, "bad_nonce")
 	// 10. Post-spork Confirm with valid hybrid fused=18 + diff=2 (3,150,000) and mined nonce -> A
@@ -945,7 +707,6 @@ func runPlasmaPostSporkPowCap() BendTraceScenario {
 	return BendTraceScenario{
 		Rule:         "plasma",
 		Name:         "post-spork-pow-cap",
-		FaultHook:    "plasma-post-spork-no-pow-cap",
 		Description:  "Tests unauthorized spork refusal, PR #346 strict pool cap vs pre-spork legacy 2^63 replay, spork activation + 6-momentum delay, post-spork 2^63 & MaxDifficulty rejection, bad vs valid nonce, and duplicate activation refusal.",
 		Scaling:      map[string]interface{}{"plasma_scale": plasmaModelScale, "qsr_to_model": "qsr * 2 / 1e8", "diff_scale": diffModelScale},
 		BendState:    initState,
@@ -955,74 +716,37 @@ func runPlasmaPostSporkPowCap() BendTraceScenario {
 	}
 }
 
-func runPlasmaDpMultiplier() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	h := newPlasmaHarness("dp-multiplier", 4)
-	defer h.z.StopPanic()
-
-	// Setup: Activate DynamicPlasmaSpork, fuse 50 QSR (105,000 plasma = 100 model) to User6 & User7,
-	// and call SetVariables(210000, 10500, 10500, 50, 1) so 1 send block (21000 = 2x target) ramps price +50%/momentum.
-	_, enf := activateSporkHelper(h.z, types.DynamicPlasmaSpork, "dynamic-plasma", "Enable Dynamic Plasma")
-	for _, ben := range []types.Address{g.User6.Address, g.User7.Address} {
-		h.z.InsertSendBlock(&nom.AccountBlock{
-			Address:       g.Spork.Address,
-			ToAddress:     types.PlasmaContract,
-			TokenStandard: types.QsrTokenStandard,
-			Amount:        big.NewInt(50 * g.Zexp),
-			Data:          definition.ABIPlasma.PackMethodPanic(definition.FuseMethodName, ben),
-		}, nil, mock.SkipVmChanges)
-	}
-	h.z.InsertSendBlock(&nom.AccountBlock{
-		Address:   g.Spork.Address,
-		ToAddress: types.PlasmaContract,
-		Data: definition.ABIPlasma.PackMethodPanic(definition.SetVariablesMethodName,
-			uint64(210_000), uint64(10_500), uint64(10_500), uint8(50), uint8(1)),
-	}, nil, mock.SkipVmChanges)
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	fp0, wp0 := h.frontierPrices()
-	if fp0 != 1000 || wp0 != 1000 {
-		panic(fmt.Sprintf("expected clean 1000/1000 prices at dp-multiplier start, got %d/%d", fp0, wp0))
-	}
-
-	params := plasmaParamsSpec{
-		maxFusedAcc:  dp.MaxFusionPlasmaForAccount / plasmaModelScale, // 200_000_000 post-spork
-		fuseExpiry:   4,
-		maxBaseInMom: 210_000 / plasmaModelScale, // 200
-		fusedTarget:  10_500 / plasmaModelScale,  // 10
-		powTarget:    10_500 / plasmaModelScale,  // 10
-		maxPct:       50,
-		priceDenom:   1,
-		sporkAdmin:   0,
-		sporkDelay:   constants.SporkMinHeightDelay,
-	}
-	initState := fmt.Sprintf("P.State{%s, %s, [0n, 0n, 0n], Nil{}, Nil{}, %s, 0n, P.Spork{True{}, %s}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, %s}",
-		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.frontierHeight()), bendNat(enf), params.bend())
-
-	// 1. User7 submits 1x block (20) at fp=1000 -> A; Tick confirms it & ramps fp: 1000 -> 1500
+// rampPastPending raises fusion_price 1000 -> 1500 -> 2250 while User6 has one 1.5x block
+// pending. v1 refuses a block that is underpriced when it arrives, so a pending block can only
+// become underpriced: ten 2x blocks of Spork fill the momentum it was priced for.
+func (h *plasmaHarness) rampPastPending(confirmAt1500 func()) {
 	h.doSubmit(2, 1, 20, 0, 0, "")
 	h.tick()
-	// 2. User7 submits 2x block (40) at fp=1500 -> A; Tick confirms it & ramps fp: 1500 -> 2250
-	h.doSubmit(2, 1, 40, 0, 0, "")
+	confirmAt1500()
+	for range 10 {
+		h.doSubmit(0, 2, 40, 0, 0, "")
+	}
+	h.doSubmit(1, 2, 30, 0, 0, "")
 	h.tick()
-	// 3. At fp=2250: User6 submits UNDERPRICED 1x block (20) -> Submit accepts into pool (used[1]=20, pending=1)
-	h.doSubmit(1, 2, 20, 0, 0, "")
-	// 4. Tick does NOT include User6's underpriced block! used[1] stays 20, pending stays 1 (H2!), fp decays 2250 -> 1125
-	h.tick()
-	// 5. At fp=1125: direct Confirm of underpriced 1x block (20) via real verifier.Momentum -> R (catches plasma-dp-price-skipped!)
-	h.doConfirm(2, 1, 20, 0, 0, "")
-	// 6. At fp=1125: User7 submits 2x block (40) -> A (used[2]=40, pending=2)
-	h.doSubmit(2, 1, 40, 0, 0, "")
-	// 7. Tick confirms User7's 2x block (used[2] -> 0), keeps User6's underpriced block pending (used[1]=20, pending=1), ramps fp: 1125 -> 1687
+}
+
+func runPlasmaDpMultiplier(z *mockChain) BendTraceScenario {
+	h, initState := setupPostDpHarness(z)
+
+	// 1. User7's 1x block (20) ramps fp 1000 -> 1500. At fp=1500 a direct Confirm of an UNDERPRICED
+	//    1x block (20 < 30) -> R (catches plasma-dp-price-skipped!). Then ten 2x blocks fill a momentum
+	//    that ramps fp 1500 -> 2250 and leaves User6's 1.5x block (30) pending.
+	h.rampPastPending(func() { h.doConfirm(2, 1, 20, 0, 0, "") })
+	// 2. At fp=2250: User7 submits a 3x block (60 >= 45) -> A (used[2]=60, pending=2)
+	h.doSubmit(2, 1, 60, 0, 0, "")
+	// 3. Tick confirms User7's 3x block (used[2] -> 0), keeps User6's now underpriced block pending
+	//    (used[1]=30, pending=1), ramps fp: 2250 -> 3375
 	h.tick()
 
 	return BendTraceScenario{
 		Rule:         "plasma",
 		Name:         "dp-multiplier",
-		FaultHook:    "plasma-dp-price-skipped",
-		Description:  "Ramps Dynamic Plasma fusion_price via SetVariables (1000->1500->2250), proves H2 pool admission keeping used[1]=20 & pending=1 across Tick when underpriced (2250->1125), rejects underpriced Confirm via real verifier.Momentum, and confirms 2x block releasing used[2] while ramping price (1125->1687).",
+		Description:  "Ramps Dynamic Plasma fusion_price via SetVariables (1000->1500->2250->3375), rejects an underpriced Confirm via the real momentum verifier, and keeps User6's block, priced for 1500 but crowded out of a full momentum, pending with used[1]=30 across a Tick at 2250 that confirms a 3x block.",
 		Scaling:      map[string]interface{}{"plasma_scale": plasmaModelScale, "qsr_to_model": "qsr * 2 / 1e8", "diff_scale": diffModelScale},
 		BendState:    initState,
 		BendActions:  h.actions,
@@ -1031,74 +755,61 @@ func runPlasmaDpMultiplier() BendTraceScenario {
 	}
 }
 
-func setupPostDpHarness(name string) (*plasmaHarness, string) {
-	h := newPlasmaHarness(name, 4)
-	_, enf := activateSporkHelper(h.z, types.DynamicPlasmaSpork, "dynamic-plasma", "Enable Dynamic Plasma")
-	for _, ben := range []types.Address{g.User6.Address, g.User7.Address} {
-		h.z.InsertSendBlock(&nom.AccountBlock{
-			Address:       g.Spork.Address,
+// setupPostDpHarness activates DynamicPlasmaSpork, fuses 50 QSR (105,000 plasma = 100 model) to
+// User6 & User7, and calls SetVariables(210000, 10500, 10500, 50, 1) so 1 send block
+// (21000 = 2x target) ramps the price +50%/momentum.
+func setupPostDpHarness(z *mockChain) (*plasmaHarness, string) {
+	h := newPlasmaHarness(z)
+	_, enf := z.activateSpork("DynamicPlasmaSpork", "dynamic-plasma", "Enable Dynamic Plasma")
+	for _, ben := range []types.Address{User6.Address, User7.Address} {
+		z.send(&nom.AccountBlock{
+			Address:       Spork.Address,
 			ToAddress:     types.PlasmaContract,
 			TokenStandard: types.QsrTokenStandard,
-			Amount:        big.NewInt(50 * g.Zexp),
-			Data:          definition.ABIPlasma.PackMethodPanic(definition.FuseMethodName, ben),
-		}, nil, mock.SkipVmChanges)
+			Amount:        common.FromUint64(50 * Zexp),
+			Data:          pack(plasma.ABI(), "Fuse", ben),
+		})
 	}
-	h.z.InsertSendBlock(&nom.AccountBlock{
-		Address:   g.Spork.Address,
+	z.send(&nom.AccountBlock{
+		Address:   Spork.Address,
 		ToAddress: types.PlasmaContract,
-		Data: definition.ABIPlasma.PackMethodPanic(definition.SetVariablesMethodName,
+		Data: pack(plasma.ABI(), "SetVariables",
 			uint64(210_000), uint64(10_500), uint64(10_500), uint8(50), uint8(1)),
-	}, nil, mock.SkipVmChanges)
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	h.z.InsertNewMomentum()
-	fp0, wp0 := h.frontierPrices()
-	if fp0 != 1000 || wp0 != 1000 {
-		panic(fmt.Sprintf("expected clean 1000/1000 prices at %s start, got %d/%d", name, fp0, wp0))
+	})
+	z.insertMomentums(4)
+	if f := z.frontier(); f.NextFusionPrice != 1000 || f.NextWorkPrice != 1000 {
+		panic(fmt.Sprintf("expected clean 1000/1000 prices at the start, got %d/%d", f.NextFusionPrice, f.NextWorkPrice))
 	}
 
-	params := plasmaParamsSpec{
-		maxFusedAcc:  dp.MaxFusionPlasmaForAccount / plasmaModelScale,
-		fuseExpiry:   4,
-		maxBaseInMom: 210_000 / plasmaModelScale,
-		fusedTarget:  10_500 / plasmaModelScale,
-		powTarget:    10_500 / plasmaModelScale,
-		maxPct:       50,
-		priceDenom:   1,
-		sporkAdmin:   0,
-		sporkDelay:   constants.SporkMinHeightDelay,
-	}
+	params := h.plasmaParams()
+	params.maxFusedAcc = z.params.Config().PostDPMaxFusionPlasmaForAccount / plasmaModelScale // 200_000_000
+	params.maxBaseInMom = 210_000 / plasmaModelScale                                          // 200
+	params.fusedTarget = 10_500 / plasmaModelScale                                            // 10
+	params.powTarget = 10_500 / plasmaModelScale                                              // 10
+	params.maxPct = 50
+	params.priceDenom = 1
 	initState := fmt.Sprintf("P.State{%s, %s, [0n, 0n, 0n], Nil{}, Nil{}, %s, 0n, P.Spork{True{}, %s}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, %s}",
-		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(h.frontierHeight()), bendNat(enf), params.bend())
+		bendNatList(h.qsrBalancesModel()), bendNatList(h.fusedModel()), bendNat(z.frontier().Height), bendNat(enf), params.bend(z.params.Config()))
 	return h, initState
 }
 
-// Blocker 2(a): Same-account skip parity (pillar/content_selector.go:325-335 vs plasma.bend Select.blocks).
-func runPlasmaSameAccountSkip() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	h, initState := setupPostDpHarness("same-account-skip")
-	defer h.z.StopPanic()
+// Blocker 2(a): Same-account skip parity (pillar/selector.go vs plasma.bend Select.blocks).
+func runPlasmaSameAccountSkip(z *mockChain) BendTraceScenario {
+	h, initState := setupPostDpHarness(z)
 
-	// 1. Ramp fusion_price: 1000 -> 1500 -> 2250
-	h.doSubmit(2, 1, 20, 0, 0, "")
-	h.tick()
-	h.doSubmit(2, 1, 40, 0, 0, "")
-	h.tick()
-	// 2. At fp=2250: User6 submits UNDERPRICED 1x block (height H, 20) -> A (used[1]=20, pending=1)
-	h.doSubmit(1, 2, 20, 0, 0, "")
-	// 3. At fp=2250: SAME ACCOUNT User6 submits WELL-PRICED 3x block (height H+1, 60 >= 45) -> A (used[1]=80, pending=2)
+	// 1. Ramp fusion_price 1000 -> 1500 -> 2250 past User6's pending 1.5x block (height H, 30 < 45)
+	h.rampPastPending(func() {})
+	// 2. At fp=2250: SAME ACCOUNT User6 submits WELL-PRICED 3x block (height H+1, 60 >= 45) -> A (used[1]=90, pending=2)
 	h.doSubmit(1, 2, 60, 0, 0, "")
-	// 4. At fp=2250: OTHER ACCOUNT User7 submits WELL-PRICED 3x block (60) -> A (used[2]=60, pending=3)
+	// 3. At fp=2250: OTHER ACCOUNT User7 submits WELL-PRICED 3x block (60) -> A (used[2]=60, pending=3)
 	h.doSubmit(2, 1, 60, 0, 0, "")
-	// 5. Tick: skips BOTH User6 blocks (preventing height gap: used[1]=80, pending=2), confirms User7 (used[2]->0, fp: 2250->3375)!
+	// 4. Tick: skips BOTH User6 blocks (preventing height gap: used[1]=90, pending=2), confirms User7 (used[2]->0, fp: 2250->3375)!
 	h.tick()
 
 	return BendTraceScenario{
 		Rule:         "plasma",
 		Name:         "same-account-skip",
-		FaultHook:    "",
-		Description:  "Blocker 2(a): Under elevated fusion_price=2250, User6 submits an underpriced 1x block followed by a well-priced 3x block from the same account while User7 submits a well-priced 3x block; Tick skips BOTH User6 blocks (no height gap, used[1]=80, pending=2) and confirms User7 (used[2]=0, fp=3375).",
+		Description:  "Blocker 2(a): Under elevated fusion_price=2250, User6 has a now underpriced 1.5x block pending and submits a well-priced 3x block from the same account while User7 submits a well-priced 3x block; Tick skips BOTH User6 blocks (no height gap, used[1]=90, pending=2) and confirms User7 (used[2]=0, fp=3375).",
 		Scaling:      map[string]interface{}{"plasma_scale": plasmaModelScale, "qsr_to_model": "qsr * 2 / 1e8", "diff_scale": diffModelScale},
 		BendState:    initState,
 		BendActions:  h.actions,
@@ -1108,10 +819,8 @@ func runPlasmaSameAccountSkip() BendTraceScenario {
 }
 
 // Blocker 2(b): Accepted post-spork Confirm followed by Tick (stateless Confirm parity).
-func runPlasmaConfirmThenTick() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	h, initState := setupPostDpHarness("confirm-then-tick")
-	defer h.z.StopPanic()
+func runPlasmaConfirmThenTick(z *mockChain) BendTraceScenario {
+	h, initState := setupPostDpHarness(z)
 
 	// 1. At fp=1000: accepted post-spork Confirm via verifier.Momentum -> A (stateless; no pending/used/price mutation)
 	h.doConfirm(2, 1, 20, 0, 0, "")
@@ -1128,7 +837,6 @@ func runPlasmaConfirmThenTick() BendTraceScenario {
 	return BendTraceScenario{
 		Rule:         "plasma",
 		Name:         "confirm-then-tick",
-		FaultHook:    "",
 		Description:  "Blocker 2(b): Accepted post-spork Confirm validated via real verifier.Momentum followed immediately by Tick at both fp=1000 and fp=1500, proving stateless Confirm never mutates pending, used, or Tick's momentum pricing (fp decays 1500->1000).",
 		Scaling:      map[string]interface{}{"plasma_scale": plasmaModelScale, "qsr_to_model": "qsr * 2 / 1e8", "diff_scale": diffModelScale},
 		BendState:    initState,
@@ -1139,26 +847,21 @@ func runPlasmaConfirmThenTick() BendTraceScenario {
 }
 
 // =====================================================================
-// Suite 2: Rewards Differential Scenarios (rewards/trace.bend vs go-zenon)
+// Suite 2: Rewards Differential Scenarios (rewards/trace.bend vs go-zenon-v1)
 // =====================================================================
-const znnModelUnit int64 = 500 * g.Zexp // 500 ZNN = 50,000,000,000 base units
+const znnModelUnit = 500 * Zexp // 500 ZNN = 50,000,000,000 base units
 
-func znnBigToModel(znn *big.Int) uint64 {
-	unit := big.NewInt(znnModelUnit)
-	q, rem := new(big.Int).QuoRem(znn, unit, new(big.Int))
-	if rem.Sign() != 0 {
-		panic(fmt.Sprintf("ZNN balance %s not a multiple of 500 ZNN", znn.String()))
+func znnToModel(znn common.Uint256) uint64 {
+	units, rest, err := znn.DivMod(common.FromUint64(znnModelUnit))
+	mustNoErr(err)
+	if !rest.IsZero() {
+		panic(fmt.Sprintf("ZNN balance %s not a multiple of 500 ZNN", znn))
 	}
-	return q.Uint64()
+	return asUint64(units)
 }
 
 type rewardsHarness struct {
-	z           mock.MockZenon
-	sup         *vm.Supervisor
-	ledger      *api.LedgerApi
-	pillarAPI   *embedded.PillarApi
-	sentinelAPI *embedded.SentinelApi
-	stakeAPI    *embedded.StakeApi
+	z           *mockChain
 	accounts    []*wallet.KeyPair
 	pillarNames []string // entity id -> pillar name (for roles Pillar)
 	payouts     []uint64 // cumulative collected reward deposits per account (ZNN for Pillar/Sentinel, QSR for Stake)
@@ -1168,21 +871,11 @@ type rewardsHarness struct {
 	checks      []string
 }
 
-func newRewardsHarness(name string, accounts []*wallet.KeyPair) *rewardsHarness {
-	constants.RewardTimeLimit = 0
-	constants.UpdateMinNumMomentums = 1
-	types.EmbeddedWUpdate = nil // explicit per-contract Update calls
-	ot := newOracleT("bend_rewards_" + name)
-	z := mock.NewMockZenonWithCustomEpochDuration(ot, time.Hour)
+func newRewardsHarness(z *mockChain, accounts []*wallet.KeyPair) *rewardsHarness {
 	return &rewardsHarness{
 		z:           z,
-		sup:         vm.NewSupervisor(z.Chain(), z.Consensus()),
-		ledger:      api.NewLedgerApi(z),
-		pillarAPI:   embedded.NewPillarApi(z, true),
-		sentinelAPI: embedded.NewSentinelApi(z),
-		stakeAPI:    embedded.NewStakeApi(z),
 		accounts:    accounts,
-		pillarNames: []string{g.Pillar1Name, g.Pillar2Name, g.Pillar3Name},
+		pillarNames: []string{Pillar1Name, Pillar2Name, Pillar3Name},
 		payouts:     make([]uint64, len(accounts)),
 	}
 }
@@ -1190,11 +883,7 @@ func newRewardsHarness(name string, accounts []*wallet.KeyPair) *rewardsHarness 
 func (r *rewardsHarness) znnModel() []uint64 {
 	out := make([]uint64, len(r.accounts))
 	for i, kp := range r.accounts {
-		bal, err := r.z.Chain().GetFrontierAccountStore(kp.Address).GetBalance(types.ZnnTokenStandard)
-		if err != nil {
-			panic(err)
-		}
-		out[i] = znnBigToModel(bal)
+		out[i] = znnToModel(r.z.balance(kp.Address, types.ZnnTokenStandard))
 	}
 	return out
 }
@@ -1203,11 +892,7 @@ func (r *rewardsHarness) totalDelegatedModel() uint64 {
 	var total uint64
 	znns := r.znnModel()
 	for i, kp := range r.accounts {
-		del, err := r.pillarAPI.GetDelegatedPillar(kp.Address)
-		if err != nil {
-			panic(err)
-		}
-		if del != nil && del.Name != "" {
+		if del := r.z.delegatedPillar(kp.Address); del != nil && del.Name != "" {
 			total += znns[i]
 		}
 	}
@@ -1215,53 +900,29 @@ func (r *rewardsHarness) totalDelegatedModel() uint64 {
 }
 
 func (r *rewardsHarness) contractSettledEpochCount(contract types.Address) uint64 {
-	_, ctx, err := api.GetFrontierContext(r.z.Chain(), contract)
-	if err != nil {
-		panic(err)
-	}
-	le, err := definition.GetLastEpochUpdate(ctx.Storage())
-	if err != nil {
-		panic(err)
-	}
-	// LastEpoch is -1 before any epoch settled -> count = LastEpoch + 1
-	return uint64(le.LastEpoch + 1)
+	return withFrontierContext(r.z, contract, func(ctx abi_common.VmContext) uint64 {
+		// LastEpoch is -1 before any epoch settled -> count = LastEpoch + 1
+		return uint64(must(abi_common.GetLastEpochUpdate(ctx)).LastEpoch + 1)
+	})
 }
 
-func (r *rewardsHarness) pillarDeps() []uint64 {
+// deposits returns the uncollected ZNN (QSR for the stake contract) of every account.
+func (r *rewardsHarness) deposits(contract string) []uint64 {
 	out := make([]uint64, len(r.accounts))
 	for i, kp := range r.accounts {
-		dep, err := r.pillarAPI.GetUncollectedReward(kp.Address)
-		if err != nil {
-			panic(err)
+		reward := r.z.uncollectedReward(contract, kp.Address)
+		if contract == "stake" {
+			out[i] = reward.Qsr.Uint64()
+		} else {
+			out[i] = reward.Znn.Uint64()
 		}
-		out[i] = dep.Znn.Uint64()
 	}
 	return out
 }
 
-func (r *rewardsHarness) sentinelDeps() []uint64 {
-	out := make([]uint64, len(r.accounts))
-	for i, kp := range r.accounts {
-		dep, err := r.sentinelAPI.GetUncollectedReward(kp.Address)
-		if err != nil {
-			panic(err)
-		}
-		out[i] = dep.Znn.Uint64()
-	}
-	return out
-}
-
-func (r *rewardsHarness) stakeDeps() []uint64 {
-	out := make([]uint64, len(r.accounts))
-	for i, kp := range r.accounts {
-		dep, err := r.stakeAPI.GetUncollectedReward(kp.Address)
-		if err != nil {
-			panic(err)
-		}
-		out[i] = dep.Qsr.Uint64()
-	}
-	return out
-}
+func (r *rewardsHarness) pillarDeps() []uint64   { return r.deposits("pillar") }
+func (r *rewardsHarness) sentinelDeps() []uint64 { return r.deposits("sentinel") }
+func (r *rewardsHarness) stakeDeps() []uint64    { return r.deposits("stake") }
 
 func (r *rewardsHarness) nodeLine() string {
 	var b strings.Builder
@@ -1296,28 +957,22 @@ func (r *rewardsHarness) nodeLine() string {
 }
 
 func (r *rewardsHarness) callContract(callerIdx int, contract types.Address, data []byte) bool {
-	kp := r.accounts[callerIdx]
-	tx, err := r.sup.GenerateFromTemplate(&nom.AccountBlock{
-		BlockType:     nom.BlockTypeUserSend,
-		Address:       kp.Address,
+	_, _, ok := r.z.call(&nom.AccountBlock{
+		Address:       r.accounts[callerIdx].Address,
 		ToAddress:     contract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        big.NewInt(0),
 		Data:          data,
-	}, kp.Signer)
-	if err != nil {
-		return false
+	})
+	return ok
+}
+
+func (r *rewardsHarness) mark(accepted bool, action string) {
+	if accepted {
+		r.marks.WriteByte('A')
+	} else {
+		r.marks.WriteByte('R')
 	}
-	insert := r.z.Chain().AcquireInsert("bend-h3-rewards")
-	err = r.z.Chain().AddAccountBlockTransaction(insert, tx)
-	insert.Unlock()
-	if err != nil {
-		return false
-	}
-	r.z.InsertNewMomentum()
-	r.z.InsertNewMomentum()
-	cr := snapContractReceive(r.z, tx.Block.Hash, nil)
-	return cr != nil && cr.StatusCode == 1
+	r.actions = append(r.actions, action)
 }
 
 func (r *rewardsHarness) doDelegate(backerIdx, pillarId int) {
@@ -1325,89 +980,53 @@ func (r *rewardsHarness) doDelegate(backerIdx, pillarId int) {
 	if pillarId < len(r.pillarNames) {
 		pName = r.pillarNames[pillarId]
 	}
-	ok := r.callContract(backerIdx, types.PillarContract, definition.ABIPillars.PackMethodPanic(definition.DelegateMethodName, pName))
-	if ok {
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
-	}
-	r.actions = append(r.actions, fmt.Sprintf("R.Delegate{%dn, %dn}", backerIdx, pillarId))
+	ok := r.callContract(backerIdx, types.PillarContract, pack(pillar.ABI(), "Delegate", pName))
+	r.mark(ok, fmt.Sprintf("R.Delegate{%dn, %dn}", backerIdx, pillarId))
 }
 
 func (r *rewardsHarness) doUndelegate(backerIdx int) {
-	ok := r.callContract(backerIdx, types.PillarContract, definition.ABIPillars.PackMethodPanic(definition.UndelegateMethodName))
-	if ok {
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
-	}
-	r.actions = append(r.actions, fmt.Sprintf("R.Undelegate{%dn}", backerIdx))
+	ok := r.callContract(backerIdx, types.PillarContract, pack(pillar.ABI(), "Undelegate"))
+	r.mark(ok, fmt.Sprintf("R.Undelegate{%dn}", backerIdx))
 }
 
 func (r *rewardsHarness) doUpdatePillar(pillarId, callerIdx int, giveBlock, giveDel uint8) {
 	pName := r.pillarNames[pillarId]
 	// Keep existing producer & reward addresses
-	pInfo, err := r.pillarAPI.GetByName(pName)
-	if err != nil || pInfo == nil {
-		panic(fmt.Sprintf("pillar %s not found: %v", pName, err))
+	var info struct {
+		Producer types.Address `json:"producerAddress"`
+		Withdraw types.Address `json:"withdrawAddress"`
 	}
-	ok := r.callContract(callerIdx, types.PillarContract, definition.ABIPillars.PackMethodPanic(
-		definition.UpdatePillarMethodName, pName, pInfo.BlockProducingAddress, pInfo.RewardWithdrawAddress, giveBlock, giveDel))
-	if ok {
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
-	}
-	r.actions = append(r.actions, fmt.Sprintf("R.UpdatePillar{%dn, %dn, %dn, %dn}", pillarId, callerIdx, giveBlock, giveDel))
+	r.z.rpc(&info, "embedded.pillar.getByName", pName)
+	ok := r.callContract(callerIdx, types.PillarContract, pack(pillar.ABI(),
+		"UpdatePillar", pName, info.Producer, info.Withdraw, giveBlock, giveDel))
+	r.mark(ok, fmt.Sprintf("R.UpdatePillar{%dn, %dn, %dn, %dn}", pillarId, callerIdx, giveBlock, giveDel))
 }
 
 func (r *rewardsHarness) doRevokeSentinel(entityId, callerIdx int) {
-	ok := r.callContract(callerIdx, types.SentinelContract, definition.ABISentinel.PackMethodPanic(definition.RevokeSentinelMethodName))
-	if ok {
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
-	}
-	r.actions = append(r.actions, fmt.Sprintf("R.Revoke{%dn, %dn}", entityId, callerIdx))
+	ok := r.callContract(callerIdx, types.SentinelContract, pack(sentinel.ABI(), "Revoke"))
+	r.mark(ok, fmt.Sprintf("R.Revoke{%dn, %dn}", entityId, callerIdx))
 }
 
 // doAdvanceEpoch advances momentums cleanly past the end of r.curEpoch (360 momentums per 1-hour epoch).
 func (r *rewardsHarness) doAdvanceEpoch() {
 	r.curEpoch++
-	targetHeight := r.curEpoch*360 + 2
-	r.z.InsertMomentumsTo(targetHeight)
-	r.marks.WriteByte('A')
-	r.actions = append(r.actions, "R.AdvanceEpoch{}")
+	r.z.insertMomentumsTo(r.curEpoch*360 + 2)
+	r.mark(true, "R.AdvanceEpoch{}")
 }
 
 func (r *rewardsHarness) doSettlePillar(blockBudget, delBudget uint64) {
-	ok := r.callContract(3, types.PillarContract, definition.ABIPillars.PackMethodPanic(definition.UpdateMethodName))
-	if ok {
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
-	}
-	r.actions = append(r.actions, fmt.Sprintf("R.SettlePillar{%s, %s}", bendNat(blockBudget), bendNat(delBudget)))
+	ok := r.callContract(3, types.PillarContract, pack(pillar.ABI(), "Update"))
+	r.mark(ok, fmt.Sprintf("R.SettlePillar{%s, %s}", bendNat(blockBudget), bendNat(delBudget)))
 }
 
 func (r *rewardsHarness) doSettleSentinel(budget uint64) {
-	ok := r.callContract(3, types.SentinelContract, definition.ABISentinel.PackMethodPanic(definition.UpdateMethodName))
-	if ok {
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
-	}
-	r.actions = append(r.actions, fmt.Sprintf("R.SettleSentinel{%s}", bendNat(budget)))
+	ok := r.callContract(3, types.SentinelContract, pack(sentinel.ABI(), "Update"))
+	r.mark(ok, fmt.Sprintf("R.SettleSentinel{%s}", bendNat(budget)))
 }
 
 func (r *rewardsHarness) doSettleStake(budget uint64) {
-	ok := r.callContract(3, types.StakeContract, definition.ABIStake.PackMethodPanic(definition.UpdateMethodName))
-	if ok {
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
-	}
-	r.actions = append(r.actions, fmt.Sprintf("R.SettleStake{%s}", bendNat(budget)))
+	ok := r.callContract(3, types.StakeContract, pack(stake.ABI(), "Update"))
+	r.mark(ok, fmt.Sprintf("R.SettleStake{%s}", bendNat(budget)))
 }
 
 func (r *rewardsHarness) doCollect(role string, accIdx int) {
@@ -1426,18 +1045,14 @@ func (r *rewardsHarness) doCollect(role string, accIdx int) {
 	default:
 		panic("unknown role " + role)
 	}
-	ok := r.callContract(accIdx, contract, definition.ABICommon.PackMethodPanic(definition.CollectRewardMethodName))
+	ok := r.callContract(accIdx, contract, pack(abi_common.CommonABI(), "CollectReward"))
 	if ok {
 		// Wait for Token.Mint descendant to confirm (do NOT auto-receive into user ZNN balance
 		// so account ZNN delegation weights remain unchanged during the rewards trace — payouts tracks claimed rewards!)
-		r.z.InsertNewMomentum()
-		r.z.InsertNewMomentum()
+		r.z.insertMomentums(2)
 		r.payouts[accIdx] += before
-		r.marks.WriteByte('A')
-	} else {
-		r.marks.WriteByte('R')
 	}
-	r.actions = append(r.actions, fmt.Sprintf("R.Collect{R.%s{}, %dn}", role, accIdx))
+	r.mark(ok, fmt.Sprintf("R.Collect{R.%s{}, %dn}", role, accIdx))
 }
 
 func defaultMockDelsBend() string {
@@ -1449,19 +1064,17 @@ func mockPillarEntitiesBend(p0Prod, p0Exp uint64) string {
 		p0Prod, p0Exp)
 }
 
-func pillarBudgetsForTotalBlocks(totalProduced, totalExpected uint64) (uint64, uint64) {
-	delPerMom, prodPerMom := constants.PillarRewardPerMomentum(0)
-	return prodPerMom.Uint64() * totalProduced, delPerMom.Uint64() * totalExpected
+func (r *rewardsHarness) pillarBudgetsForTotalBlocks(totalProduced, totalExpected uint64) (uint64, uint64) {
+	delPerMom, prodPerMom := r.z.params.PillarRewardPerMomentum(0)
+	return asUint64(prodPerMom) * totalProduced, asUint64(delPerMom) * totalExpected
 }
 
-func runRewardsDelegationConservation() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	accounts := []*wallet.KeyPair{g.Pillar1, g.Pillar2, g.Pillar3, g.User1, g.User2, g.User3, g.User4, g.User5}
-	r := newRewardsHarness("delegation-conservation", accounts)
-	defer r.z.StopPanic()
+func runRewardsDelegationConservation(z *mockChain) BendTraceScenario {
+	accounts := []*wallet.KeyPair{Pillar1, Pillar2, Pillar3, User1, User2, User3, User4, User5}
+	r := newRewardsHarness(z, accounts)
 
 	// Epoch 0: Pillar1 produces 119/120 (M3.3!), Pillar2 120/120, Pillar3 120/120 (totalProduced=359, totalExpected=360)
-	bb0, db0 := pillarBudgetsForTotalBlocks(359, 360)
+	bb0, db0 := r.pillarBudgetsForTotalBlocks(359, 360)
 	initState := fmt.Sprintf("R.State{%s, %s, Nil{}, [%s], Nil{}, 0n, 0n, 0n, 0n, R.Deposits{Nil{}, Nil{}, Nil{}}, Nil{}, 0n, False{}, False{}, 50n}",
 		bendNatList(r.znnModel()), defaultMockDelsBend(), mockPillarEntitiesBend(119, 120))
 
@@ -1481,7 +1094,6 @@ func runRewardsDelegationConservation() BendTraceScenario {
 	return BendTraceScenario{
 		Rule:         "rewards",
 		Name:         "delegation-conservation",
-		FaultHook:    "rewards-undelegate-keeps-del",
 		Description:  "Closes epoch 0, undelegates User1 (testing repeat Undelegate refusal), settles epoch 0 via H1.2 snapshot with M3.3 119/120 scaling paying User1 even after undelegation, then re-delegates to Pillar2 and refuses unknown pillar.",
 		Scaling:      map[string]interface{}{"znn_unit": znnModelUnit, "reward_unit": 1},
 		BendState:    initState,
@@ -1491,42 +1103,35 @@ func runRewardsDelegationConservation() BendTraceScenario {
 	}
 }
 
-func runRewardsDoubleClaim() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	constants.StakeTimeUnitSec = 600
-	constants.StakeTimeMinSec = 600
-	constants.StakeTimeMaxSec = 7200
-
+func runRewardsDoubleClaim(z *mockChain) BendTraceScenario {
 	// Account 8 (Pillar4) is undelegated at genesis with 0 Pillar/Stake deposits, enabling empty Collect
 	// refusal testing WITHOUT calling CollectReward during setup (so a process-wide rewards-double-claim
 	// fault cannot perturb initial state!).
-	accounts := []*wallet.KeyPair{g.Pillar1, g.Pillar2, g.Pillar3, g.User1, g.User2, g.User3, g.User4, g.User5, g.Pillar4}
-	r := newRewardsHarness("double-claim", accounts)
-	defer r.z.StopPanic()
+	accounts := []*wallet.KeyPair{Pillar1, Pillar2, Pillar3, User1, User2, User3, User4, User5, Pillar4}
+	r := newRewardsHarness(z, accounts)
 
 	// Setup: User1 stakes 500 ZNN (= 1 znnModelUnit, leaving User1 with 11,500 ZNN = 23 units) for 7200s (2 epochs),
 	// then advance past epoch 0 and settle epoch 0 (NO CollectReward in setup!). Initial epoch-0 deposits are
 	// captured directly into Bend's initial Deposits state so User1 starts epoch 1 with constant 23 ZNN across all 12 ticks.
-	stakeSend := r.z.InsertSendBlock(&nom.AccountBlock{
-		Address:       g.User1.Address,
+	stakeSend := z.send(&nom.AccountBlock{
+		Address:       User1.Address,
 		ToAddress:     types.StakeContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        big.NewInt(znnModelUnit),
-		Data:          definition.ABIStake.PackMethodPanic(definition.StakeMethodName, int64(7200)),
-	}, nil, mock.SkipVmChanges)
-	r.z.InsertNewMomentum()
-	r.z.InsertNewMomentum()
-	if cr := snapContractReceive(r.z, stakeSend.Hash, nil); cr == nil || cr.StatusCode != 1 {
+		Amount:        common.FromUint64(znnModelUnit),
+		Data:          pack(stake.ABI(), "Stake", int64(7200)),
+	})
+	z.insertMomentums(2)
+	if cr := snapContractReceive(z, stakeSend.Hash, nil); cr == nil || cr.StatusCode != 1 {
 		panic("failed to create stake in double-claim setup")
 	}
-	r.z.InsertMomentumsTo(362)
-	r.callContract(3, types.PillarContract, definition.ABIPillars.PackMethodPanic(definition.UpdateMethodName))
-	r.callContract(3, types.SentinelContract, definition.ABISentinel.PackMethodPanic(definition.UpdateMethodName))
-	r.callContract(3, types.StakeContract, definition.ABIStake.PackMethodPanic(definition.UpdateMethodName))
+	z.insertMomentumsTo(362)
+	r.callContract(3, types.PillarContract, pack(pillar.ABI(), "Update"))
+	r.callContract(3, types.SentinelContract, pack(sentinel.ABI(), "Update"))
+	r.callContract(3, types.StakeContract, pack(stake.ABI(), "Update"))
 	r.curEpoch = 1
 
-	bb, db := pillarBudgetsForTotalBlocks(360, 360)
-	stakeBudget := constants.StakeQsrRewardPerEpoch(1).Uint64()
+	bb, db := r.pillarBudgetsForTotalBlocks(360, 360)
+	stakeBudget := asUint64(z.params.StakeQsrRewardForEpoch(1))
 	entities := fmt.Sprintf("[%s, R.Entity{3n, R.Stake{}, 3n, True{}, None{}, True{}, 1n, 0n, 0n, 0n, 0n, 0n}]",
 		mockPillarEntitiesBend(120, 120))
 	initState := fmt.Sprintf("R.State{%s, %s, Nil{}, %s, Nil{}, 1n, 1n, 1n, 1n, R.Deposits{%s, Nil{}, %s}, Nil{}, 0n, False{}, False{}, 50n}",
@@ -1553,7 +1158,6 @@ func runRewardsDoubleClaim() BendTraceScenario {
 	return BendTraceScenario{
 		Rule:         "rewards",
 		Name:         "double-claim",
-		FaultHook:    "rewards-double-claim",
 		Description:  "Tests empty Collect refusal (without calling CollectReward in setup), settles Pillar & Stake for epoch 1, verifies H1.3 per-contract deposit isolation on Pillar Collect, and rejects repeat Collect on both Pillar and Stake.",
 		Scaling:      map[string]interface{}{"znn_unit": znnModelUnit, "reward_unit": 1},
 		BendState:    initState,
@@ -1563,89 +1167,82 @@ func runRewardsDoubleClaim() BendTraceScenario {
 	}
 }
 
-func runRewardsRevokedGetsZero() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	// Lock=40s, Revoke=40s (period 80s): both 3560%80==40 and 3240%80==40 hit revoke window!
-	constants.SentinelLockTimeWindow = 40
-	constants.SentinelRevokeTimeWindow = 40
-
-	accounts := []*wallet.KeyPair{g.Pillar1, g.Pillar2, g.Pillar3, g.User1, g.User2, g.User3, g.User4, g.User5, g.Pillar4, g.Pillar5}
-	r := newRewardsHarness("revoked-gets-zero", accounts)
-	defer r.z.StopPanic()
+func runRewardsRevokedGetsZero(z *mockChain) BendTraceScenario {
+	accounts := []*wallet.KeyPair{Pillar1, Pillar2, Pillar3, User1, User2, User3, User4, User5, Pillar4, Pillar5}
+	r := newRewardsHarness(z, accounts)
 
 	// Setup: Activate EpochRewardTermsSpork (M3.2) in epoch 0, deposit QSR for Pillar4 & Pillar5 Sentinels,
 	// advance past epoch 0 and settle epoch 0 so trace starts cleanly at epoch 1 (120/120 for all 3 pillars).
-	activateSporkHelper(r.z, types.EpochRewardTermsSpork, "epoch-reward-terms", "Schedule Pillar split changes for next epoch")
-	for _, kp := range []*wallet.KeyPair{g.Pillar4, g.Pillar5} {
-		r.z.InsertSendBlock(&nom.AccountBlock{
+	z.activateSpork("EpochRewardTermsSpork", "epoch-reward-terms", "Schedule Pillar split changes for next epoch")
+	for _, kp := range []*wallet.KeyPair{Pillar4, Pillar5} {
+		z.send(&nom.AccountBlock{
 			Address:       kp.Address,
 			ToAddress:     types.SentinelContract,
 			TokenStandard: types.QsrTokenStandard,
-			Amount:        new(big.Int).Set(constants.SentinelQsrDepositAmount),
-			Data:          definition.ABISentinel.PackMethodPanic(definition.DepositQsrMethodName),
-		}, nil, mock.SkipVmChanges)
+			Amount:        z.params.Config().SentinelRegisterQsrAmount,
+			Data:          pack(sentinel.ABI(), "DepositQsr"),
+		})
 	}
-	r.z.InsertNewMomentum()
-	r.z.InsertNewMomentum()
+	z.insertMomentums(2)
 
 	// Settle epoch 0 and collect Pillar/Stake/Sentinel epoch-0 baseline? No, simpler: leave epoch-0 deposits
 	// settled & capture them as initial pdeps in Bend State!
-	r.z.InsertMomentumsTo(362)
-	r.callContract(3, types.PillarContract, definition.ABIPillars.PackMethodPanic(definition.UpdateMethodName))
-	r.callContract(3, types.SentinelContract, definition.ABISentinel.PackMethodPanic(definition.UpdateMethodName))
-	r.callContract(3, types.StakeContract, definition.ABIStake.PackMethodPanic(definition.UpdateMethodName))
+	z.insertMomentumsTo(362)
+	r.callContract(3, types.PillarContract, pack(pillar.ABI(), "Update"))
+	r.callContract(3, types.SentinelContract, pack(sentinel.ABI(), "Update"))
+	r.callContract(3, types.StakeContract, pack(stake.ABI(), "Update"))
 	r.curEpoch = 1
 
 	// Register Pillar4 Sentinel early in epoch 1 (confirmed at height 367 -> t = 1000003660, active_secs in ep 1 = 3540 -> 98.3% > 90%)
-	reg4 := r.z.InsertSendBlock(&nom.AccountBlock{
-		Address:       g.Pillar4.Address,
+	reg4 := z.send(&nom.AccountBlock{
+		Address:       Pillar4.Address,
 		ToAddress:     types.SentinelContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        new(big.Int).Set(constants.SentinelZnnRegisterAmount),
-		Data:          definition.ABISentinel.PackMethodPanic(definition.RegisterSentinelMethodName),
-	}, nil, mock.SkipVmChanges)
-	r.z.InsertNewMomentum()
-	r.z.InsertNewMomentum()
-	if cr := snapContractReceive(r.z, reg4.Hash, nil); cr == nil || cr.StatusCode != 1 {
+		Amount:        z.params.Config().SentinelRegisterZnnAmount,
+		Data:          pack(sentinel.ABI(), "Register"),
+	})
+	z.insertMomentums(2)
+	if cr := snapContractReceive(z, reg4.Hash, nil); cr == nil || cr.StatusCode != 1 {
 		panic("failed to register Pillar4 sentinel")
 	}
 
 	// Register Pillar5 Sentinel at EXACT 90.0% cutoff: epoch 1 is [1000003600, 1000007200].
 	// Send at height 396 -> ReceiveBlock runs at height 397 (t = 1000000000 + 396*10 = 1000003960 = 1000003600 + 360).
 	// active_secs = 1000007200 - 1000003960 = 3240 == 90.0% of 3600 -> FAILS strict >90% (M3.1)!
-	r.z.InsertMomentumsTo(396)
-	reg5 := r.z.InsertSendBlock(&nom.AccountBlock{
-		Address:       g.Pillar5.Address,
+	z.insertMomentumsTo(396)
+	reg5 := z.send(&nom.AccountBlock{
+		Address:       Pillar5.Address,
 		ToAddress:     types.SentinelContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        new(big.Int).Set(constants.SentinelZnnRegisterAmount),
-		Data:          definition.ABISentinel.PackMethodPanic(definition.RegisterSentinelMethodName),
-	}, nil, mock.SkipVmChanges)
-	r.z.InsertNewMomentum()
-	r.z.InsertNewMomentum()
-	if cr := snapContractReceive(r.z, reg5.Hash, nil); cr == nil || cr.StatusCode != 1 {
+		Amount:        z.params.Config().SentinelRegisterZnnAmount,
+		Data:          pack(sentinel.ABI(), "Register"),
+	})
+	z.insertMomentums(2)
+	if cr := snapContractReceive(z, reg5.Hash, nil); cr == nil || cr.StatusCode != 1 {
 		panic("failed to register Pillar5 sentinel")
 	}
 	// Verify Pillar5's exact RegistrationTimestamp == 1000003960
-	s5Info, err := r.sentinelAPI.GetByOwner(g.Pillar5.Address)
-	if err != nil || s5Info == nil || s5Info.RegistrationTimestamp != 1000003960 {
-		panic(fmt.Sprintf("expected Pillar5 Sentinel regTs=1000003960, got %+v err=%v", s5Info, err))
+	registeredAt := func(owner types.Address) int64 {
+		var info struct {
+			RegistrationTimestamp int64 `json:"registrationTimestamp"`
+		}
+		z.rpc(&info, "embedded.sentinel.getByOwner", owner.String())
+		return info.RegistrationTimestamp
 	}
-	s4Info, err := r.sentinelAPI.GetByOwner(g.Pillar4.Address)
-	if err != nil || s4Info == nil {
-		panic(fmt.Sprintf("expected Pillar4 Sentinel info, got %+v err=%v", s4Info, err))
+	if at := registeredAt(Pillar5.Address); at != 1000003960 {
+		panic(fmt.Sprintf("expected Pillar5 Sentinel regTs=1000003960, got %d", at))
 	}
 
 	// Advance to just before Pillar4's revoke window near the end of epoch 1:
-	// Choose targetRev4Ts such that (targetRev4Ts - s4Info.RegistrationTimestamp) % 80 == 40
-	// and targetRev4Ts <= 1000007190 and (targetRev4Ts - s4Info.RegistrationTimestamp) > 3240.
+	// Choose targetRev4Ts such that (targetRev4Ts - registration) % 80 == 40
+	// and targetRev4Ts <= 1000007190 and (targetRev4Ts - registration) > 3240.
 	rev4Delta := int64(3480) // 3480 % 80 == 40 (start of revoke window!) and 3480 > 3240 (>90%!)
-	rev4Ts := s4Info.RegistrationTimestamp + rev4Delta
-	rev4RecvHeight := uint64((rev4Ts-mockGenesisTimestamp)/10) + 1
-	r.z.InsertMomentumsTo(rev4RecvHeight - 1)
+	rev4Ts := registeredAt(Pillar4.Address) + rev4Delta
+	rev4RecvHeight := mockHeightAt(rev4Ts)
+	z.insertMomentumsTo(rev4RecvHeight - 1)
 
-	bb, db := pillarBudgetsForTotalBlocks(360, 360)
-	sentZnn, _ := constants.SentinelRewardForEpoch(1)
+	bb, db := r.pillarBudgetsForTotalBlocks(360, 360)
+	sentZnn, _ := z.params.SentinelRewardForEpoch(1)
 
 	entities := fmt.Sprintf("[%s, R.Entity{3n, R.Sentinel{}, 8n, True{}, None{}, True{}, 1n, 0n, %dn, 3600n, 0n, 0n}, R.Entity{4n, R.Sentinel{}, 9n, True{}, None{}, True{}, 1n, 0n, 3240n, 3600n, 0n, 0n}]",
 		mockPillarEntitiesBend(120, 120), rev4Delta)
@@ -1670,21 +1267,20 @@ func runRewardsRevokedGetsZero() BendTraceScenario {
 	r.doUpdatePillar(0, 0, 101, 0)
 	// 7. M3.2: Pillar1 updates split from (0, 100) -> (0, 0) during epoch 2 (EpochRewardTermsSpork schedules at EffectiveEpoch=3!)
 	r.doUpdatePillar(0, 0, 0, 0)
-	// 8. Settle epoch 1 Pillar (M3.2: STILL uses old 0/100 split!) & Sentinel (M3.1: Pillar4 >90% gets 1872 ZNN, Pillar5 ==90% gets 0!)
+	// 8. Settle epoch 1 Pillar (M3.2: STILL uses old 0/100 split!) & Sentinel (M3.1: Pillar4 >90% gets 78 ZNN, Pillar5 ==90% gets 0!)
 	r.doSettlePillar(bb, db)
-	r.doSettleSentinel(sentZnn.Uint64())
+	r.doSettleSentinel(asUint64(sentZnn))
 	// 9. Advance epochs 2 & 3 (cur_epoch: 2 -> 4)
 	r.doAdvanceEpoch()
 	r.doAdvanceEpoch()
 	// 10. Settle epochs 2 & 3 Pillar (M3.2: ep 2 STILL uses 0/100; ep 3 uses NEW 0/0!)
 	r.doSettlePillar(bb, db)
 	// 11. Settle epochs 2 & 3 Sentinel -> revoked Pillar4 & Pillar5 earn ZERO! (catches rewards-revoked-earns!)
-	r.doSettleSentinel(sentZnn.Uint64())
+	r.doSettleSentinel(asUint64(sentZnn))
 
 	return BendTraceScenario{
 		Rule:         "rewards",
 		Name:         "revoked-gets-zero",
-		FaultHook:    "rewards-revoked-earns",
 		Description:  "Tests Sentinel revocation (earns in rev_ep=1 with >90% uptime, 0 in ep 2-3), M3.1 exact 90.0% (3240/3600s) Sentinel exclusion, unauthorized/repeat revoke & invalid >100% UpdatePillar refusal, and M3.2 EpochRewardTermsSpork protecting unsettled ep 1 & in-progress ep 2 before applying new 0/0 split in ep 3.",
 		Scaling:      map[string]interface{}{"znn_unit": znnModelUnit, "reward_unit": 1},
 		BendState:    initState,
@@ -1694,37 +1290,29 @@ func runRewardsRevokedGetsZero() BendTraceScenario {
 	}
 }
 
-func runRewardsEpochRatchet() BendTraceScenario {
-	defer snapshotBendGlobals()()
-	constants.MaxRewardEpochsPerCall = 2
-	constants.StakeTimeUnitSec = 3600
-	constants.StakeTimeMinSec = 3600
-	constants.StakeTimeMaxSec = 36000
-
-	accounts := []*wallet.KeyPair{g.Pillar1, g.Pillar2, g.Pillar3, g.User1, g.User2, g.User3, g.User4, g.User5}
-	r := newRewardsHarness("epoch-ratchet", accounts)
-	defer r.z.StopPanic()
+func runRewardsEpochRatchet(z *mockChain) BendTraceScenario {
+	accounts := []*wallet.KeyPair{Pillar1, Pillar2, Pillar3, User1, User2, User3, User4, User5}
+	r := newRewardsHarness(z, accounts)
 
 	// Setup (ALL inside epoch 0, ZERO Update calls in setup so a process-wide rewards-epoch-resettled
 	// fault cannot fire during setup!):
 	//   1. Activate DynamicPlasmaSpork (enabling MaxRewardEpochsPerCall=2 cap on Stake.Update).
 	//   2. User1 stakes 500 ZNN (1 unit) for 36,000s (10 epochs) as sole staker, so StakeQsrRewardPerEpoch
 	//      (10,000 QSR = 1,000,000,000,000) is constant and exact across all settled epochs 0..8.
-	activateSporkHelper(r.z, types.DynamicPlasmaSpork, "dynamic-plasma", "Enable Dynamic Plasma")
-	stakeSend := r.z.InsertSendBlock(&nom.AccountBlock{
-		Address:       g.User1.Address,
+	z.activateSpork("DynamicPlasmaSpork", "dynamic-plasma", "Enable Dynamic Plasma")
+	stakeSend := z.send(&nom.AccountBlock{
+		Address:       User1.Address,
 		ToAddress:     types.StakeContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        big.NewInt(znnModelUnit),
-		Data:          definition.ABIStake.PackMethodPanic(definition.StakeMethodName, int64(36000)),
-	}, nil, mock.SkipVmChanges)
-	r.z.InsertNewMomentum()
-	r.z.InsertNewMomentum()
-	if cr := snapContractReceive(r.z, stakeSend.Hash, nil); cr == nil || cr.StatusCode != 1 {
+		Amount:        common.FromUint64(znnModelUnit),
+		Data:          pack(stake.ABI(), "Stake", int64(36000)),
+	})
+	z.insertMomentums(2)
+	if cr := snapContractReceive(z, stakeSend.Hash, nil); cr == nil || cr.StatusCode != 1 {
 		panic("failed to create stake in epoch-ratchet setup")
 	}
 
-	stakeBudget := constants.StakeQsrRewardPerEpoch(0).Uint64()
+	stakeBudget := asUint64(z.params.StakeQsrRewardForEpoch(0))
 	entities := fmt.Sprintf("[%s, R.Entity{3n, R.Stake{}, 3n, True{}, None{}, True{}, 1n, 0n, 0n, 0n, 0n, 0n}]",
 		mockPillarEntitiesBend(119, 120))
 	initState := fmt.Sprintf("R.State{%s, %s, Nil{}, %s, Nil{}, 0n, 0n, 0n, 0n, R.Deposits{Nil{}, Nil{}, Nil{}}, Nil{}, 0n, True{}, False{}, 2n}",
@@ -1750,7 +1338,6 @@ func runRewardsEpochRatchet() BendTraceScenario {
 	return BendTraceScenario{
 		Rule:         "rewards",
 		Name:         "epoch-ratchet",
-		FaultHook:    "rewards-epoch-resettled",
 		Description:  "Starts cleanly at cur_epoch=0 (zero Update calls in setup), tests H1.1 no-op SettleStake when due==0 before and after settlement, and post-DynamicPlasmaSpork MaxRewardEpochsPerCall=2 cap draining 3 due epochs across two calls (2 then 1).",
 		Scaling:      map[string]interface{}{"znn_unit": znnModelUnit, "reward_unit": 1, "max_ep_per_call": 2},
 		BendState:    initState,
@@ -1796,38 +1383,91 @@ func verifyAndFillBendLines(rule string, scenarios []BendTraceScenario) {
 		}
 	}
 	if len(mismatches) > 0 {
-		panic("Bend-vs-go-zenon differential mismatch:\n" + strings.Join(mismatches, "\n"))
+		panic("Bend-vs-go-zenon-v1 differential mismatch:\n" + strings.Join(mismatches, "\n"))
 	}
 }
 
-func generateBendPlasmaRewardsTraces() *BendPlasmaRewardsTraces {
-	// Ensure no unreferenced error imports
-	_ = errors.New
+// bendScenario is one trace with the protocol parameters it runs under.
+type bendScenario struct {
+	fault     string // the fault in bendFaultSpecs this trace catches, if any
+	configure func(cfg *common.ProtocolParamsConfig)
+	run       func(z *mockChain) BendTraceScenario
+}
 
-	plasmaScenarios := []BendTraceScenario{
-		runPlasmaZeroPlasma(),
-		runPlasmaCancelNoAmplification(),
-		runPlasmaPostSporkPowCap(),
-		runPlasmaDpMultiplier(),
-		runPlasmaSameAccountSkip(),
-		runPlasmaConfirmThenTick(),
+func configurePlasmaTrace(cfg *common.ProtocolParamsConfig) { cfg.FuseExpirationMomentums = 4 }
+
+// configureRewardsTrace gives one-hour epochs that a contract settles as soon as v1 can: it
+// reads a grace period of 0 as "use the default".
+func configureRewardsTrace(more func(cfg *common.ProtocolParamsConfig)) func(cfg *common.ProtocolParamsConfig) {
+	return func(cfg *common.ProtocolParamsConfig) {
+		setEpochDuration(cfg, uint64(time.Hour/time.Second))
+		cfg.EpochUpdateGracePeriodSec = 1
+		cfg.UpdateMinMomentumHeightDiff = 1
+		// v1 pays an epoch's emission over the momentums of that epoch, so the daily amount would
+		// give 24 times the usual reward per momentum and overflow the 48-bit numbers of the model.
+		for i, daily := range cfg.NetworkZnnRewardConfig {
+			hourly, _, err := daily.DivMod(common.FromUint64(24))
+			mustNoErr(err)
+			cfg.NetworkZnnRewardConfig[i] = hourly
+		}
+		if more != nil {
+			more(cfg)
+		}
+	}
+}
+
+var plasmaTraces = []bendScenario{
+	{"plasma-zero-accepted", configurePlasmaTrace, runPlasmaZeroPlasma},
+	{"plasma-cancel-keeps-fused", configurePlasmaTrace, runPlasmaCancelNoAmplification},
+	{"plasma-post-spork-no-pow-cap", configurePlasmaTrace, runPlasmaPostSporkPowCap},
+	{"plasma-dp-price-skipped", configurePlasmaTrace, runPlasmaDpMultiplier},
+	{"", configurePlasmaTrace, runPlasmaSameAccountSkip},
+	{"", configurePlasmaTrace, runPlasmaConfirmThenTick},
+}
+
+var rewardsTraces = []bendScenario{
+	{"rewards-undelegate-keeps-del", configureRewardsTrace(nil), runRewardsDelegationConservation},
+	{"rewards-double-claim", configureRewardsTrace(func(cfg *common.ProtocolParamsConfig) {
+		cfg.StakeTimeUnitSec, cfg.StakeTimeMinSec, cfg.StakeTimeMaxSec = 600, 600, 7200
+	}), runRewardsDoubleClaim},
+	{"rewards-revoked-earns", configureRewardsTrace(func(cfg *common.ProtocolParamsConfig) {
+		// 40 s locked, then 40 s revocable: both 3560%80==40 and 3240%80==40 hit the revoke window.
+		cfg.SentinelLockTimeSec, cfg.SentinelRevokeThresholdSec = 80, 40
+	}), runRewardsRevokedGetsZero},
+	{"rewards-epoch-resettled", configureRewardsTrace(func(cfg *common.ProtocolParamsConfig) {
+		cfg.MaxRewardEpochsPerCall = 2
+		cfg.StakeTimeUnitSec, cfg.StakeTimeMinSec, cfg.StakeTimeMaxSec = 3600, 3600, 36000
+	}), runRewardsEpochRatchet},
+}
+
+// runBendScenario runs one trace. Every Update is an action of the trace itself, so the
+// producing pillars send none.
+func runBendScenario(sc bendScenario) BendTraceScenario {
+	return runOnMockChain(sc.configure, func(z *mockChain) BendTraceScenario {
+		z.skipUpdates = true
+		trace := sc.run(z)
+		trace.FaultHook = sc.fault
+		return trace
+	})
+}
+
+func generateBendPlasmaRewardsTraces() *BendPlasmaRewardsTraces {
+	var plasmaScenarios, rewardsScenarios []BendTraceScenario
+	for _, sc := range plasmaTraces {
+		plasmaScenarios = append(plasmaScenarios, runBendScenario(sc))
+	}
+	for _, sc := range rewardsTraces {
+		rewardsScenarios = append(rewardsScenarios, runBendScenario(sc))
 	}
 	verifyAndFillBendLines("plasma", plasmaScenarios)
-	populateFaultOverlayResults(plasmaScenarios)
-
-	rewardsScenarios := []BendTraceScenario{
-		runRewardsDelegationConservation(),
-		runRewardsDoubleClaim(),
-		runRewardsRevokedGetsZero(),
-		runRewardsEpochRatchet(),
-	}
 	verifyAndFillBendLines("rewards", rewardsScenarios)
-	populateFaultOverlayResults(rewardsScenarios)
+	all := append(plasmaScenarios, rewardsScenarios...)
+	populateFaultOverlayResults(all)
 
 	return &BendPlasmaRewardsTraces{
 		Meta:             makeMeta("bend_plasma_rewards_traces"),
-		BendVersionNote:  "Verified line-for-line against Bend 2.0.40 (test/bend/{plasma,rewards}/trace.bend) and go-zenon/dev (zenon/mock), with all 8 plasma/rewards faulted_node_line outputs observed via real `go run -overlay` execution against the read-only go-zenon/dev snapshot",
-		PlasmaScenarios:  plasmaScenarios,
-		RewardsScenarios: rewardsScenarios,
+		BendVersionNote:  "Verified line-for-line against Bend 2.0.40 (test/bend/{plasma,rewards}/trace.bend) and go-zenon-v1, with all 8 plasma/rewards faulted_node_line outputs observed by running go-zenon-v1 built with `go build -overlay`",
+		PlasmaScenarios:  all[:len(plasmaScenarios)],
+		RewardsScenarios: all[len(plasmaScenarios):],
 	}
 }

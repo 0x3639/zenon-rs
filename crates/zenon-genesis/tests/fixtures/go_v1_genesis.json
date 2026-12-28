@@ -1852,6 +1852,23 @@
     }
   ],
   "generator": "tools/go-v1-genesis/run.sh",
+  "marshal_errors": [
+    "genesis: nil genesis block config at index 2",
+    "genesis block z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n balance zts1znnxxxxxxxxxxxxx9z4ulx: genesis: invalid uint256 amount: jsonx: amount exceeds maximum digits",
+    "genesis: invalid swap entry: nil at index 2",
+    "swap 6262626262626262626262626262626262626262626262626262626262626262 qsr: genesis: invalid uint256 amount: jsonx: amount exceeds maximum digits",
+    "swap 6262626262626262626262626262626262626262626262626262626262626262 znn: genesis: invalid uint256 amount: jsonx: amount exceeds maximum digits",
+    "genesis: invalid fusion entry: nil at index 1",
+    "fusion 2121212121212121212121212121212121212121212121212121212121212121 amount: genesis: invalid uint256 amount: jsonx: amount exceeds maximum digits",
+    "genesis: invalid token entry at index 2",
+    "token zts1znnxxxxxxxxxxxxx9z4ulx maxSupply: genesis: invalid uint256 amount: jsonx: amount exceeds maximum digits",
+    "token zts1znnxxxxxxxxxxxxx9z4ulx totalSupply: genesis: invalid uint256 amount: jsonx: amount exceeds maximum digits",
+    "genesis: invalid pillar entry: nil at index 1",
+    "pillar \"\\\"\\xff\" amount: genesis: invalid uint256 amount: jsonx: amount exceeds maximum digits",
+    "genesis: invalid legacy pillar entry at index 1",
+    "genesis: invalid delegation entry at index 1",
+    "genesis: invalid spork entry: nil at index 1"
+  ],
   "marshalled": [
     {
       "name": "canonical",
