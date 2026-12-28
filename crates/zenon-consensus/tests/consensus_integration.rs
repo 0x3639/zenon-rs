@@ -23,7 +23,7 @@ use std::error::Error as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use zenon_chain::ChainError;
+use zenon_chain::{ChainError, MomentumEventListener};
 use zenon_common::crypto::{ed25519_public_key, ed25519_sign};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::logs::SaveLogs;
@@ -198,7 +198,10 @@ fn election_manager_errors_caching_and_prewarming() {
 struct WalkedStore {
     chain: Arc<InMemoryMomentumStore>,
     walks: Arc<Mutex<Vec<Vec<u64>>>>,
+    details: DetailsAt,
 }
+
+type DetailsAt = Arc<dyn Fn(u64) -> Vec<PillarDelegationDetail> + Send + Sync>;
 
 impl ConsensusMomentumStore for WalkedStore {
     fn get_frontier_momentum(&self) -> Result<Option<Momentum>, ChainError> {
@@ -227,11 +230,12 @@ impl ConsensusMomentumStore for WalkedStore {
 
     fn delegation_stepper(&self) -> Option<Box<dyn DelegationStepper>> {
         self.walks.lock().push(Vec::new());
-        Some(Box::new(Walk(Arc::clone(&self.walks))))
+        let walk = Walk(Arc::clone(&self.walks), Arc::clone(&self.details));
+        Some(Box::new(walk))
     }
 }
 
-struct Walk(Arc<Mutex<Vec<Vec<u64>>>>);
+struct Walk(Arc<Mutex<Vec<Vec<u64>>>>, DetailsAt);
 
 impl DelegationStepper for Walk {
     fn pillar_delegations_at(
@@ -240,8 +244,7 @@ impl DelegationStepper for Walk {
     ) -> Result<Option<Vec<PillarDelegationDetail>>, ChainError> {
         let height = identifier.height;
         self.0.lock().last_mut().unwrap().push(height);
-        let weight = 100 * height as i64;
-        Ok(Some(vec![make_delegation("a", &make_pubkey(1), weight)]))
+        Ok(Some(self.1(height)))
     }
 }
 
@@ -271,6 +274,10 @@ fn the_delegations_of_an_epoch_take_one_walk_down() {
         let walked = Arc::new(WalkedStore {
             chain: Arc::clone(&bare),
             walks: Arc::clone(&walks),
+            details: Arc::new(|height| {
+                let weight = 100 * height as i64;
+                vec![make_delegation("a", &make_pubkey(1), weight)]
+            }),
         });
         // It has no store for a single momentum.
         let (live, pinned): (
@@ -294,6 +301,77 @@ fn the_delegations_of_an_epoch_take_one_walk_down() {
         epoch(5).unwrap().unwrap();
         assert_eq!(walks.lock().len(), 1);
     }
+}
+
+/// The rewards of an epoch are paid an hour or a day after it, and need the delegations at each of
+/// its 288 ticks. They are in memory still. Once they are not, the walk gives the same.
+#[test]
+fn the_delegations_of_the_last_two_epochs_are_kept() {
+    const EPOCH: u64 = 288;
+    let start = 1_700_000_000u64;
+    let key = make_pubkey(1);
+    // Ticks of 6 s with a momentum each. The proofs of an epoch are at heights 1, 1, 1, 2, 3, ...
+    let mut momentums = vec![make_momentum(1, start, Hash::ZERO, &key, 1)];
+    for height in 2..=2 * EPOCH + 4 {
+        let previous = momentums.last().unwrap().hash;
+        momentums.push(make_momentum(
+            height,
+            start + 6 * (height - 1),
+            previous,
+            &key,
+            1,
+        ));
+    }
+    let details = |height: u64| {
+        let mut detail = make_delegation("a", &make_pubkey(1), 100 * height as i64);
+        detail
+            .backers
+            .insert(Address([7; 20]), I512::from_u64(height / 10));
+        vec![detail]
+    };
+    let config = ConsensusConfig {
+        block_time: 2,
+        node_count: 3,
+        rand_count: 1,
+        counting_zts: ZNN_TOKEN_STANDARD,
+    };
+    let sum_after = |inserted: u64| {
+        let walks = Arc::new(Mutex::new(Vec::new()));
+        let walked = Arc::new(WalkedStore {
+            chain: InMemoryMomentumStore::new(momentums.clone(), Vec::new()),
+            walks: Arc::clone(&walks),
+            details: Arc::new(details),
+        });
+        let chain = MockChain::new(momentums[0].clone(), Some(walked.clone()));
+        for momentum in &momentums {
+            let one = InMemoryMomentumStore::new(Vec::new(), details(momentum.height));
+            chain.put_store(momentum.identifier(), one);
+        }
+        let em =
+            ElectionManager::new_with_config(chain, new_in_memory_consensus_db(16, 16), config);
+        for momentum in &momentums[1..inserted as usize] {
+            em.insert_momentum(&DetailedMomentum::new(momentum.clone(), Vec::new()));
+        }
+        let sum = em.epoch_delegations_at(Some(&*walked), 0, EPOCH);
+        let walks = walks.lock().clone();
+        (sum.unwrap().unwrap(), walks)
+    };
+
+    // The last momentum ends the tick of the one before.
+    let (sum, walks) = sum_after(2 * EPOCH + 1);
+    assert_eq!(walks, Vec::<Vec<u64>>::new());
+    assert_eq!(sum_after(2 * EPOCH + 4), (sum.clone(), vec![vec![3, 2, 1]]));
+    let all: Vec<u64> = (1..EPOCH - 1).rev().collect();
+    assert_eq!(sum_after(1), (sum.clone(), vec![all]));
+
+    let heights = || [1, 1].into_iter().chain(1..EPOCH - 1);
+    let mean = |sum: u64| I512::from_u64(sum / EPOCH);
+    assert_eq!(
+        sum["a"].delegation.weight,
+        mean(heights().map(|h| 100 * h).sum())
+    );
+    let of_other = sum["a"].backers[&Address([7; 20])];
+    assert_eq!(of_other, mean(heights().map(|h| h / 10).sum()));
 }
 
 #[test]

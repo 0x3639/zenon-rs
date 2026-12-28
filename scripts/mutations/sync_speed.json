@@ -7,5 +7,50 @@
     "package": "zenon-node",
     "test_target": "protocol_mock_tests",
     "test": "an_import_writes_nothing_per_momentum_to_the_info_log"
+  },
+  {
+    "name": "delegations_of_an_epoch_are_dropped_too_early",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "const DELEGATION_DETAIL_CACHE_CAP: usize = 2 * 288;",
+    "replace": "const DELEGATION_DETAIL_CACHE_CAP: usize = 288;",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_delegations_of_the_last_two_epochs_are_kept"
+  },
+  {
+    "name": "delegations_of_seven_epochs_are_kept",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "const DELEGATION_DETAIL_CACHE_CAP: usize = 2 * 288;",
+    "replace": "const DELEGATION_DETAIL_CACHE_CAP: usize = 7 * 288;",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_delegations_of_the_last_two_epochs_are_kept"
+  },
+  {
+    "name": "delegations_of_a_changed_balance_are_shared",
+    "file": "crates/zenon-consensus/src/proof_delegations.rs",
+    "find": "                Some(&same) if **same == *backers => Arc::clone(same),",
+    "replace": "                Some(&same) if same.len() == backers.len() => Arc::clone(same),",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "proof_delegations::tests::prop_kept_delegations_are_those_that_came"
+  },
+  {
+    "name": "delegations_are_never_shared",
+    "file": "crates/zenon-consensus/src/proof_delegations.rs",
+    "find": "                Some(&same) if **same == *backers => Arc::clone(same),\n",
+    "replace": "",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "proof_delegations::tests::prop_kept_delegations_are_those_that_came"
+  },
+  {
+    "name": "delegations_of_a_run_count_once",
+    "file": "crates/zenon-consensus/src/proof_delegations.rs",
+    "find": "*count += 1,",
+    "replace": "*count += 0,",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "proof_delegations::tests::prop_kept_delegations_are_those_that_came"
   }
 ]

@@ -16,6 +16,7 @@ pub mod error;
 pub mod events;
 pub mod go_rand;
 pub mod points;
+mod proof_delegations;
 pub mod seal_verifier;
 pub mod storage;
 

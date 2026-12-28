@@ -2879,3 +2879,24 @@ At the level info the node wrote a line for each momentum that it imported, one 
 | `zenon-chain` `chain_cache::tests::chain_cache_verify_aligned_and_update_logs_210_heights` | Its 210 lines have the level debug |
 
 Mutations: `sync_speed.json` is new. Its first entry is `sync_logs_each_momentum_as_info`.
+
+### 40.2 The Delegations Of Two Epochs, Not Of Seven
+
+The election manager kept the delegations with all backers at the last 2,016 proof momentums, each as a hash map of 512-bit amounts for each pillar. With 100 pillars and 10,000 delegators that is 1.42 MB for one, 2.9 GB in all. go-zenon-v1 keeps the averages of four finished epochs, as we do, and nothing per tick: it walks down the chain for each epoch.
+
+Who asks for them is the election of the tick, once, and the update of the rewards about an hour after an epoch has ended, for the 288 ticks of that epoch. So 576 are kept (two epochs, for an update that comes up to a day late). A pillar has a sorted list of its backers with 256-bit balances, and shares it with the entry made before if nothing has changed for it (`ProofDelegations`). An epoch that is no longer in memory comes out of one walk, as before, and is the same.
+
+Measured with 100 pillars and 20 changes of a balance per tick:
+
+| Delegators | One entry before | One entry now | All before | All now | Adding up an epoch |
+|---|---|---|---|---|---|
+| 10,000 | 1.42 MB | 124 KB | 2.9 GB | 71 MB | 67 ms, now 15 ms |
+| 3,400 | 589 KB | 54 KB | 1.2 GB | 31 MB | 25 ms, now 7 ms |
+
+| Test | Change |
+|---|---|
+| `zenon-consensus` `proof_delegations::tests::prop_kept_delegations_are_those_that_came` | New. Against the details that came in, and `PillarDelegationDetail::merge` |
+| `zenon-consensus` `tests/consensus_integration.rs` `the_delegations_of_the_last_two_epochs_are_kept` | New. An epoch out of memory, partly out of a walk and all out of a walk is the same |
+| `zenon-consensus` `election::tests::delegations_are_kept_for_an_election_that_was_stored_before` | Reads the new cache |
+
+Mutations: five new ones in `sync_speed.json`.

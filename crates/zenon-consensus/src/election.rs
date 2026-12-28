@@ -18,8 +18,7 @@ use zenon_common::params::ConsensusConfig;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{Ticker, TickerError};
 use zenon_common::types::{
-    sort_pdd_by_weight, to_pillar_delegation, Address, Hash, HashHeight, PillarDelegation,
-    PillarDelegationDetail,
+    sort_pdd_by_weight, Address, Hash, HashHeight, PillarDelegation, PillarDelegationDetail,
 };
 use zenon_common::{zdebug, zerror};
 use zenon_nom::{DetailedMomentum, Momentum};
@@ -29,14 +28,33 @@ use crate::context::Context;
 use crate::election_algorithm::{new_algorithm_context, new_election_algorithm, ElectionAlgorithm};
 use crate::error::ConsensusError;
 use crate::events::ProducerEvent;
+use crate::proof_delegations::ProofDelegations;
 use crate::storage::{gen_election_data, ConsensusDb, ElectionData};
 
-/// Capacity of the in-memory per-proof-hash delegation detail LRU (`7` full 288-tick epochs,
-/// matching the `3 x 2,016` L5 LRU budget in `ARCHITECTURE_UPGRADE_PLAN.md`).
-const DELEGATION_DETAIL_CACHE_CAP: usize = 2016;
+/// The proof momentums whose delegations are kept: those of two epochs of 288 ticks each.
+///
+/// Whoever adds up an epoch asks for all of its ticks. That is the update of the rewards, about an
+/// hour after the epoch has ended. go-zenon-v1 keeps none, and walks down the chain for each epoch
+/// that it adds up.
+const DELEGATION_DETAIL_CACHE_CAP: usize = 2 * 288;
 
-type CachedDelegations = Arc<[PillarDelegationDetail]>;
-type EpochProofCacheEntry = (Hash, CachedDelegations);
+type EpochProofCacheEntry = (Hash, Arc<[PillarDelegationDetail]>);
+
+/// The delegations at the last proof momentums, by their hashes.
+struct DelegationCache {
+    by_proof: LruMap<Hash, ProofDelegations>,
+    /// The one that came last. The next one is most like it.
+    last: Option<ProofDelegations>,
+}
+
+impl DelegationCache {
+    fn new() -> Self {
+        Self {
+            by_proof: LruMap::new(DELEGATION_DETAIL_CACHE_CAP),
+            last: None,
+        }
+    }
+}
 
 /// Returns the latest momentum strictly before `t` in `momentum_store`, or
 /// [`ConsensusError::NoBlockBeforeTime`] if absent (`consensus.getMomentumBeforeTime`).
@@ -165,7 +183,7 @@ pub struct ElectionManager {
     algo: Arc<dyn ElectionAlgorithm>,
     db: Arc<ConsensusDb>,
     /// Keyed by proof momentum `Hash` (cryptographically branch-safe); rank `L5`, never held across I/O.
-    delegation_details_cache: Mutex<LruMap<Hash, CachedDelegations>>,
+    delegation_details_cache: Mutex<DelegationCache>,
     /// Maps `epoch -> (last_proof_block_hash, averaged_delegations)` in a `4`-entry LRU
     /// (`DELEGATION_EPOCH_CACHE_CAP`); rank `L5`, never held across I/O.
     epoch_proof_cache: Mutex<LruMap<u64, EpochProofCacheEntry>>,
@@ -186,10 +204,7 @@ impl ElectionManager {
             chain,
             algo,
             db,
-            delegation_details_cache: Mutex::with_rank(
-                LruMap::new(DELEGATION_DETAIL_CACHE_CAP),
-                lock_rank::L5,
-            ),
+            delegation_details_cache: Mutex::with_rank(DelegationCache::new(), lock_rank::L5),
             epoch_proof_cache: Mutex::with_rank(
                 LruMap::new(DELEGATION_EPOCH_CACHE_CAP),
                 lock_rank::L5,
@@ -215,7 +230,7 @@ impl ElectionManager {
 
     /// Clears the per-proof-hash delegation details LRU (used by tests to isolate `epoch_proof_cache`).
     pub fn clear_delegation_details_cache(&self) {
-        self.delegation_details_cache.lock().clear();
+        *self.delegation_details_cache.lock() = DelegationCache::new();
     }
 
     /// Computes the proof cutoff time for `tick` (`genesis + 1s` for ticks 0 and 1,
@@ -268,12 +283,10 @@ impl ElectionManager {
     /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
     ///    (`compute_pillar_delegations_at_id`, `0` DB scans, zero ABA window), which are kept in
     ///    the cache then.
-    fn delegations_in_ram(&self, proof_id: HashHeight) -> Option<CachedDelegations> {
-        let cached = self
-            .delegation_details_cache
-            .lock()
-            .get(&proof_id.hash)
-            .cloned();
+    fn delegations_in_ram(&self, proof_id: HashHeight) -> Option<ProofDelegations> {
+        let mut cache = self.delegation_details_cache.lock();
+        let cached = cache.by_proof.get(&proof_id.hash).cloned();
+        drop(cache);
         if cached.is_some() || proof_id.height == 0 {
             return cached;
         }
@@ -289,12 +302,13 @@ impl ElectionManager {
         &self,
         proof_id: HashHeight,
         details: Vec<PillarDelegationDetail>,
-    ) -> CachedDelegations {
-        let details: CachedDelegations = details.into();
-        self.delegation_details_cache
-            .lock()
-            .put(proof_id.hash, Arc::clone(&details));
-        details
+    ) -> ProofDelegations {
+        let last = self.delegation_details_cache.lock().last.clone();
+        let kept = ProofDelegations::new(details, last.as_ref());
+        let mut cache = self.delegation_details_cache.lock();
+        cache.by_proof.put(proof_id.hash, kept.clone());
+        cache.last = Some(kept.clone());
+        kept
     }
 
     /// Resolves detailed pillar delegations at `proof_id`, preferring:
@@ -307,7 +321,7 @@ impl ElectionManager {
         momentum_store: &dyn ConsensusMomentumStore,
         proof_id: HashHeight,
         tick: Option<u64>,
-    ) -> Result<CachedDelegations, ConsensusError> {
+    ) -> Result<ProofDelegations, ConsensusError> {
         if let Some(details) = self.delegations_in_ram(proof_id) {
             return Ok(details);
         }
@@ -341,8 +355,8 @@ impl ElectionManager {
         &self,
         momentum_store: &dyn ConsensusMomentumStore,
         proofs: &[(u64, HashHeight)],
-    ) -> Result<HashMap<HashHeight, CachedDelegations>, ConsensusError> {
-        let mut found: HashMap<HashHeight, CachedDelegations> = HashMap::new();
+    ) -> Result<HashMap<HashHeight, ProofDelegations>, ConsensusError> {
+        let mut found: HashMap<HashHeight, ProofDelegations> = HashMap::new();
         let mut stepper = None;
         for &(tick, proof_id) in proofs.iter().rev() {
             if found.contains_key(&proof_id) {
@@ -384,8 +398,9 @@ impl ElectionManager {
         }
 
         // Compute delegations at proof momentum (O(1) via DelegationIndex / proof LRU when hot)
-        let delegations_detailed = self.delegations_for_proof(momentum_store, hash_h, None)?;
-        let delegations = to_pillar_delegation(&delegations_detailed);
+        let delegations = self
+            .delegations_for_proof(momentum_store, hash_h, None)?
+            .pillars();
 
         let algo_ctx = new_algorithm_context(delegations.clone(), hash_h);
         let final_producers = self.algo.select_producers(&algo_ctx)?;
@@ -554,7 +569,7 @@ impl ElectionReader for ElectionManager {
 
         Ok(self
             .delegations_for_proof(momentum_store, proof_block.identifier(), Some(tick))?
-            .to_vec())
+            .details())
     }
 
     fn epoch_delegations_at(
@@ -620,19 +635,8 @@ impl ElectionReader for ElectionManager {
         let delegations = self.delegations_for_proofs(momentum_store, &proofs)?;
 
         // Exact Go ascending merge + reduce; ticks with the same proof share its delegations.
-        let mut result: HashMap<String, PillarDelegationDetail> = HashMap::new();
-        for (_, proof_id) in &proofs {
-            for c in delegations[proof_id].iter() {
-                match result.get_mut(&c.delegation.name) {
-                    None => {
-                        result.insert(c.delegation.name.clone(), c.clone());
-                    }
-                    Some(existing) => {
-                        existing.merge(c);
-                    }
-                }
-            }
-        }
+        let in_order = proofs.iter().map(|(_, proof_id)| &delegations[proof_id]);
+        let mut result = ProofDelegations::sum(in_order);
 
         for detail in result.values_mut() {
             detail.reduce(multiplier as i64);
@@ -1001,7 +1005,7 @@ mod tests {
         let after = db.get_election_result_by_hash(proof.hash).unwrap();
         assert_eq!(*after.unwrap(), stored);
         let mut kept = em.delegation_details_cache.lock();
-        let kept = kept.get(&proof.hash).expect("kept for the epoch");
-        assert_eq!(kept[0].delegation.weight, I512::from_u64(25_000));
+        let kept = kept.by_proof.get(&proof.hash).expect("kept for the epoch");
+        assert_eq!(kept.pillars()[0].weight, I512::from_u64(25_000));
     }
 }
