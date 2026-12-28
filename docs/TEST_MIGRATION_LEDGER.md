@@ -2884,7 +2884,7 @@ Now every panic stops the node, unless it is in a place that recovers. The hook 
 
 | Here | In go-zenon-v1 |
 |---|---|
-| The seven boundaries of the supervisor | `runSafe` (three places) and `generateChainedSafe`. Ours are wider: 1, 2, 5 and 6 of the table in `DEAL_WITH_ERR_LEDGER.md` 2.2 have no counterpart. They come from go-zenon and are as they were |
+| An account-block in the supervisor: 3, 4 and 7 of the table in `DEAL_WITH_ERR_LEDGER.md` 2.2 | `runSafe` (three places) and `generateChainedSafe`. Ours are wider: they also cover the check of the block, what is read for it, and its hash and signature |
 | A method of the RPC, and the threads and caches that work for it | `invokeHandler` |
 | The answer over a WebSocket to a call that failed outside of its method | `ws.go` |
 | A connection over HTTP | `net/http` |
@@ -2892,6 +2892,11 @@ Now every panic stops the node, unless it is in a place that recovers. The hook 
 | The functions of `libznn`, and what watches its node | `cmd/libznn/controller.go` |
 
 The loop that reads a WebSocket is recovered in neither. A panic of the check of a momentum before its import (`preverify_stage.rs`) ends the node, as there.
+
+The supervisor also recovered a panic in the check or the application of a momentum, in one that the pillar makes, and in the genesis momentum. That came from go-zenon, and go-zenon-v1 has none of it. A node with such a panic did not import the momentum, and looked alive. These end the node now:
+
+- On top of the chain, nothing of the momentum stays, and the chain is not halted. The node stops.
+- In a reorg the own branch is gone by then. The chain is halted before the insert lock is free, so nobody goes on with it. It tells the node "panic inside momentum reorg window", as `ReorgManager.applyLocked` does. The panic itself came first and stays the reason.
 
 ### 39.3 The Stop After It
 
@@ -2911,7 +2916,12 @@ One panic was within reach, on Windows only. A momentum in a gossip message name
 
 In a release build the arithmetic of integers wraps, as in Go. It panics only in a debug build, so an overflow can't stop a released node.
 
-### 39.5 Tests
+### 39.5 Left As It Was
+
+- The operator tools (`devnet-keygen`, `genesishash`, `plasma-setvars`) run no node and set no hook. After a panic they end with 101, as any program in Rust, not with 2.
+- `Stage4bVerifier::drain_all_ordered` would wait for ever for a worker that has panicked. Only tests make one, no node does.
+
+### 39.6 Tests
 
 | Test | Change |
 |---|---|
@@ -2923,7 +2933,10 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-common` `task::tests::{task_group_cancels_and_joins_async_and_os_threads,held_async_handle_retains_panic_across_sibling_spawn_without_double_raise,held_os_thread_handle_retains_panic_across_sibling_spawn_without_double_raise}` | Look at that result as well |
 | `zenon-common` `time::tests::a_time_out_of_range_is_as_far_away_as_can_be` | New. With the limit of Windows, on every platform |
 | `zenon-store` `batch_committer::tests::a_change_that_panics_half_way_is_never_written` | New, failed before |
-| `zenon-vm` `supervisor::tests::a_vm_panic_does_not_end_the_node` | New. All seven boundaries under the hook |
+| `zenon-vm` `supervisor::tests::a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not` | Was `all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert`. Three boundaries return `VmRunPanic`, four end the process. Each runs under the hook, in a process of its own |
+| `zenon-protocol` `chain_bridge::tests::a_panic_of_a_momentum_goes_through_the_import` | New, failed before. At each question for a producer, on top of the chain and in a reorg |
+| `zenon-node` `protocol_mock_tests::test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic` | Was `..._and_panic_recovery`. The panic of the store in the check of a block goes through the import. It was `VmRunPanic` |
+| `zenon-protocol` `sidechain_rejection::tests::{validation_failure_classification,c3_anti_poisoning_split_disposition}`, `tests::handler_lifecycle_test::reject_peer_spares_only_what_is_no_fault_of_the_peer` | Without a `VmRunPanic` that is not of an account-block, since there is none any more |
 | `zenon-node` `tests/rpc_v1_parity/panics.rs` `calls_that_panic_do_not_end_the_node` | New. HTTP and WebSocket, single and in a batch, each way to run a method |
 | `zenon-node` `rpc::server::service::tests::a_handler_is_recovered_before_and_after_its_first_await` | New. Without the mark that both transports set around it |
 | `zenon-node` `os_info::tests::a_query_that_panics_does_not_end_the_node` | New |
@@ -2937,6 +2950,6 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-app` `controller::tests::only_the_stop_after_a_failure_has_a_limit`, `libznn::tests::a_panic_stops_the_node_but_not_its_host` | New |
 | `zenon-app` `tests/cli_smoke.rs` `znnd_ends_with_2_when_it_panics` | New. The real program, also without a thread for the log |
 
-Mutations: `stop_on_panic.json` is new, with 53 entries. Three of them let a task of the real program panic. In `p0b.json`, `p7.json`, `p8.json` and `pillar_slots.json` 16 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place.
+Mutations: `stop_on_panic.json` is new, with 51 entries. Three of them let a task of the real program panic. In `p0b.json`, `p7.json`, `p8.json` and `pillar_slots.json` 16 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary{1,2,5,6}_*` put `recover` back at the four, and the application of a momentum has one of its own.
 
 In a copy of the repository, each of the 59 tasks that a node of a small devnet starts was made to panic in turn, in the real program, with the legacy P2P or the new one. Each time it ended with 2 and named that panic, and the next start went on with the chain.

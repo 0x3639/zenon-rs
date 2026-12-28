@@ -153,31 +153,13 @@
   "test": "tests::manager_gate_test::the_worker_stops_also_after_a_panic_of_the_scheduler"
  },
  {
-  "name": "panic_in_an_account_block_in_a_momentum_ends_the_node",
-  "file": "crates/zenon-vm/src/supervisor.rs",
-  "find": "        let result = recover(|| {\n            if block.block_type",
-  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            if block.block_type",
-  "package": "zenon-vm",
-  "lib": true,
-  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
- },
- {
-  "name": "panic_in_a_momentum_ends_the_node",
-  "file": "crates/zenon-vm/src/supervisor.rs",
-  "find": "        let result = recover(step);",
-  "replace": "        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step));",
-  "package": "zenon-vm",
-  "lib": true,
-  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
- },
- {
   "name": "panic_in_a_generated_block_ends_the_node",
   "file": "crates/zenon-vm/src/supervisor.rs",
   "find": "        let result = recover(|| {\n            self.set_all(template)?;",
   "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            self.set_all(template)?;",
   "package": "zenon-vm",
   "lib": true,
-  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+  "test": "supervisor::tests::a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not"
  },
  {
   "name": "panic_in_a_generated_receive_ends_the_node",
@@ -186,25 +168,7 @@
   "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            let mut template",
   "package": "zenon-vm",
   "lib": true,
-  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
- },
- {
-  "name": "panic_in_a_generated_momentum_ends_the_node",
-  "file": "crates/zenon-vm/src/supervisor.rs",
-  "find": "        let result = recover(|| {\n            self.verifier_ref().momentum(detailed)?;",
-  "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            self.verifier_ref().momentum(detailed)?;",
-  "package": "zenon-vm",
-  "lib": true,
-  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
- },
- {
-  "name": "panic_in_the_genesis_momentum_ends_the_node",
-  "file": "crates/zenon-vm/src/supervisor.rs",
-  "find": "        let result = recover(|| {\n            let mut context =\n                vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));\n            let mut vm = MomentumVm::new(&mut context);\n            vm.apply_momentum_with_patches(patch_lookup, template)?;\n            self.pack_momentum(&mut context, template, None, true, None)\n        });",
-  "replace": "        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n            let mut context =\n                vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));\n            let mut vm = MomentumVm::new(&mut context);\n            vm.apply_momentum_with_patches(patch_lookup, template)?;\n            self.pack_momentum(&mut context, template, None, true, None)\n        }));",
-  "package": "zenon-vm",
-  "lib": true,
-  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+  "test": "supervisor::tests::a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not"
  },
  {
   "name": "panic_in_an_account_block_ends_the_node",
@@ -213,7 +177,25 @@
   "replace": "        let result = (|f: &mut dyn FnMut() -> _| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))(&mut || {\n            verify_block(block)?;",
   "package": "zenon-vm",
   "lib": true,
-  "test": "supervisor::tests::a_vm_panic_does_not_end_the_node"
+  "test": "supervisor::tests::a_panic_of_an_account_block_is_recovered_and_one_of_a_momentum_is_not"
+ },
+ {
+  "name": "panic_in_the_application_of_a_momentum_does_not_leave_the_import",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        if detailed.momentum.version >= 2 {\n            verifier::executed_content_bound(&detailed.account_blocks)?;\n        }\n        self.with_momentum_context(&detailed.momentum, |context| {\n            let mut vm = MomentumVm::new(context);\n            vm.apply_momentum(self.accounts(), &detailed.momentum)?;\n            let mut m_copy = detailed.momentum.clone();\n            let transaction = self.pack_momentum(context, &mut m_copy, None, false, preverified)?;\n            Ok(transaction.with_account_blocks(detailed.account_blocks.clone()))\n        })\n",
+  "replace": "        recover(|| {\n        if detailed.momentum.version >= 2 {\n            verifier::executed_content_bound(&detailed.account_blocks)?;\n        }\n        self.with_momentum_context(&detailed.momentum, |context| {\n            let mut vm = MomentumVm::new(context);\n            vm.apply_momentum(self.accounts(), &detailed.momentum)?;\n            let mut m_copy = detailed.momentum.clone();\n            let transaction = self.pack_momentum(context, &mut m_copy, None, false, preverified)?;\n            Ok(transaction.with_account_blocks(detailed.account_blocks.clone()))\n        })\n        })\n        .unwrap_or_else(|_| Err(VmExecError::vm_panic(\"recovered\")))\n",
+  "package": "zenon-protocol",
+  "lib": true,
+  "test": "chain_bridge::tests::a_panic_of_a_momentum_goes_through_the_import"
+ },
+ {
+  "name": "panic_in_the_check_of_a_block_does_not_leave_the_import",
+  "file": "crates/zenon-vm/src/supervisor.rs",
+  "find": "        verifier.account_block_in_momentum(block)?;\n        let tx = AccountBlockTransaction {\n            block: block.clone(),\n            changes: None,\n        };\n        verifier.account_block_transaction_in_momentum(&tx, momentum_height)?;\n        Ok(())\n",
+  "replace": "        recover(|| {\n        verifier.account_block_in_momentum(block)?;\n        let tx = AccountBlockTransaction {\n            block: block.clone(),\n            changes: None,\n        };\n        verifier.account_block_transaction_in_momentum(&tx, momentum_height)?;\n        Ok(())\n        })\n        .unwrap_or_else(|_| Err(VmExecError::vm_panic(\"recovered\")))\n",
+  "package": "zenon-node",
+  "test_target": "protocol_mock_tests",
+  "test": "test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic"
  },
  {
   "name": "panic_before_the_future_of_a_method_ends_the_node",

@@ -552,7 +552,7 @@ mod tests {
         assert!(ub.quarantines_peer());
 
         // VmRunPanic: an account-block that panics the VM quarantines the peer and never poisons
-        // the candidate hash. Elsewhere a panic is the fault of this node.
+        // the candidate hash. That of a contract receive is the fault of this node.
         let panic_err = ProtocolError::from(VmExecError::vm_panic("boom"));
         assert!(panic_err.is_vm_run_panic());
         assert!(!panic_err.poisons_candidate_hash());

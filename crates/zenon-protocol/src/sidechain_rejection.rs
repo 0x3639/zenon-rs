@@ -60,10 +60,10 @@ fn any_verifier_error(err: &ProtocolError, pred: impl Fn(&VerifierError) -> bool
 /// the momentum (`validationFailure`).
 ///
 /// Everything else is returned unchanged, so it is never remembered and never quarantines the
-/// peer: store errors, `VerifierError::Internal` and `VmError::VmRunPanic`. Failures of a single
-/// account-block go through [`account_block_failure`].
+/// peer: store errors and `VerifierError::Internal`. Failures of a single account-block go through
+/// [`account_block_failure`].
 pub fn validation_failure(err: ProtocolError) -> ProtocolError {
-    if any_verifier_error(&err, VerifierError::is_internal) || err.is_vm_run_panic() {
+    if any_verifier_error(&err, VerifierError::is_internal) {
         return err;
     }
     if any_verifier_error(&err, |v| v.is_validation_error() || v.is_uncommitted_body()) {
@@ -354,12 +354,6 @@ mod tests {
                 ProtocolError::from(VerifierError::descendant_verify(
                     zenon_vm::verifier::internal_error("store"),
                 )),
-                false,
-            ),
-            ("vm panic", ProtocolError::from(VmError::VmRunPanic), false),
-            (
-                "vm exec panic",
-                ProtocolError::from(VmExecError::vm_panic("boom")),
                 false,
             ),
             ("raw store error", ProtocolError::msg("redb: closed"), false),
@@ -770,7 +764,8 @@ mod tests {
     /// - `MChangesHashInvalid` with `Content.is_empty()` -> poisoning `SideChainRejected`
     /// - `MChangesHashInvalid` with `!Content.is_empty()` -> non-poisoning `UncommittedBody`
     /// - `AccountBlock.ChangesHash` / `AbSignatureInvalid` -> non-poisoning `UncommittedBody`
-    /// - `VmRunPanic` of an account-block -> non-poisoning `UncommittedBody`, elsewhere neither
+    /// - `VmRunPanic` of an account-block a user signed -> non-poisoning `UncommittedBody`, of a
+    ///   contract receive neither
     #[test]
     fn c3_anti_poisoning_split_disposition() {
         let clock = SteppedClock::new();
@@ -857,7 +852,6 @@ mod tests {
                 account_block_failure(id, BLOCK_TYPE_CONTRACT_RECEIVE, panic()),
                 false,
             ),
-            (validation_failure(panic()), false),
         ] {
             let err =
                 crate::chain_bridge::reject_if_validation_with(&rejected, &non_empty_mom, err);
