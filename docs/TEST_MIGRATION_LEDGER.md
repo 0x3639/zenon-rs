@@ -2556,3 +2556,9 @@ No program of ours uses them outside tests and the fuzzer in `examples`. New tes
 | Test | Reason |
 |------|--------|
 | `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_that_cannot_be_written_has_the_errors_of_go_v1` | New, failed before: 15 errors and their order, against what `tools/go-v1-genesis` has recorded (section `marshal_errors`) |
+
+### 32.4 The Umask Of Whoever Runs The Tests
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` | With another umask than 022 the modes of 20 of the 58 scenarios differed (077). The programs run with 022 now unless a scenario has one of its own, and the directories that the test makes have 0755. `tools/go-v1-devnet-keygen/run.sh` records with 022. No other recorder writes modes down |

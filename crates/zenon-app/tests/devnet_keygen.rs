@@ -100,9 +100,24 @@ fn files_below(dir: &Path, top: &Path, found: &mut Vec<Value>) {
     }
 }
 
-fn keygen(dir: &Path, args: &[impl AsRef<OsStr>]) -> Output {
-    let mut command = Command::new(PROGRAM);
-    command.args(args).current_dir(dir).output().unwrap()
+/// The umask that the recording was made with.
+const UMASK: &str = "022";
+
+/// Runs the program with a umask of its own: that of the tests is the one of whoever runs them, and
+/// of all of them.
+fn keygen(dir: &Path, umask: &str, args: &[impl AsRef<OsStr>]) -> Output {
+    let mut shell = Command::new("sh");
+    shell.args(["-c", r#"umask "$0" && exec "$@""#, umask, PROGRAM]);
+    shell.args(args).current_dir(dir).output().unwrap()
+}
+
+/// Makes a directory and those above it, with the rights that [`UMASK`] leaves.
+fn make_dirs(path: &Path) {
+    if !path.exists() {
+        make_dirs(path.parent().unwrap());
+        fs::create_dir(path).unwrap();
+        set_mode(path, 0o755);
+    }
 }
 
 /// Runs the command lines of a scenario and tells what is different after them.
@@ -112,7 +127,7 @@ fn difference(recorded: &Value, scenario: &Value) -> Option<String> {
     let place = dir.to_str().unwrap();
     for there in list(&scenario["before"]) {
         let path = dir.join(text(&there["path"]));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        make_dirs(path.parent().unwrap());
         if let Some(target) = there["link"].as_str() {
             symlink(target.replace("<D>", place), path).unwrap();
             continue;
@@ -122,10 +137,7 @@ fn difference(recorded: &Value, scenario: &Value) -> Option<String> {
                 fs::write(&path, text).unwrap();
                 set_mode(&path, 0o600);
             }
-            None => {
-                fs::create_dir_all(&path).unwrap();
-                set_mode(&path, 0o755);
-            }
+            None => make_dirs(&path),
         }
         if let Some(mode) = there["mode"].as_u64() {
             set_mode(&path, mode as u32);
@@ -141,15 +153,7 @@ fn difference(recorded: &Value, scenario: &Value) -> Option<String> {
     for run in list(&scenario["runs"]) {
         let args = list(&run["args"]).iter();
         let args: Vec<_> = args.map(|arg| text(arg).replace("<D>", place)).collect();
-        let out = match run["umask"].as_str() {
-            // Only for this process: that of the tests is the one of all of them.
-            Some(umask) => {
-                let mut shell = Command::new("sh");
-                shell.args(["-c", r#"umask "$0" && exec "$@""#, umask, PROGRAM]);
-                shell.args(&args).current_dir(&dir).output().unwrap()
-            }
-            None => keygen(&dir, &args),
-        };
+        let out = keygen(&dir, run["umask"].as_str().unwrap_or(UMASK), &args);
         let clean = |text: Vec<u8>| {
             let text = String::from_utf8(text).unwrap();
             without_numbers(&text.replace(place, "<D>"))
@@ -217,6 +221,7 @@ fn a_node_reads_the_files_of_its_devnet() {
     for devnet in ["a", "b"] {
         let out = keygen(
             dir.path(),
+            UMASK,
             &["-out", dir.path().join(devnet).to_str().unwrap()],
         );
         assert!(out.status.success(), "{out:?}");
