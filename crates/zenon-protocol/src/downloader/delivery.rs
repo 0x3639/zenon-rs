@@ -97,7 +97,8 @@ impl State {
         if let Some(request) = only.and_then(|request| window.take_request(id, request)) {
             for hash in &request.hashes {
                 window.release_pending(hash, request.id);
-                if !from_origin && !window.cache.contains(hash) {
+                let missing = window.queued.contains_key(hash) && !window.cache.contains(hash);
+                if !from_origin && missing {
                     window.retry_on_origin.insert(*hash);
                 }
             }

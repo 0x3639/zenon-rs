@@ -18,8 +18,11 @@ use crate::downloader::{
 
 /// Everything a cache promises: its bytes are the sum of what it holds, all it holds is queued at
 /// the height it is cached for, and only the next momentum to import may exceed the limit, alone.
+///
+/// Nothing but queued hashes is on its way, to be asked for again, or offered to a second peer, and
+/// what is offered is on its way from the slow peer.
 #[track_caller]
-fn check(window: &Window) {
+pub(super) fn check(window: &Window) {
     let cache = &window.cache;
     let mut sum = 0;
     for (hash, cached) in cache.blocks() {
@@ -44,6 +47,19 @@ fn check(window: &Window) {
         .map(|(height, _)| *height)
         .collect();
     assert_eq!(window.wanted, wanted);
+    let known = window.pending.keys().chain(&window.retry_on_origin);
+    for hash in known.chain(window.hedge.keys()) {
+        assert!(window.queued.contains_key(hash), "{hash} is not queued");
+    }
+    for (hash, slow) in &window.hedge {
+        let request = window.pending.get(hash);
+        let mut of_slow = window.requests.get(slow).into_iter().flatten();
+        assert!(
+            of_slow.any(|r| request == Some(&r.id) && r.hashes.contains(hash)),
+            "{hash} is not on its way from {slow}"
+        );
+        assert!(!cache.contains(hash), "{hash} is offered and cached");
+    }
     for hash in cache.turned_away().keys() {
         assert!(window.queued.contains_key(hash), "size of unqueued {hash}");
         assert!(!cache.contains(hash), "size of cached {hash}");

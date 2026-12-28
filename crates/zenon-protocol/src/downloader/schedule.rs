@@ -8,9 +8,10 @@ use zenon_common::types::Hash;
 
 use super::cache::CachedBlock;
 use super::{
-    BlockRequest, Downloader, State, SyncPeer, Window, BLOCK_CACHE_LIMIT, BLOCK_CACHE_MAX_BYTES,
-    BLOCK_HARD_TTL, BLOCK_SOFT_TTL, BLOCK_THROTTLE_THRESHOLD, HEAD_OF_LINE_PRIORITY_SLOTS,
-    MAX_BLOCK_FETCH, MAX_PEER_MAX_INFLIGHT, SECOND_REQUEST_SHARE, SOON_SLOTS,
+    BlockRequest, Downloader, PeerRecord, State, SyncPeer, Window, BLOCK_CACHE_LIMIT,
+    BLOCK_CACHE_MAX_BYTES, BLOCK_HARD_TTL, BLOCK_SOFT_TTL, BLOCK_THROTTLE_THRESHOLD,
+    HEAD_OF_LINE_PRIORITY_SLOTS, MAX_BLOCK_FETCH, MAX_PEER_MAX_INFLIGHT, SECOND_REQUEST_SHARE,
+    SOON_SLOTS,
 };
 
 /// A `GetBlocksMsg` to send once the state lock is released.
@@ -121,6 +122,22 @@ impl Window {
             .push(request);
     }
 
+    /// The first and the last height `request` still has to bring, if any. Others may have brought
+    /// some of it, and part of that may be imported.
+    fn missing(&self, request: &BlockRequest) -> Option<(u64, u64)> {
+        // A request names its hashes lowest height first.
+        let on_its_way = |hash: &&Hash| self.on_its_way(hash, request.id);
+        let hashes = request.hashes.iter().filter(on_its_way);
+        let mut heights = hashes.filter_map(|hash| self.queued.get(hash).copied());
+        let first = heights.next()?;
+        Some((first, heights.next_back().unwrap_or(first)))
+    }
+
+    /// Whether `request` is what the session waits for to get `hash`.
+    fn on_its_way(&self, hash: &Hash, request: u64) -> bool {
+        self.pending.get(hash) == Some(&request) && !self.cache.contains(hash)
+    }
+
     /// Offers what `request` of the slow peer `id` has not brought yet to a second peer.
     fn offer(&mut self, id: &Arc<str>, request: u64) {
         let requests = self.requests.get_mut(id).into_iter().flatten();
@@ -128,8 +145,9 @@ impl Window {
             return;
         };
         request.hedged = true;
-        for hash in request.hashes.clone() {
-            if !self.cache.contains(&hash) {
+        let (request, hashes) = (request.id, request.hashes.clone());
+        for hash in hashes {
+            if self.on_its_way(&hash, request) {
                 self.hedge.insert(hash, Arc::clone(id));
                 self.note(&hash);
             }
@@ -261,14 +279,20 @@ impl Downloader {
     ///
     /// What the importer needs soon is late already when a peer that is not slow would have
     /// answered. When every peer is slow, asking twice makes it worse, so no more than one request
-    /// in [`SECOND_REQUEST_SHARE`] is a second one.
-    pub(super) fn expire_block_requests(state: &mut State, now: Instant) {
+    /// in [`SECOND_REQUEST_SHARE`] is a second one. Nothing is offered that no other peer could
+    /// take: the peer that has it would be left out for nothing.
+    pub(super) fn expire_block_requests(&self, state: &mut State, now: Instant) {
         let late_after = state.late_after();
         let slow = state.slow_above().min(late_after);
         let Some(session) = state.session.as_mut() else {
             return;
         };
         let window = &mut session.window;
+        let peers = &state.peers;
+        let another = |slow: &Arc<str>, height| {
+            let mut others = peers.iter().filter(|(id, _)| *id != slow);
+            others.any(|(id, rec)| self.is_healthy(id, rec, height, now))
+        };
         let soon = window
             .order
             .first_key_value()
@@ -284,16 +308,11 @@ impl Downloader {
                 if age >= BLOCK_HARD_TTL {
                     late.push((Arc::clone(id), request.id));
                 } else if age >= slow && !request.hedged {
-                    let missing = |hash: &&Hash| !window.cache.contains(hash);
-                    let lowest = request.hashes.iter().filter(missing).find_map(|hash| {
-                        let height = window.queued.get(hash)?;
-                        Some(*height)
-                    });
-                    let Some(lowest) = lowest else {
+                    let Some((lowest, highest)) = window.missing(request) else {
                         continue;
                     };
                     let long = age >= late_after;
-                    if long || lowest < soon {
+                    if (long || lowest < soon) && another(id, highest) {
                         overdue.push((lowest, long, Arc::clone(id), request.id));
                     }
                 }
@@ -328,6 +347,11 @@ impl Downloader {
         }
     }
 
+    /// Whether `id` can be asked for what is at `height`.
+    fn is_healthy(&self, id: &str, rec: &PeerRecord, height: u64, now: Instant) -> bool {
+        !self.config.quarantine.active(id) && !rec.backed_off(now) && rec.peer.height() >= height
+    }
+
     /// Picks a healthy peer with a free slot whose head is at `min_height` or above: a fast one
     /// before a slow one, then the least busy, equals taking turns. Returns it with the number
     /// of momentums to ask it for.
@@ -351,10 +375,7 @@ impl Downloader {
             let Some(rec) = state.peers.get(id) else {
                 continue;
             };
-            if self.config.quarantine.active(id)
-                || rec.backed_off(now)
-                || rec.peer.height() < min_height
-            {
+            if !self.is_healthy(id, rec, min_height, now) {
                 continue;
             }
             let in_flight = window.in_flight(id);
@@ -433,8 +454,10 @@ impl Downloader {
                 || chunk
                     .iter()
                     .any(|(_, hash)| window.retry_on_origin.contains(hash));
-            let slow = chunk.iter().find_map(|(_, hash)| window.hedge.get(hash));
-            let exclude = slow.cloned();
+            // What one slow peer has goes out alone: a peer that can take it may not have more.
+            let exclude = window.hedge.get(&chunk[0].1).cloned();
+            let alike = |(_, hash): &&(u64, Hash)| window.hedge.get(hash) == exclude.as_ref();
+            chunk.truncate(chunk.iter().take_while(alike).count());
             let highest = chunk[chunk.len() - 1].0;
             let origin_free = window.in_flight(origin.id()) < MAX_PEER_MAX_INFLIGHT;
             let to_origin = || origin_free.then(|| (Arc::clone(origin), MAX_BLOCK_FETCH));

@@ -307,7 +307,7 @@ impl Run {
             }
             return Err(ProtocolError::SyncStalled);
         }
-        Downloader::expire_block_requests(&mut state, now);
+        self.downloader.expire_block_requests(&mut state, now);
         Ok(())
     }
 

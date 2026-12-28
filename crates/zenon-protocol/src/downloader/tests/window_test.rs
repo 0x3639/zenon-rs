@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep, sleep_until, Instant};
 
+use super::cache_test::check;
 use super::delivery_test::Fixture;
 use super::*;
 use crate::downloader::{
@@ -22,9 +23,14 @@ const PEERS: [&str; 16] = [
     "origin", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
 ];
 
+#[track_caller]
 fn expire(f: &Fixture) {
-    let mut state = f.sim.downloader.state.lock();
-    Downloader::expire_block_requests(&mut state, f.clock.now());
+    {
+        let downloader = &f.sim.downloader;
+        let mut state = downloader.state.lock();
+        downloader.expire_block_requests(&mut state, f.clock.now());
+    }
+    f.window(|window| check(window));
 }
 
 /// Runs the scheduler once and returns `(peer, positions)` of every request.
@@ -56,6 +62,15 @@ fn offered(f: &Fixture) -> Vec<usize> {
     positions
 }
 
+/// A session of `peers` that all have what is queued.
+fn all_have_it(queued: usize, peers: &[&'static str]) -> Fixture {
+    let f = Fixture::new(queued, peers);
+    for id in peers {
+        f.sim.add(&SimPeer::silent(id, 1 + queued as u64));
+    }
+    f
+}
+
 /// How long a request may take before it is late, once the origin has answered one.
 fn answer_once(f: &Fixture, position: usize) -> Duration {
     f.dispatch("origin", &[position]);
@@ -72,7 +87,7 @@ const MS: Duration = Duration::from_millis(1);
 #[tokio::test]
 async fn request_needed_soon_is_late_sooner() {
     let far = SOON_SLOTS as usize + 200;
-    let f = Fixture::new(far + 10, &["origin", "b"]);
+    let f = all_have_it(far + 10, &["origin", "b"]);
     let slow = answer_once(&f, 100);
     f.dispatch("b", &Vec::from_iter(far..far + 10));
     f.clock.advance(slow);
@@ -101,6 +116,107 @@ async fn request_needed_soon_is_late_sooner() {
     assert_eq!(offered(&f), late);
 }
 
+/// What was imported while a slow request for it was open is not offered to anybody. It would stay
+/// on offer for the rest of the session and take the place of a second request.
+#[tokio::test]
+async fn imported_momentums_are_not_offered() {
+    let f = Fixture::new(4 * MAX_BLOCK_FETCH, &["origin", "b", "c"]);
+    let slow = answer_once(&f, 4 * MAX_BLOCK_FETCH - 1);
+    let all = Vec::from_iter(0..MAX_BLOCK_FETCH);
+    f.dispatch("b", &all);
+    f.clock.advance(slow);
+    expire(&f);
+    assert_eq!(offered(&f), all);
+
+    // The second peer has it all, the slow one brings all but the last after all.
+    f.dispatch("c", &all);
+    let last = MAX_BLOCK_FETCH - 1;
+    assert_eq!(f.deliver("b", &f.pick(&all[..last])), last);
+    assert_eq!(f.window(|window| window.take_ready(usize::MAX).len()), last);
+    f.clock.advance(BLOCK_SOFT_TTL);
+    expire(&f);
+    assert_eq!(offered(&f), [last]);
+
+    f.dispatch("origin", &[last]);
+    assert_eq!(f.deliver("origin", &f.pick(&[last])), 1);
+    f.window(|window| {
+        check(window);
+        assert!(window.hedge.is_empty(), "{} on offer", window.hedge.len());
+    });
+}
+
+/// A helper that has nothing, not even what another peer brought and was imported since, leaves
+/// nothing behind that the origin would be asked for.
+#[tokio::test]
+async fn imported_momentums_are_not_asked_for_again() {
+    let f = Fixture::new(10, &["origin", "b", "c"]);
+    f.dispatch("b", &[0, 1, 2]);
+    f.dispatch("c", &[0, 1, 2]);
+    assert_eq!(f.deliver("c", &f.pick(&[0, 1])), 2);
+    assert_eq!(f.window(|window| window.take_ready(usize::MAX).len()), 2);
+    assert_eq!(f.deliver("b", &[]), 0);
+    f.window(|window| {
+        check(window);
+        assert_eq!(Vec::from_iter(&window.retry_on_origin), [&f.hash(2)]);
+    });
+}
+
+/// The positions `id` was asked for, request by request.
+fn asked_of(id: &str, requests: &[(String, Vec<usize>)]) -> Vec<Vec<usize>> {
+    let of_peer = requests.iter().filter(|(peer, _)| peer == id);
+    of_peer.map(|(_, positions)| positions.clone()).collect()
+}
+
+/// Nothing is offered while no other peer could take it. The one peer that has it would be left
+/// out, and asked for nothing more until it answers.
+#[tokio::test]
+async fn nothing_is_offered_to_nobody() {
+    let f = Fixture::new(4_000, &["origin"]);
+    f.sim.add(&SimPeer::silent("low", 50));
+    f.sim.add(&SimPeer::silent("idle", 1_000));
+    f.sim.downloader.mark_unproductive("idle");
+    f.sim.add(&SimPeer::silent("bad", 1_000));
+    f.sim.quarantine.add("bad");
+    let slow = answer_once(&f, 3_999);
+    let first = asked_of("origin", &schedule(&f));
+    assert_eq!(first.len(), MAX_PEER_MAX_INFLIGHT);
+
+    // The first of them takes longer than the others.
+    for positions in &first[1..] {
+        assert_eq!(f.deliver("origin", &f.pick(positions)), positions.len());
+    }
+    f.clock.advance(slow);
+    expire(&f);
+    assert_eq!(offered(&f), [] as [usize; 0]);
+    let next = asked_of("origin", &schedule(&f));
+    assert_eq!(next.len(), MAX_PEER_MAX_INFLIGHT - 1, "{next:?}");
+
+    // As soon as somebody can take it, it is offered.
+    f.sim.add(&SimPeer::silent("new", 1_000));
+    expire(&f);
+    assert_eq!(offered(&f), first[0]);
+    let second = asked_of("new", &schedule(&f));
+    assert_eq!(second[0], first[0]);
+}
+
+/// A second request holds nothing but what is offered: more could be above what the peer has that
+/// is to take it, and nobody would be asked.
+#[tokio::test]
+async fn second_request_holds_only_what_is_offered() {
+    let f = Fixture::new(4_000, &["origin"]);
+    f.sim.add(&SimPeer::silent("low", 50));
+    let slow = answer_once(&f, 3_999);
+    let first = Vec::from_iter(0..40);
+    f.dispatch("origin", &first);
+    f.clock.advance(slow);
+    expire(&f);
+    assert_eq!(offered(&f), first);
+    let next = schedule(&f);
+    assert_eq!(asked_of("low", &next), [first]);
+    let more = asked_of("origin", &next);
+    assert_eq!(more[0], Vec::from_iter(40..40 + MAX_BLOCK_FETCH));
+}
+
 /// Peers that take seconds for a reply are waited for longer than [`BLOCK_SOFT_TTL`].
 #[tokio::test]
 async fn request_is_not_late_when_every_peer_is_slow() {
@@ -127,7 +243,7 @@ async fn request_is_not_late_when_every_peer_is_slow() {
 #[tokio::test]
 async fn second_requests_are_a_share_of_all() {
     let requests = (PEERS.len() - 2) * MAX_PEER_MAX_INFLIGHT;
-    let f = Fixture::new(requests * MAX_BLOCK_FETCH, &PEERS);
+    let f = all_have_it(requests * MAX_BLOCK_FETCH, &PEERS);
     answer_once(&f, 0);
     let part = |n: usize| -> Range<usize> {
         let from = n * MAX_BLOCK_FETCH;

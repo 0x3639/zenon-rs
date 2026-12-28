@@ -2928,7 +2928,7 @@ The reason: one peer that hangs stops a window of 4,096 momentums within half a 
 
 What a longer window needs besides:
 
-- **A second request for the same momentums.** It went out after 3 s. It goes out now as soon as a peer that is not slow would have answered (four times the fastest peer, 400 ms at least), for the next 16,384 positions, and later than after 3 s when even the fastest peer needs more than 1.5 s. One request in eight may be a second one, so that a slow line does not get everything twice.
+- **A second request for the same momentums.** It went out after 3 s. It goes out now as soon as a peer that is not slow would have answered (four times the fastest peer, 400 ms at least), for the next 16,384 positions, and later than after 3 s when even the fastest peer needs more than 1.5 s. One request in eight may be a second one, so that a slow line does not get everything twice. The slow peer is left out of the second request, so there is none unless another peer has a head that is high enough and is neither passed over nor quarantined, and it holds nothing besides what the slow peer has. What was imported in the meantime is not in it.
 - **Room for what is in flight.** The bytes of the cache are given out when a momentum is asked for, not when it is there: as many as the last ones took on average, or what it takes when it was turned away before. So a momentum is not fetched, dropped for want of room and fetched again. The next momentum to import is always asked for.
 - **No walk over the queue.** A session keeps the heights that can be asked for (`Window::wanted`), and the cache keeps its heights in order. A turn with 65,536 queued and 16,256 cached costs 10 µs; it was 620 µs with the walk.
 
@@ -2950,13 +2950,14 @@ Simulated in real time, with an importer of 12,000 a second and momentums of 600
 |---|---|
 | `zenon-protocol` `downloader::tests::window_test`, nine tests | New: when a request is late, the bound on second ones, room for what is in flight, the hash windows, an origin with the budget of go-zenon-v1, slow lines, a full window behind a silent peer, invented hashes |
 | `downloader::tests::cache_test::cache_without_room_asks_for_nothing` | New |
+| `window_test::imported_momentums_are_not_offered`, `imported_momentums_are_not_asked_for_again`, `nothing_is_offered_to_nobody`, `second_request_holds_only_what_is_offered` | New after the review, failed before |
 | `cache_test::head_of_line_request_ends_with_the_head_of_the_line` | The cache is full by count, 16,384 behind the head of the line; when it is full by bytes nothing is asked for now, see the new test |
 | `cache_test::deferred_momentum_is_requested_once_it_is_next` | The two behind a momentum that has no room are not asked for either: they would have to give way to it |
 | `cache_test::count_limit_evicts_the_highest_first` | Same checks; sorts the heights after the cache is full, not after each of 32,768 |
-| `cache_test::bytes_stay_exact` and all with its `check` | Also compare the ordered heights of the cache and `wanted` with what they are taken from |
+| `cache_test::bytes_stay_exact` and all with its `check` | Also compare the ordered heights of the cache and `wanted` with what they are taken from. Nothing but queued hashes is on its way, on offer or to be asked of the origin, and what is on offer is on its way from the slow peer |
 | `session_test::slow_request_is_hedged_with_another_peer` | Between 400 ms and 3 s, was 3 s to 9 s |
 
-Mutations: 15 new ones in `sync_speed.json`, `downloader_*`.
+Mutations: 20 new ones in `sync_speed.json`, `downloader_*`.
 
 ### 40.5 A State Cache That Keeps To Its Budget
 
