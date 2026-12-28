@@ -948,8 +948,9 @@ impl ModernServer {
         ))
     }
 
-    /// Starts serving on an arbitrary [`InboundListener`] (tests inject accept errors).
-    pub fn start<L: InboundListener>(
+    /// Starts serving on an arbitrary [`InboundListener`] (tests inject accept errors). One at `[::]`
+    /// has to leave IPv4 out, as that of [`tcp::listen`] does.
+    pub(crate) fn start<L: InboundListener>(
         listener: L,
         mut listen_addr: SocketAddr,
         identity: ModernIdentity,
