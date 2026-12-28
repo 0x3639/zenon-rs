@@ -28,8 +28,8 @@ use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
     chain_cache_rb_key, entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView,
-    MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId, TableWrite,
-    VersionedStore, FRONTIER_IDENTIFIER_KEY,
+    HistoricalStepper, HistoricalView, MomentumCommitInput, Patch, PinnedStagedView, RollbackCache,
+    StateView, TableId, TableWrite, VersionedStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use crate::account_pool::Stable;
@@ -88,6 +88,36 @@ pub fn got_all_active_sporks_implemented<S: KvRead>(
     }
 
     Ok((just_now, unimplemented))
+}
+
+/// The stores of many momentums of one chain in a single walk, from the newest to the oldest
+/// (`chain.HistoricalStepper`, see [`HistoricalStepper`]).
+pub struct MomentumStepper {
+    frontier: HashHeight,
+    states: HistoricalStepper,
+    genesis: Option<Arc<dyn Genesis>>,
+    params: Arc<ProtocolParams>,
+}
+
+impl MomentumStepper {
+    /// The store of the momentum `identifier`, or `None` if it is not on this chain.
+    pub fn step_to(
+        &mut self,
+        identifier: HashHeight,
+    ) -> Result<Option<MomentumStore<HistoricalView>>, ChainError> {
+        if identifier.height == 0 || identifier.height > self.frontier.height {
+            return Ok(None);
+        }
+        let state = self.states.step_to(identifier.height)?;
+        if read_frontier_identifier(&state)? != identifier {
+            return Ok(None);
+        }
+        Ok(Some(MomentumStore::with_params(
+            self.genesis.clone(),
+            state,
+            Arc::clone(&self.params),
+        )))
+    }
 }
 
 /// Concrete persistent momentum-chain pool (`chain.momentumPool`).
@@ -328,6 +358,18 @@ impl MomentumPool {
             kv,
             Arc::clone(&self.params),
         )))
+    }
+
+    /// Walks back through the stores of the momentums on the chain that `view` shows
+    /// (`MomentumPool.OpenHistoricalStepper`).
+    #[must_use]
+    pub fn momentum_stepper_in(&self, view: Arc<PinnedStagedView>) -> MomentumStepper {
+        MomentumStepper {
+            frontier: view.frontier(),
+            states: HistoricalStepper::new(view),
+            genesis: self.genesis.clone(),
+            params: Arc::clone(&self.params),
+        }
     }
 
     /// Returns an independent copy of the stored state [`Patch`] (including frontier bookkeeping

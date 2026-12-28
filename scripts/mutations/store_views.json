@@ -538,5 +538,68 @@
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::a_range_read_takes_few_entries_from_every_layer"
+  },
+  {
+    "name": "store_walk_goes_up_on_what_it_undid",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "        if target_height > self.height {\n            self.height = frontier_height;\n            self.undone = Arc::default();\n        }\n",
+    "replace": "        if target_height > self.height {\n            self.height = frontier_height;\n        }\n",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "a_walk_over_a_view_finds_the_states_of_single_heights"
+  },
+  {
+    "name": "store_walk_keeps_the_newest_value",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "                undone.insert(key.to_vec(), before.map(<[u8]>::to_vec));\n",
+    "replace": "                undone.entry(key.to_vec()).or_insert(before.map(<[u8]>::to_vec));\n",
+    "package": "zenon-store",
+    "test_target": "views_over_a_rollback",
+    "test": "a_view_on_disk_answers_the_same_after_rollbacks"
+  },
+  {
+    "name": "chain_walk_of_a_height_without_its_hash",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        if read_frontier_identifier(&state)? != identifier {\n",
+    "replace": "        if read_frontier_identifier(&state)?.height != identifier.height {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::frontier_tests::the_delegations_of_an_epoch_are_those_of_its_ticks"
+  },
+  {
+    "name": "consensus_epoch_looks_at_each_tick_alone",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "                if let Some(stepper) = stepper {\n",
+    "replace": "                if let Some(stepper) = stepper.as_mut().filter(|_| false) {\n",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_delegations_of_an_epoch_take_one_walk_down"
+  },
+  {
+    "name": "consensus_epoch_walks_up",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "        for &(tick, proof_id) in proofs.iter().rev() {\n",
+    "replace": "        for &(tick, proof_id) in proofs {\n",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_delegations_of_an_epoch_take_one_walk_down"
+  },
+  {
+    "name": "consensus_epoch_walks_the_chain_of_now",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "                    momentum_store.delegation_stepper().or_else(|| {\n",
+    "replace": "                    None.or_else(|| {\n",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_delegations_of_an_epoch_take_one_walk_down"
+  },
+  {
+    "name": "consensus_stored_election_keeps_no_delegations",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "        self.delegations_in_ram(header.identifier());\n",
+    "replace": "",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "election::tests::delegations_are_kept_for_an_election_that_was_stored_before"
   }
 ]
