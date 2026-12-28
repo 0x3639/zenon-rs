@@ -3071,7 +3071,7 @@ Measured with 100 pillars and 20 changes of a balance per tick:
 | `zenon-consensus` `election::tests::delegations_are_kept_for_an_election_that_was_stored_before` | Reads the new cache |
 | `zenon-consensus` `proof_delegations::tests::balances_that_do_not_fit_are_an_error` | New. A balance that no store can hold is an error, not a panic |
 
-Mutations: six new ones in `sync_speed.json`.
+Mutations: six new ones in `sync_speed.json`; two of `store_views.json` follow the code.
 
 ### 40.3 Four Bytes Per Momentum In The Timestamp Index
 
@@ -3268,7 +3268,7 @@ What else a commit does was looked at for work that grows with the store. `Heigh
 | `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Fills the store with 32 files, which is the limit now |
 | `tests/offline.rs` `a_compacted_store_is_smaller_and_says_the_same` | 2,300 momentums instead of 2,000, and the store merges nothing beside: otherwise it had done already what the test wants to see |
 
-Mutations: 25 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.
+Mutations: 25 new ones in `sync_speed.json`; those of `p1c.json` and `p2a.json` follow the code.
 
 ## 41. The Message For The Data Directory Of Another Node (`docs/go-zenon-v1-reference`)
 
