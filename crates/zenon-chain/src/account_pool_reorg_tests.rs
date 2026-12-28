@@ -706,11 +706,11 @@ fn reorg_that_fails_for_good_ends_all_admission() {
     thread::scope(|scope| {
         let waiting = scope.spawn(|| f.pool.await_admission_ticket(policy));
         wait_for_waiters(&f.pool, 1);
-        f.pool.halt_admissions("first");
+        f.pool.halt_admissions("halted", "first");
         assert_eq!(waiting.join().unwrap().unwrap_err().to_string(), halted);
     });
 
-    f.pool.halt_admissions("second");
+    f.pool.halt_admissions("halted", "second");
     f.pool.end_reorg_window();
     f.pool.begin_reorg_window();
     assert!(!f.pool.reorg_window_open());

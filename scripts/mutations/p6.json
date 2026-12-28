@@ -244,7 +244,7 @@
   },
   {
     "name": "protocol_chain_bridge_fatal_on_rollback_uncertain",
-    "file": "crates/zenon-chain/src/chain.rs",
+    "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "self.on_halt.get().filter(|_| is_first)",
     "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
@@ -253,7 +253,7 @@
   },
   {
     "name": "protocol_chain_bridge_fatal_on_restore_failed",
-    "file": "crates/zenon-chain/src/chain.rs",
+    "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "self.on_halt.get().filter(|_| is_first)",
     "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
@@ -262,7 +262,7 @@
   },
   {
     "name": "protocol_chain_bridge_fatal_on_add_uncertain",
-    "file": "crates/zenon-chain/src/chain.rs",
+    "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "self.on_halt.get().filter(|_| is_first)",
     "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",
@@ -289,7 +289,7 @@
   },
   {
     "name": "protocol_broadcaster_fatal_on_add_uncertain",
-    "file": "crates/zenon-chain/src/chain.rs",
+    "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "self.on_halt.get().filter(|_| is_first)",
     "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",

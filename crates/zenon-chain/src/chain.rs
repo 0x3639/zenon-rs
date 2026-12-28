@@ -7,7 +7,7 @@
 //! ([`InsertGuard`], rank **`L1`**).
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use zenon_common::cancel::CancellationToken;
@@ -29,7 +29,7 @@ use crate::account_pool::{
 };
 use crate::admission_fence::{AdmissionTicket, AdmissionWaitPolicy, WaitBudget};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
-use crate::error::{ChainError, CANONICAL_STATE_UNCERTAIN};
+use crate::error::{ChainError, CANONICAL_STATE_UNCERTAIN, CHAIN_UNKNOWN};
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::MomentumStore;
@@ -47,8 +47,6 @@ pub const SPORK_ADDRESS_METADATA_KEY: &[u8] = b"genesis-spork-address";
 /// (go-zenon-v1 `plasmaProfileMetaKey`).
 pub const PLASMA_PROFILE_METADATA_KEY: &[u8] = b"node:plasma_profile";
 
-type HaltHandler = Box<dyn Fn(&str, ChainError) + Send + Sync>;
-
 /// Concrete dual-ledger chain coordinator (`chain.chain`).
 pub struct Chain {
     genesis: Option<Arc<dyn Genesis>>,
@@ -59,8 +57,6 @@ pub struct Chain {
     params: Arc<ProtocolParams>,
     insert: Mutex<()>,
     bind_spork_metadata: bool,
-    /// See [`Self::on_halt`].
-    on_halt: OnceLock<HaltHandler>,
     #[cfg(feature = "test-hooks")]
     test_hooks: crate::test_hooks::HookSlot,
 }
@@ -126,7 +122,6 @@ impl Chain {
             params,
             insert: Mutex::with_rank((), lock_rank::L1),
             bind_spork_metadata,
-            on_halt: OnceLock::new(),
             #[cfg(feature = "test-hooks")]
             test_hooks: crate::test_hooks::HookSlot::default(),
         })
@@ -401,12 +396,13 @@ impl Chain {
 
     /// Sets who is told that the chain is halted, with a message and the cause (go-zenon-v1
     /// `OnFatalError`). Whoever finds out first tells, and only once. It holds no lock but its
-    /// caller's, which can be the insert lock.
+    /// caller's, which can be the insert lock. A panic during a reorg halts the chain, too, so the
+    /// handler must not panic itself.
     ///
     /// The first handler stays. It hears nothing of a chain that is halted already, which
     /// [`Self::check_not_halted`] tells.
     pub fn on_halt(&self, handler: impl Fn(&str, ChainError) + Send + Sync + 'static) {
-        let _ = self.on_halt.set(Box::new(handler));
+        self.account_pool.on_halt(handler);
     }
 
     /// Halts the chain if `err` leaves it in an unknown state, or if the store has ended. That is
@@ -445,19 +441,12 @@ impl Chain {
                 "the chain could not be stored, can't continue",
                 failed_write,
             ),
-            None => (
-                "the chain is in an unknown state, can't continue",
-                cause.to_string(),
-            ),
+            None => (CHAIN_UNKNOWN, cause.to_string()),
         };
         if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {
             text = format!("{CANONICAL_STATE_UNCERTAIN}\n{text}");
         }
-        let (text, is_first) = self.account_pool.halt_admissions(text);
-        if let Some(tell) = self.on_halt.get().filter(|_| is_first) {
-            tell(msg, ChainError::Halted(text.clone()));
-        }
-        ChainError::Halted(text)
+        ChainError::Halted(self.account_pool.halt_admissions(msg, text))
     }
 
     /// Fails once the chain is in an unknown state. Nothing is written on top of that, whoever

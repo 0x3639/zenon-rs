@@ -29,8 +29,8 @@
   {
     "name": "chain_halt_returns_the_cause_at_hand",
     "file": "crates/zenon-chain/src/chain.rs",
-    "find": "        let (text, is_first) = self.account_pool.halt_admissions(text);\n",
-    "replace": "        let is_first = self.account_pool.halt_admissions(&text).1;\n",
+    "find": "        ChainError::Halted(self.account_pool.halt_admissions(msg, text))\n",
+    "replace": "        self.account_pool.halt_admissions(msg, &text);\n        ChainError::Halted(text)\n",
     "package": "zenon-chain",
     "lib": true,
     "test": "momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes"
@@ -46,12 +46,21 @@
   },
   {
     "name": "chain_tells_the_node_every_time",
-    "file": "crates/zenon-chain/src/chain.rs",
+    "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "self.on_halt.get().filter(|_| is_first)",
     "replace": "self.on_halt.get()",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::two_that_find_a_failed_write_at_once_tell_the_node_once"
+  },
+  {
+    "name": "chain_tells_nobody_of_a_panic_in_a_reorg",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "            self.0.halt_admissions(\n                CHAIN_UNKNOWN,\n                format_args!(\"{CANONICAL_STATE_UNCERTAIN}: panic inside momentum reorg window\"),\n            );\n",
+    "replace": "            let _state = self.0.ap_mu.lock();\n            self.0.fence.halt(format!(\n                \"{CANONICAL_STATE_UNCERTAIN}: panic inside momentum reorg window\"\n            ));\n            let _ = CHAIN_UNKNOWN;\n",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_panic_in_a_reorg_halts_the_chain_and_tells_the_node_once"
   },
   {
     "name": "chain_halt_hides_an_unknown_spork",

@@ -27,7 +27,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::hash::{PeerHashMap, PeerHashSet};
@@ -54,7 +54,9 @@ use crate::acknowledgement_recency::{
     check_opt_requirement, AcknowledgementRequirement, CacheStoreAt,
 };
 use crate::admission_fence::{AdmissionFence, AdmissionTicket, AdmissionWaitPolicy};
-use crate::error::{is_acknowledgement_rejection, ChainError, CANONICAL_STATE_UNCERTAIN};
+use crate::error::{
+    is_acknowledgement_rejection, ChainError, CANONICAL_STATE_UNCERTAIN, CHAIN_UNKNOWN,
+};
 use crate::indexes::{SporkIndex, BIT_DYNAMIC_PLASMA};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::{get_account_store_prefix, MomentumStore};
@@ -1067,7 +1069,11 @@ pub struct AccountPool {
     uncommitted_user_blocks: AtomicUsize,
     /// Changes under `ap_mu`, together with `PoolState::window`.
     fence: AdmissionFence,
+    /// See [`Chain::on_halt`](crate::Chain::on_halt).
+    on_halt: OnceLock<HaltHandler>,
 }
+
+type HaltHandler = Box<dyn Fn(&str, ChainError) + Send + Sync>;
 
 /// Type alias preserving the v1 name for ergonomic migration.
 pub type AccountPoolImpl = AccountPool;
@@ -1103,6 +1109,7 @@ impl AccountPool {
             uncommitted_batches: AtomicUsize::new(0),
             uncommitted_user_blocks: AtomicUsize::new(0),
             fence: AdmissionFence::new(),
+            on_halt: OnceLock::new(),
         })
     }
 
@@ -2090,9 +2097,10 @@ impl AccountPool {
     }
 
     /// Refuses every block from now on, because the chain could not be brought back to a known
-    /// state (`AccountPool.FailReorgWindow`). Only the first cause is kept and logged, and readers
-    /// go on seeing the pool as during the reorg. Returns that cause, and whether it is this one.
-    pub(crate) fn halt_admissions(&self, cause: impl std::fmt::Display) -> (String, bool) {
+    /// state (`AccountPool.FailReorgWindow`). Only the first cause is kept, logged, and told with
+    /// `msg` ([`Self::on_halt`]), and readers go on seeing the pool as during the reorg. Returns
+    /// that cause.
+    pub(crate) fn halt_admissions(&self, msg: &str, cause: impl std::fmt::Display) -> String {
         let state = self.ap_mu.lock();
         let (cause, is_first) = self.fence.halt(cause.to_string());
         drop(state);
@@ -2104,7 +2112,15 @@ impl AccountPool {
                 "chain state unknown, refusing momentums and account-blocks from now on"
             );
         }
-        (cause, is_first)
+        if let Some(tell) = self.on_halt.get().filter(|_| is_first) {
+            tell(msg, ChainError::Halted(cause.clone()));
+        }
+        cause
+    }
+
+    /// See [`Chain::on_halt`](crate::Chain::on_halt).
+    pub(crate) fn on_halt(&self, handler: impl Fn(&str, ChainError) + Send + Sync + 'static) {
+        let _ = self.on_halt.set(Box::new(handler));
     }
 
     pub(crate) fn fence(&self) -> &AdmissionFence {
@@ -2797,16 +2813,17 @@ impl AccountPool {
     }
 }
 
-/// Halts admission when dropped by a panic: neither the chain nor the pool is known to be whole
-/// then. Whoever catches the panic tells the node, with what it was about.
+/// Halts the chain when dropped by a panic: neither the chain nor the pool is known to be whole
+/// then. It also tells the node. The panic doesn't: it ends no more than the task it is in.
 struct HaltOnPanic<'a>(&'a AccountPool);
 
 impl Drop for HaltOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.halt_admissions(format_args!(
-                "{CANONICAL_STATE_UNCERTAIN}: panic inside momentum reorg window"
-            ));
+            self.0.halt_admissions(
+                CHAIN_UNKNOWN,
+                format_args!("{CANONICAL_STATE_UNCERTAIN}: panic inside momentum reorg window"),
+            );
         }
     }
 }

@@ -2319,6 +2319,42 @@ mod tests {
         assert_eq!(frontier(), test_hash_height(3));
     }
 
+    /// A panic ends no more than the task it is in, so nobody else tells the node that the chain is
+    /// halted. In go-zenon-v1 it ends the process.
+    #[test]
+    fn a_panic_in_a_reorg_halts_the_chain_and_tells_the_node_once() {
+        let dir = TempDir::new("panic_in_a_reorg");
+        let store = VersionedStore::open_mem(&dir.0, test_store_cfg()).unwrap();
+        let chain = crate::chain::new_chain(store, "mem", false, None);
+        commit_chain(&chain.momentum_pool(), 3);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tell = Arc::clone(&told);
+        chain.on_halt(move |msg, err| tell.lock().push((msg.to_owned(), err.to_string())));
+
+        let panicked = std::thread::scope(|scope| {
+            let reorg = || {
+                let guard = chain.acquire_insert("a side chain");
+                chain.rollback_to(&guard, test_hash_height(2)).unwrap();
+                assert_eq!(*told.lock(), [], "it can still end well");
+                panic!("a momentum of the side chain");
+            };
+            scope.spawn(reorg).join()
+        });
+        assert!(panicked.is_err());
+
+        let cause = "chain: canonical state uncertain after failed rollback: \
+                     panic inside momentum reorg window";
+        let msg = "the chain is in an unknown state, can't continue";
+        assert_eq!(*told.lock(), [(msg.into(), cause.into())]);
+        let guard = chain.acquire_insert("the next import");
+        let next = make_tx(3, MomentumContent::default(), Patch::new());
+        let refused = chain.add_momentum_transaction(&guard, next).unwrap_err();
+        assert!(refused.is_canonical_state_uncertain(), "got {refused}");
+        assert_eq!(refused.to_string(), cause);
+        assert_eq!(chain.halt(&guard, &refused).to_string(), cause);
+        assert_eq!(told.lock().len(), 1);
+    }
+
     /// Every write to the store can be the first to find out that one before it has failed. That
     /// one is the cause, whatever fails after it. It is logged and told once, also if the node only
     /// listens later.

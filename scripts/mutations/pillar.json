@@ -550,7 +550,7 @@
   },
   {
     "name": "protocol_own_momentum_that_is_not_stored_stops_nothing",
-    "file": "crates/zenon-chain/src/chain.rs",
+    "file": "crates/zenon-chain/src/account_pool.rs",
     "find": "self.on_halt.get().filter(|_| is_first)",
     "replace": "self.on_halt.get().filter(|_| false)",
     "package": "zenon-protocol",

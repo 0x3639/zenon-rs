@@ -2507,6 +2507,8 @@ What went wrong before:
 
 A spork that this node does not know keeps its own message, whichever of the two comes first. It is still the bridge or the broadcaster that tells of it. What is no failure stays none: a node that stops with momentums that are not on disk yet, and an import that the stop cuts off. `znnd rollback` closes its store without the chain, and says the same as before.
 
+A panic in the middle of a reorg halts the chain as well, and only the pool is there to notice it. The panic itself ends no more than its task, while in go-zenon-v1 it ends the process. So it is the pool that calls the handler, whatever halts the chain.
+
 There are two messages now: "the chain could not be stored, can't continue" and "the chain is in an unknown state, can't continue". They replace the ones that named who found out. The log still has a line of the bridge or the broadcaster about what it was at.
 
 | Test | Change |
@@ -2515,6 +2517,7 @@ There are two messages now: "the chain could not be stored, can't continue" and 
 | `zenon-protocol` `chain_bridge::tests::a_failed_write_is_the_cause_whatever_fails_next` | New, failed before |
 | `zenon-protocol` `chain_bridge::tests::{two_that_find_a_failed_write_at_once_tell_the_node_once, a_node_that_stops_is_not_told_to}` | New |
 | `zenon-chain` `momentum_pool::tests::a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on` | New. Each write of the consensus, the drain and the stop as the first to find out |
+| `zenon-chain` `momentum_pool::tests::a_panic_in_a_reorg_halts_the_chain_and_tells_the_node_once` | New. Told at once, and not again by the next import |
 | `zenon-chain` `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` | Also nothing staged is written then, and the consensus writes nothing |
 | `zenon-protocol` `tests::handler_lifecycle_test::{the_sync_ends_with_a_halted_chain, the_stop_does_not_warn_of_a_halted_chain}` | New |
 | `zenon-node` `zenon::zenon::tests::a_halted_chain_stops_the_node_or_its_start` | New. A chain that was halted before the start fails the start |
