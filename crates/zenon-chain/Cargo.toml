@@ -22,4 +22,6 @@ zenon-store.workspace = true
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# To hold a merge of the store. Dev-only, as `test-hooks` above.
+zenon-store = { workspace = true, features = ["test-hooks"] }
 zenon-testkit.workspace = true

@@ -793,8 +793,8 @@ impl Chain {
     /// (`chain.Stop`), and ends every waiting admission. The chain is halted if the last momentums
     /// can't be written.
     ///
-    /// It waits for whoever writes to the chain, and that may wait for the files of the store to
-    /// be merged. A stop begins with [`Self::stop_merging`] therefore.
+    /// It waits for whoever writes to the chain. What has to end before it may wait for the files
+    /// of the store to be merged, so a node begins its stop with [`Self::stop_merging`].
     pub fn stop(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "stopping ...");
         let listener: Arc<dyn MomentumEventListener> =

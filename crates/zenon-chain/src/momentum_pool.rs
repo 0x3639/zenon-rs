@@ -648,6 +648,8 @@ impl MomentumPool {
 
     /// Stops `ChainCache` and cleanly drains/closes the underlying [`VersionedStore`] (`L5`).
     pub fn stop(&self) -> Result<(), ChainError> {
+        // Whoever has the store may wait for a merge of its files.
+        self.write_once.stop_merging();
         self.chain_cache.stop();
         Ok(self.store.lock().stop()?)
     }
@@ -1535,6 +1537,25 @@ mod tests {
         aligned.unwrap();
         assert_eq!(logs, "");
         assert_eq!(pool.frontier_view().frontier(), test_hash_height(3));
+    }
+
+    /// Whoever has the store may wait for a merge of its files. A stop ends that merge before it
+    /// waits for the store.
+    #[test]
+    fn a_stop_ends_the_merge_that_the_holder_of_the_store_waits_for() {
+        let (_dir, pool) = open_pool("stop_beside_a_merge");
+        commit_chain(&pool, 3);
+        pool.drain().unwrap();
+        let write_once = pool.write_once();
+        write_once.hold_a_merge(0);
+        std::thread::scope(|scope| {
+            let store = pool.store.lock();
+            let stop = scope.spawn(|| pool.stop());
+            // It would never end by itself.
+            write_once.wait_for_the_merge();
+            drop(store);
+            stop.join().unwrap().unwrap();
+        });
     }
 
     /// A momentum off the canonical chain and a store that can't be opened are different answers

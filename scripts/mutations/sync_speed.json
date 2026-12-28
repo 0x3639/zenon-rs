@@ -486,6 +486,24 @@
     "test": "batch_committer::tests::a_merge_holds_nobody_up"
   },
   {
+    "name": "a_stop_waits_for_the_holder_of_the_store",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "        self.write_once.stop_merging();\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::a_stop_ends_the_merge_that_the_holder_of_the_store_waits_for"
+  },
+  {
+    "name": "a_commit_that_is_given_up_holds_the_merges_up",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            self.store_state.lock().pending_prepare = false;\n            self.changed.notify_all();\n",
+    "replace": "            self.store_state.lock().pending_prepare = false;\n",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::merge_test::a_commit_that_is_given_up_holds_no_merge_up"
+  },
+  {
     "name": "a_stop_of_the_pillar_lets_the_merge_go_on",
     "file": "crates/zenon-node/src/zenon/zenon.rs",
     "find": "        self.chain.stop_merging();\n",

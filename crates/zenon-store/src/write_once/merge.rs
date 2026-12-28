@@ -106,8 +106,12 @@ impl WriteOnceStore {
         while st.merge.as_ref().is_some_and(|m| m.merged.is_none()) {
             self.changed.wait(&mut st);
         }
-        st.merge = None;
-        st.base()
+        let forgotten = st.merge.take();
+        let base = st.base();
+        drop(st);
+        // Its file is deleted here.
+        drop(forgotten);
+        base
     }
 
     /// Waits for the next merge to do. `None` once there will be none.
@@ -185,11 +189,11 @@ impl WriteOnceStore {
             // Until a commit comes for it.
             run.storage.set_unlink_on_drop(true);
         }
+        let mut st = self.state.lock();
         if job.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
         let run = run?.map(Arc::new);
-        let mut st = self.state.lock();
         st.retry = None;
         st.merge = Some(Merge {
             job: Arc::clone(job),
@@ -205,18 +209,19 @@ impl WriteOnceStore {
             return;
         };
         let mut st = self.state.lock();
-        let wait = match st.retry {
-            Some((_, last)) => (last * 2).min(LAST_RETRY),
-            None => FIRST_RETRY,
+        let (first, wait) = match st.retry {
+            Some((_, last)) => (false, (last * 2).min(LAST_RETRY)),
+            None => (true, FIRST_RETRY),
         };
-        if st.retry.is_none() {
+        st.retry = Some((Instant::now() + wait, wait));
+        drop(st);
+        if first {
             zwarn!(
                 target: targets::CHAIN,
                 reason = %err,
                 "failed to merge files of the store; it works without, and tries again later"
             );
         }
-        st.retry = Some((Instant::now() + wait, wait));
     }
 
     fn goes_on(&self, job: &MergeJob, _entry: usize) -> bool {

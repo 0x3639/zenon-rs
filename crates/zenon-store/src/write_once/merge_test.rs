@@ -389,6 +389,27 @@ fn a_stop_does_not_wait_for_a_merge() {
     assert_eq!(file_names(&dir), files);
 }
 
+/// No merge begins beside a commit that is being prepared. It does once that one is given up.
+#[test]
+fn a_commit_that_is_given_up_holds_no_merge_up() {
+    let store = Arc::new(WriteOnceStore::open(None, None).unwrap());
+    commit_run(&store, puts(0..10, "a"));
+    commit_run(&store, puts(10..20, "b"));
+    let given_up = store.prepare_commit(Vec::new(), 1, 1).unwrap();
+    let merger = store.spawn_merger().unwrap();
+    // Time for the thread to look, and to begin to wait.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(store.state.lock().merge.is_none());
+    drop(given_up);
+    let deadline = Instant::now() + AT_ONCE;
+    while store.state.lock().merge.is_none() {
+        assert!(Instant::now() < deadline, "no merge begins");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    store.stop_merging();
+    merger.join().unwrap();
+}
+
 /// Puts something where the next merge wants to write its file.
 fn block_the_next_file(dir: &ScratchDir, store: &WriteOnceStore) {
     let next = store.next_run_id.load(Ordering::Relaxed);

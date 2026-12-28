@@ -7,8 +7,8 @@ license.workspace = true
 
 [features]
 default = []
-# Lets tests of other crates hold a merge of write-once runs. Enabled only through the feature of the
-# same name of `zenon-chain`; never in release builds.
+# Lets tests of other crates hold a merge of write-once runs. Enabled only by `zenon-chain`, for its
+# own tests and through its feature of the same name; never in release builds.
 test-hooks = []
 
 [dependencies]

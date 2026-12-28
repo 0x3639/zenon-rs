@@ -3086,13 +3086,14 @@ What else a commit does was looked at for work that grows with the store. `Heigh
 
 | Test | Change |
 |---|---|
-| `zenon-store` `write_once::merge_test`, 15 tests | New: commits, crashes, failures, stops and the limit with a merge under way that is held, random ones against a plain map, and the plans above with the real functions |
+| `zenon-store` `write_once::merge_test`, 16 tests | New: commits, crashes, failures, stops and the limit with a merge under way that is held, random ones against a plain map, and the plans above with the real functions |
 | `batch_committer::tests::a_merge_holds_nobody_up` | New: import, drain, rollback and stop of the whole store with a merge that is held |
 | `zenon-node` `tests/pillar_tests.rs` `a_merge_in_the_store_costs_no_slot` | New: the momentum is made, stored and sent in its slot, another node imports it, also in the place of one that is being merged, and stops |
 | `zenon-node` `zenon::zenon::tests::a_stop_ends_the_merges_of_the_store_first` | New |
+| `zenon-chain` `momentum_pool::tests::a_stop_ends_the_merge_that_the_holder_of_the_store_waits_for` | New, failed before |
 | `write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time`, `write_amplification` (40.6) | Gone. `merge_test::at_the_tip_no_commit_waits` and `a_sync_does_not_write_its_entries_too_often` check the same, with merges that take time |
 | `write_once::tests::b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp`, `batch_committer::tests::b1_versioned_store_600_single_flushes_enforces_max_runs_cap` | At most 12 files, as before; the constant for that is `WRITE_ONCE_USUAL_RUNS` now |
 | `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Fills the store with 32 files, which is the limit now |
 | `tests/offline.rs` `a_compacted_store_is_smaller_and_says_the_same` | 2,300 momentums instead of 2,000, and the store merges nothing beside: otherwise it had done already what the test wants to see |
 
-Mutations: 21 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.
+Mutations: 23 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.

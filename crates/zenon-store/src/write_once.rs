@@ -1673,6 +1673,7 @@ impl StoreState {
 /// genuine uncommitted orphan is safely reclaimed by [`WriteOnceStore::open`] on restart.
 pub struct PreparedWriteOnceCommit {
     store_state: Arc<Mutex<StoreState>>,
+    changed: Arc<Condvar>,
     manifest: WriteOnceManifest,
     manifest_bytes: Vec<u8>,
     next_runs: Vec<Arc<RunReader>>,
@@ -1707,6 +1708,7 @@ impl Drop for PreparedWriteOnceCommit {
         if !self.committed {
             // B2: NEVER unlink prepared `.dat` files on drop/commit-error!
             self.store_state.lock().pending_prepare = false;
+            self.changed.notify_all();
         }
     }
 }
@@ -1716,8 +1718,8 @@ pub struct WriteOnceStore {
     dir: Option<PathBuf>,
     next_run_id: AtomicU64,
     state: Arc<Mutex<StoreState>>,
-    /// Of `state`: a commit was published, or a merge has begun or ended.
-    changed: Condvar,
+    /// Of `state`: a commit was published or dropped, or a merge has begun or ended.
+    changed: Arc<Condvar>,
     snapshot: AtomicView<WriteOnceSnapshot>,
     #[cfg(test)]
     bloom_rescans: AtomicU64,
@@ -1784,7 +1786,7 @@ impl WriteOnceStore {
             dir: wo_dir,
             next_run_id: AtomicU64::new(manifest.next_run_id.max(1)),
             state,
-            changed: Condvar::new(),
+            changed: Arc::new(Condvar::new()),
             snapshot: AtomicView::new(snap),
             #[cfg(test)]
             bloom_rescans: AtomicU64::new(0),
@@ -1882,6 +1884,7 @@ impl WriteOnceStore {
         self.state.lock().begin_prepare()?;
         Ok(PreparedWriteOnceCommit {
             store_state: Arc::clone(&self.state),
+            changed: Arc::clone(&self.changed),
             manifest: WriteOnceManifest::empty(),
             manifest_bytes: Vec::new(),
             next_runs: Vec::new(),
