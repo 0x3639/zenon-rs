@@ -1,237 +1,210 @@
 //! Phase 6: a hostile peer. It opens a session of its own for every attack, once with `go1` and at
-//! the same time with `rs1`, over `/znn/eth/1`. What a node sends in a session, to the byte, and
-//! whether it ends the session has to be the same for both kinds. Then the same for raw bytes on
-//! the TCP port of the P2P server.
+//! the same time with `rs1`, over `/znn/eth/1`. What a node sends in a session, whether it ends the
+//! session, and why it refuses what it was given has to be what go-zenon-v1 does ([`judge`]), and
+//! what the two nodes send has to be the same to the byte. Then the same for raw bytes on the TCP
+//! port of the P2P server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use k256::ecdsa::SigningKey;
+use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Notify;
-use tokio::time::{timeout, Instant};
-use zenon_common::crypto::{fill_random_bytes, sha3_256};
+use tokio::time::{sleep, timeout, Instant};
+use zenon_abi::definition::PlasmaVariables;
+use zenon_common::crypto::fill_random_bytes;
 use zenon_common::encoding::hex::encode_hex;
-use zenon_common::types::{pub_key_to_address, Hash, PLASMA_CONTRACT};
+use zenon_common::math::I512;
+use zenon_common::types::{Address, Hash};
 use zenon_node::BoxFuture;
 use zenon_nom::{
-    encode_account_blocks, encode_detailed_momentum, encode_detailed_momentums, AccountBlock,
-    DetailedMomentum, Momentum, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
+    decode_account_blocks, decode_detailed_momentum, AccountBlock, Momentum, BLOCK_TYPE_USER_SEND,
+    DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
 use zenon_p2p::modern::backend::{parse_bootstrap_peer, ModernBackend, ModernBackendConfig};
 use zenon_p2p::{Msg, MsgReadWriter, P2pError, Peer, Protocol, Server as _};
-use zenon_protocol::{
-    encode_hash_list, GetBlockHashesData, GetBlockHashesFromNumberData, StatusData, BLOCKS_MSG,
-    BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG,
-    NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
-};
-use zenon_wallet::KeyPair;
+use zenon_protocol::{decode_hash_list, NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, STATUS_MSG, TX_MSG};
 
-use crate::cluster::{MixedCluster, CHAIN_ID};
+use crate::attacks::{
+    attacks, judge, last_question, same_bytes, verdicts, Attack, Chain, Course, End, First,
+    Material, Message, News, Race, VERSION, WITH_BLOCK,
+};
+use crate::cluster::{enode_pubkey_hex, MixedCluster, ValidatorNode};
 use crate::compare::{now_ms, quiet_frontier};
-use crate::rpc_client::{RpcClient, RpcMomentum};
-use crate::shim::{join_all, Result};
+use crate::nets::copy_chain;
+use crate::rpc_client::{znn, RpcClient, RpcMomentum};
+use crate::shim::{join_all, Context, Result};
+use crate::slots::elected_at;
 
 const ALL_SIX: [usize; 6] = [0, 1, 2, 3, 4, 5];
 /// `go1` and `rs1`.
 const TARGETS: [usize; 2] = [0, 3];
-/// How long a session listens after the attack.
+/// How long a session listens after the attack. A node that has asked for something waits longer
+/// before it asks again, or another peer.
 const LISTEN: Duration = Duration::from_millis(2_500);
 /// A node waits 5 s for the status of a peer.
 const LISTEN_WITHOUT_STATUS: Duration = Duration::from_secs(8);
+/// How long the node may take for its answer to the last question.
+const LAST_ANSWER: Duration = Duration::from_secs(3);
+/// The account whose blocks the hostile peer sends.
+const USER: usize = 9;
 const SESSIONS_AT_ONCE: usize = 10;
-/// What a node does first can depend on the moment: whether its question for the longer chain is out
-/// before it has looked at the momentum, or whether its status still arrives when it ends the
-/// session at once. An attack whose sessions went differently is run again, up to this often, until
-/// each node has done what the other one did.
-const TRIPS: usize = 6;
+/// The attacks are made for the head of the chain. If a new one comes while they run, they are made
+/// and run again, whatever the nodes did, up to this often in a row.
+const HEADS: usize = 6;
 
-/// One session of the hostile peer.
-#[derive(Clone, Default)]
-struct Attack {
-    name: String,
-    /// The first message. `None`: the status of an honest peer.
-    first: Option<(u64, Vec<u8>)>,
-    /// Sends no first message at all.
-    silent: bool,
-    /// Blocks and height that the honest status claims, instead of those of the chain.
-    head: Option<(Hash, u64)>,
-    /// What comes after the status.
-    send: Vec<(u64, Vec<u8>)>,
-    /// The peer claims a higher chain. The node asks one such peer at a time, and what it does with
-    /// a momentum depends on whether it syncs just now: no other session may run next to this one.
-    alone: bool,
-    /// What it answers when it is asked for hashes, and for blocks.
-    hashes: Option<Vec<u8>>,
-    blocks: Option<Vec<u8>>,
+/// What the sessions of a moment have in common.
+struct Moment {
+    chain: Chain,
+    status: Vec<u8>,
 }
 
-/// What a node did in a session.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Course {
-    /// The messages of the node, without the news of the live chain.
-    said: Vec<String>,
-    /// How the session stood in the end.
-    end: &'static str,
-}
-
-/// Name of a message for the report.
-fn code_name(code: u64) -> String {
-    match code {
-        STATUS_MSG => "Status".into(),
-        NEW_BLOCK_HASHES_MSG => "NewBlockHashes".into(),
-        TX_MSG => "Tx".into(),
-        GET_BLOCK_HASHES_MSG => "GetBlockHashes".into(),
-        BLOCK_HASHES_MSG => "BlockHashes".into(),
-        GET_BLOCKS_MSG => "GetBlocks".into(),
-        BLOCKS_MSG => "Blocks".into(),
-        NEW_BLOCK_MSG => "NewBlock".into(),
-        GET_BLOCK_HASHES_FROM_NUMBER_MSG => "GetBlockHashesFromNumber".into(),
-        other => format!("code {other}"),
-    }
-}
-
-fn shown(code: u64, payload: &[u8]) -> String {
-    let mut text = format!("{} of {} bytes", code_name(code), payload.len());
-    if payload.len() <= 80 {
-        text += &format!(" {}", encode_hex(payload));
-    } else {
-        text += &format!(" sha3 {}", encode_hex(&sha3_256(payload)));
-    }
-    text
-}
-
-/// What a session needs to know of the chain.
-#[derive(Clone)]
-struct Chain {
-    genesis: Hash,
-    head: Hash,
-    height: u64,
-}
-
-impl Chain {
-    fn status(&self) -> StatusData {
-        StatusData {
-            protocol_version: PROTOCOL_VERSIONS[0],
-            network_id: CHAIN_ID as u32,
-            td: self.height,
-            current_block: self.head,
-            genesis_block: self.genesis,
-        }
-    }
+/// Notes what a node tells its peers by itself. False: it is something else.
+fn news(code: u64, raw: &[u8], found: &mut BTreeSet<News>) -> bool {
+    let news: Vec<News> = match code {
+        NEW_BLOCK_HASHES_MSG => match decode_hash_list(raw, 512) {
+            Ok(hashes) => hashes.into_iter().map(News::Momentum).collect(),
+            Err(_) => return false,
+        },
+        NEW_BLOCK_MSG => match decode_detailed_momentum(raw) {
+            Ok(d) => vec![News::Momentum(d.momentum.hash)],
+            Err(_) => return false,
+        },
+        TX_MSG => match decode_account_blocks(raw) {
+            Ok(blocks) => blocks.iter().map(|b| News::Block(b.hash)).collect(),
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    found.extend(news);
+    true
 }
 
 /// The session itself, from the first message to the last.
-async fn session(attack: &Attack, chain: &Chain, rw: &Arc<dyn MsgReadWriter>) -> Course {
-    let mut course = Course::default();
-    let first = match (&attack.first, attack.silent) {
-        (_, true) => None,
-        (Some(m), _) => Some(m.clone()),
-        (None, _) => {
-            let mut status = chain.status();
-            if let Some((hash, height)) = attack.head {
-                status.current_block = hash;
-                status.td = height;
-            }
+async fn session(attack: &Attack, moment: &Moment, rw: &Arc<dyn MsgReadWriter>) -> Course {
+    let mut course = Course {
+        status: None,
+        said: Vec::new(),
+        end: End::Ended,
+        news: BTreeSet::new(),
+        verdicts: Vec::new(),
+    };
+    let write = |(code, payload): Message| async move {
+        rw.write_msg(Msg::from_bytes(code, payload)).await.is_ok()
+    };
+    let first = match &attack.first {
+        First::Honest => Some((STATUS_MSG, moment.status.clone())),
+        First::Claims(hash, height) => {
+            let mut status = moment.chain.status();
+            status.current_block = *hash;
+            status.td = *height;
             Some((STATUS_MSG, status.rlp_encode()))
         }
+        First::Raw(code, payload) => Some((*code, payload.clone())),
+        First::Nothing => None,
     };
-    let wait = if attack.silent {
-        LISTEN_WITHOUT_STATUS
-    } else {
-        LISTEN
+    let wait = match first {
+        Some(_) => LISTEN,
+        None => LISTEN_WITHOUT_STATUS,
     };
-    let mut open = true;
-    if let Some((code, payload)) = first {
-        open &= rw.write_msg(Msg::from_bytes(code, payload)).await.is_ok();
+    // A node that ends the session while the peer still writes has ended it all the same.
+    if let Some(first) = first {
+        if !write(first).await {
+            return course;
+        }
     }
     // The node's own status comes first, whatever the peer has sent.
     match timeout(Duration::from_secs(5), rw.read_msg()).await {
-        Ok(Ok(mut m)) if m.code == STATUS_MSG => {
-            // Its head is that of the moment.
-            let raw = m.payload.read_all();
-            course.said.push(match StatusData::rlp_decode(&raw) {
-                Ok(s) => format!(
-                    "Status of {} bytes: version {}, network {}, genesis {}, a head {}",
-                    raw.len(),
-                    s.protocol_version,
-                    s.network_id,
-                    s.genesis_block,
-                    if s.td >= chain.height {
-                        "up to date"
-                    } else {
-                        "of long ago"
-                    },
-                ),
-                Err(e) => format!("Status that cannot be read ({e:?}): {}", encode_hex(&raw)),
-            });
-        }
         Ok(Ok(mut m)) => {
             let raw = m.payload.read_all();
-            course.said.push(shown(m.code, &raw));
+            if m.code == STATUS_MSG {
+                course.status = Some(raw);
+            } else {
+                course.said.push((m.code, raw));
+            }
         }
-        Ok(Err(_)) => open = false,
-        Err(_) => course.said.push("no status for 5 s".into()),
+        Ok(Err(_)) => return course,
+        Err(_) => {}
     }
-    for (code, payload) in &attack.send {
-        if open {
-            open = rw
-                .write_msg(Msg::from_bytes(*code, payload.clone()))
-                .await
-                .is_ok();
+    for message in &attack.send {
+        if !write(message.clone()).await {
+            return course;
         }
     }
     let until = Instant::now() + wait;
-    while open {
+    loop {
         let left = until.saturating_duration_since(Instant::now());
         match timeout(left, rw.read_msg()).await {
             Err(_) => break,
-            Ok(Err(_)) => open = false,
+            Ok(Err(_)) => return course,
             Ok(Ok(mut m)) => {
                 let raw = m.payload.read_all();
-                match m.code {
-                    // News of the live chain.
-                    NEW_BLOCK_HASHES_MSG | TX_MSG | NEW_BLOCK_MSG => continue,
-                    _ => course.said.push(shown(m.code, &raw)),
+                if news(m.code, &raw, &mut course.news) {
+                    continue;
                 }
-                let answer = match m.code {
-                    GET_BLOCK_HASHES_MSG | GET_BLOCK_HASHES_FROM_NUMBER_MSG => {
-                        attack.hashes.clone().map(|p| (BLOCK_HASHES_MSG, p))
+                let answer = attack.offers.answer(m.code, &raw);
+                course.said.push((m.code, raw));
+                if let Some(answer) = answer {
+                    if !write(answer).await {
+                        return course;
                     }
-                    GET_BLOCKS_MSG => attack.blocks.clone().map(|p| (BLOCKS_MSG, p)),
-                    _ => None,
-                };
-                if let Some((code, payload)) = answer {
-                    open = rw.write_msg(Msg::from_bytes(code, payload)).await.is_ok();
                 }
             }
         }
     }
-    course.end = if open { "open" } else { "ended by the node" };
+    // The node handles one message after the other, so its answer shows that it has handled all
+    // others and still takes the peer for one.
+    let [question, answer] = last_question(&moment.chain);
+    if !write(question).await {
+        return course;
+    }
+    let until = Instant::now() + LAST_ANSWER;
+    course.end = loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match timeout(left, rw.read_msg()).await {
+            Err(_) => break End::Silent,
+            Ok(Err(_)) => break End::Ended,
+            Ok(Ok(mut m)) => {
+                let raw = m.payload.read_all();
+                if (m.code, &raw) == (answer.0, &answer.1) {
+                    break End::Open;
+                }
+                if !news(m.code, &raw, &mut course.news) {
+                    course.said.push((m.code, raw));
+                }
+            }
+        }
+    };
     course
 }
 
-/// Connects to `target` with a new identity and runs `attack`. `None`: there was no session.
-async fn run_attack(target: &str, attack: &Attack, chain: &Chain) -> Result<Option<Course>> {
+/// Connects to `target` with a new identity and runs `attack`. Returns the first 16 digits of the
+/// identity too, by which the node calls the peer in its log.
+async fn one_session(
+    target: &str,
+    attack: &Attack,
+    moment: &Arc<Moment>,
+) -> Result<(String, Course)> {
     let done = Arc::new(Notify::new());
     let result: Arc<Mutex<Option<Course>>> = Arc::default();
     let protocol = Protocol {
         name: "eth".to_owned(),
-        version: u64::from(PROTOCOL_VERSIONS[0]),
+        version: u64::from(VERSION),
         // More than the protocol has, so that codes it does not know can be sent.
         length: 200,
         run: {
             let (done, result) = (Arc::clone(&done), Arc::clone(&result));
-            let (attack, chain) = (attack.clone(), chain.clone());
+            let (attack, moment) = (Arc::new(attack.clone()), Arc::clone(moment));
             Arc::new(
                 move |_: Arc<dyn Peer>,
                       rw: Arc<dyn MsgReadWriter>|
                       -> BoxFuture<'static, Result<(), P2pError>> {
                     let (done, result) = (Arc::clone(&done), Arc::clone(&result));
-                    let (attack, chain) = (attack.clone(), chain.clone());
+                    let (attack, moment) = (Arc::clone(&attack), Arc::clone(&moment));
                     Box::pin(async move {
-                        let course = session(&attack, &chain, &rw).await;
+                        let course = session(&attack, &moment, &rw).await;
                         // A node that ended the session can be dialled again: the first counts.
                         result.lock().expect("no panic").get_or_insert(course);
                         done.notify_one();
@@ -248,6 +221,7 @@ async fn run_attack(target: &str, attack: &Attack, chain: &Chain) -> Result<Opti
             break key;
         }
     };
+    let id = enode_pubkey_hex(&key)[..16].to_owned();
     let server = ModernBackend::new(ModernBackendConfig {
         name: "hostile-peer".to_owned(),
         private_key: Some(key),
@@ -265,17 +239,42 @@ async fn run_attack(target: &str, attack: &Attack, chain: &Chain) -> Result<Opti
         .start()
         .await
         .map_err(|e| anyhow!("start the hostile peer: {e}"))?;
-    let _ = timeout(Duration::from_secs(20), done.notified()).await;
+    let finished = timeout(Duration::from_secs(20), done.notified()).await;
     server.stop().await;
     let course = result.lock().expect("no panic").take();
-    Ok(course)
+    let none = Course {
+        status: None,
+        said: Vec::new(),
+        end: End::NoSession,
+        news: BTreeSet::new(),
+        verdicts: Vec::new(),
+    };
+    Ok((id, course.filter(|_| finished.is_ok()).unwrap_or(none)))
+}
+
+/// Runs `attack` against `target`, after what another peer has to send before.
+async fn run_attack(
+    target: &str,
+    attack: &Attack,
+    moment: &Arc<Moment>,
+) -> Result<(String, Course)> {
+    if let Some(message) = &attack.before {
+        let before = Attack {
+            send: vec![message.clone()],
+            ..Attack::default()
+        };
+        // Whether it did what it is for shows in what the node does with the second one.
+        one_session(target, &before, moment).await?;
+    }
+    one_session(target, attack, moment).await
 }
 
 /// Sends `bytes` to the TCP port and returns everything that comes back, and how it ended.
-async fn raw_bytes(port: u16, bytes: &[u8]) -> String {
-    let Ok(mut tcp) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
-        return "no connection".into();
-    };
+async fn raw_bytes(port: u16, bytes: &[u8]) -> Result<String> {
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("connect to the P2P port {port}"))?;
+    // The node may end the connection before it has got everything. The reading below shows that.
     let _ = tcp.write_all(bytes).await;
     let mut back = Vec::new();
     let mut buf = [0u8; 4096];
@@ -293,7 +292,7 @@ async fn raw_bytes(port: u16, bytes: &[u8]) -> String {
             Ok(Ok(n)) => back.extend_from_slice(&buf[..n]),
         }
     };
-    format!("{} bytes {}, {end}", back.len(), encode_hex(&back))
+    Ok(format!("{} bytes {}, {end}", back.len(), encode_hex(&back)))
 }
 
 /// The hash of every momentum up to `tip`.
@@ -312,411 +311,320 @@ async fn momentum_hashes(rpc: &RpcClient, tip: u64) -> Result<Vec<Hash>> {
     Ok(all)
 }
 
-fn hash_list(hashes: &[Hash]) -> Vec<u8> {
-    encode_hash_list(hashes)
-}
-
-fn hashes_back(hash: Hash, amount: u64) -> (u64, Vec<u8>) {
-    (
-        GET_BLOCK_HASHES_MSG,
-        GetBlockHashesData { hash, amount }.rlp_encode(),
-    )
-}
-
-fn hashes_from(number: u64, amount: u64) -> (u64, Vec<u8>) {
-    (
-        GET_BLOCK_HASHES_FROM_NUMBER_MSG,
-        GetBlockHashesFromNumberData { number, amount }.rlp_encode(),
-    )
-}
-
-/// All attacks, made for the chain as it stands: `h` its height, `at(k)` the hash at height `k`.
-fn attacks(
-    chain: &Chain,
-    hashes: &[Hash],
-    head: &RpcMomentum,
-    pillar: &KeyPair,
-    user: &KeyPair,
-) -> Vec<Attack> {
-    let h = chain.height;
-    let at = |k: u64| hashes[k as usize - 1];
-    let unknown = Hash::from_bytes_panic(&[0x5A; 32]);
-    let mut all = Vec::new();
-    let mut add = |name: &str, a: Attack| {
-        all.push(Attack {
-            name: name.to_owned(),
-            ..a
-        });
-    };
-    let send = |code: u64, payload: Vec<u8>| Attack {
-        send: vec![(code, payload)],
-        ..Attack::default()
-    };
-    let first = |code: u64, payload: Vec<u8>| Attack {
-        first: Some((code, payload)),
-        ..Attack::default()
-    };
-
-    // The status.
-    let good = chain.status().rlp_encode();
-    let status = |change: &dyn Fn(&mut StatusData)| {
-        let mut s = chain.status();
-        change(&mut s);
-        first(STATUS_MSG, s.rlp_encode())
-    };
-    add("status: honest", Attack::default());
-    add(
-        "status: none",
-        Attack {
-            silent: true,
-            ..Attack::default()
-        },
-    );
-    add("status: version 60", status(&|s| s.protocol_version = 60));
-    add("status: version 62", status(&|s| s.protocol_version = 62));
-    add("status: network 1", status(&|s| s.network_id = 1));
-    add(
-        "status: another genesis",
-        status(&|s| s.genesis_block = unknown),
-    );
-    add(
-        "status: an unknown head of the same height",
-        status(&|s| s.current_block = unknown),
-    );
-    add("status: height 0", status(&|s| s.td = 0));
-    add("status: empty", first(STATUS_MSG, Vec::new()));
-    add("status: an empty list", first(STATUS_MSG, vec![0xC0]));
-    add(
-        "status: cut off",
-        first(STATUS_MSG, good[..good.len() - 1].to_vec()),
-    );
-    add(
-        "status: a byte too many",
-        first(STATUS_MSG, [&good[..], &[0]].concat()),
-    );
-    // The same five fields and a sixth: the length is one byte behind 0xF8.
-    let mut six = good.clone();
-    if six[0] == 0xF8 {
-        six[1] += 1;
-        six.push(0x01);
-    }
-    add("status: a sixth field", first(STATUS_MSG, six));
-    add("status: another message first", first(TX_MSG, vec![0xC0]));
-    add("status: twice", send(STATUS_MSG, good));
-
-    // Questions of a peer that syncs.
-    for (name, (code, payload)) in [
-        ("hashes back: 1 of the head", hashes_back(at(h), 1)),
-        ("hashes back: 3 of the head", hashes_back(at(h), 3)),
-        ("hashes back: 0", hashes_back(at(h), 0)),
-        (
-            "hashes back: 513 from the middle",
-            hashes_back(at(h / 2), 513),
-        ),
-        (
-            "hashes back: 2^64-1 from the middle",
-            hashes_back(at(h / 2), u64::MAX),
-        ),
-        ("hashes back: of genesis", hashes_back(at(1), 5)),
-        ("hashes back: of an unknown one", hashes_back(unknown, 5)),
-        ("hashes from: 1", hashes_from(1, 1)),
-        ("hashes from: 0, one", hashes_from(0, 1)),
-        ("hashes from: 0, five", hashes_from(0, 5)),
-        ("hashes from: 7, sixteen", hashes_from(7, 16)),
-        ("hashes from: none", hashes_from(7, 0)),
-        ("hashes from: the head, ten", hashes_from(h, 10)),
-        ("hashes from: the middle, all", hashes_from(h / 2, u64::MAX)),
-        (
-            "hashes from: far above the head",
-            hashes_from(h + 1_000, 10),
-        ),
-        ("hashes from: 2^64-1", hashes_from(u64::MAX, u64::MAX)),
-        ("blocks: genesis", (GET_BLOCKS_MSG, hash_list(&[at(1)]))),
-        ("blocks: the head", (GET_BLOCKS_MSG, hash_list(&[at(h)]))),
-        ("blocks: none", (GET_BLOCKS_MSG, hash_list(&[]))),
-        (
-            "blocks: an unknown one",
-            (GET_BLOCKS_MSG, hash_list(&[unknown])),
-        ),
-        (
-            "blocks: an unknown one between two",
-            (GET_BLOCKS_MSG, hash_list(&[at(h), unknown, at(2)])),
-        ),
-        (
-            "blocks: 256 times the same",
-            (GET_BLOCKS_MSG, hash_list(&vec![at(h); 256])),
-        ),
-        (
-            "blocks: 257 times the same",
-            (GET_BLOCKS_MSG, hash_list(&vec![at(h); 257])),
-        ),
-        (
-            "blocks: 1024 times the same",
-            (GET_BLOCKS_MSG, hash_list(&vec![at(h); 1024])),
-        ),
-        (
-            "blocks: as many as one may ask for",
-            (GET_BLOCKS_MSG, hash_list(&hashes[..hashes.len().min(256)])),
-        ),
-    ] {
-        add(name, send(code, payload));
-    }
-
-    // Every message with a payload that is none of its kind.
-    for code in STATUS_MSG + 1..=GET_BLOCK_HASHES_FROM_NUMBER_MSG {
-        let name = code_name(code);
-        for (what, payload) in [
-            ("nothing", Vec::new()),
-            ("an empty list", vec![0xC0]),
-            ("a string", vec![0x83, 1, 2, 3]),
-            ("a list that is cut off", vec![0xF8, 0x05, 0x84, 0x08, 0xFF]),
-            (
-                "a list of short strings",
-                vec![0xC4, 0x83, 0xFF, 0xFF, 0xFF],
-            ),
-            ("a list in a list", vec![0xC2, 0xC1, 0xC0]),
-            ("a list and a byte", vec![0xC0, 0x00]),
-        ] {
-            add(&format!("{name}: {what}"), send(code, payload));
+/// What the next momentum has to know of this one.
+fn header(m: &RpcMomentum) -> Result<Momentum> {
+    let price = |p: Option<u64>| match p {
+        None if m.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION => {
+            Err(anyhow!("h={} has no price", m.height))
         }
-    }
-    for code in [9, 15, 16, 24, 100] {
-        add(&format!("code {code}"), send(code, vec![0xC0]));
-    }
-    add(
-        "Tx: 10 MiB of zeros",
-        send(TX_MSG, vec![0; 10 * 1024 * 1024]),
-    );
-
-    // Momentums that are wrong.
-    let ts = |secs: i64| Some(std::time::UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
-    let child = || Momentum {
-        version: head.version,
-        chain_identifier: CHAIN_ID,
-        previous_hash: chain.head,
-        height: h + 1,
-        timestamp: ts(head.timestamp + 10),
-        changes_hash: Hash::from_hex_panic(&head.changes_hash),
-        public_key: pillar.public.to_vec(),
-        next_fusion_price: head.next_fusion_price.unwrap_or(10_000),
-        next_work_price: head.next_work_price.unwrap_or(10_000),
+        p => Ok(p.unwrap_or(0)),
+    };
+    Ok(Momentum {
+        version: m.version,
+        hash: Hash::from_hex_panic(&m.hash),
+        height: m.height,
+        timestamp_unix: m.timestamp as u64,
+        next_fusion_price: price(m.next_fusion_price)?,
+        next_work_price: price(m.next_work_price)?,
         ..Momentum::default()
-    };
-    let signed = |mut m: Momentum| {
-        m.hash = m.compute_hash();
-        m.signature = pillar.sign(m.hash.bytes()).to_vec();
-        DetailedMomentum {
-            momentum: m,
-            account_blocks: Vec::new(),
-        }
-    };
-    let mut wrong: Vec<(String, DetailedMomentum)> = Vec::new();
-    for len in [0usize, 1, 31, 33, 64] {
-        let mut m = child();
-        m.public_key = vec![0xAA; len];
-        wrong.push((format!("a public key of {len} bytes"), signed(m)));
-    }
-    for len in [0usize, 63, 65] {
-        let mut d = signed(child());
-        d.momentum.signature = vec![0xBB; len];
-        wrong.push((format!("a signature of {len} bytes"), d));
-    }
-    let with = |change: &dyn Fn(&mut Momentum)| {
-        let mut m = child();
-        change(&mut m);
-        signed(m)
-    };
-    wrong.push((
-        "another changes hash".into(),
-        with(&|m| m.changes_hash = Hash::from_bytes_panic(&[0xDE; 32])),
-    ));
-    wrong.push(("version 0".into(), with(&|m| m.version = 0)));
-    wrong.push(("version 3".into(), with(&|m| m.version = 3)));
-    wrong.push(("chain 1".into(), with(&|m| m.chain_identifier = 1)));
-    wrong.push(("another height".into(), with(&|m| m.height = h + 5)));
-    wrong.push((
-        "an unknown parent".into(),
-        with(&|m| m.previous_hash = Hash::from_bytes_panic(&[0x77; 32])),
-    ));
-    wrong.push((
-        "the time of its parent".into(),
-        with(&|m| m.timestamp = ts(head.timestamp)),
-    ));
-    wrong.push((
-        "a time in an hour".into(),
-        with(&|m| m.timestamp = ts(head.timestamp + 3_600)),
-    ));
-    wrong.push(("data".into(), with(&|m| m.data = vec![1, 2, 3])));
-    let mut other_hash = signed(child());
-    other_hash.momentum.hash = Hash::from_bytes_panic(&[0x66; 32]);
-    wrong.push(("another hash".into(), other_hash));
-
-    for (name, d) in &wrong {
-        let Ok(news) = encode_detailed_momentum(d) else {
-            continue;
-        };
-        add(
-            &format!("NewBlock: {name}"),
-            Attack {
-                alone: true,
-                ..send(NEW_BLOCK_MSG, news)
-            },
-        );
-    }
-    // The same offered as the head of a longer chain, and as an answer to the node's question.
-    for (name, d) in wrong.iter().filter(|(n, _)| {
-        [
-            "a public key of 31 bytes",
-            "another changes hash",
-            "a signature of 63 bytes",
-        ]
-        .contains(&n.as_str())
-    }) {
-        let hash = d.momentum.hash;
-        let blocks = encode_detailed_momentums(std::slice::from_ref(d)).ok();
-        add(
-            &format!("sync: {name}"),
-            Attack {
-                head: Some((hash, h + 1)),
-                alone: true,
-                hashes: Some(hash_list(&[hash, chain.head])),
-                blocks: blocks.clone(),
-                ..Attack::default()
-            },
-        );
-        add(
-            &format!("announced: {name}"),
-            Attack {
-                send: vec![(NEW_BLOCK_HASHES_MSG, hash_list(&[hash]))],
-                alone: true,
-                blocks,
-                ..Attack::default()
-            },
-        );
-    }
-    add(
-        "announced: an unknown one, no answer",
-        send(NEW_BLOCK_HASHES_MSG, hash_list(&[unknown])),
-    );
-    add(
-        "announced: an unknown one, an empty answer",
-        Attack {
-            send: vec![(NEW_BLOCK_HASHES_MSG, hash_list(&[unknown]))],
-            blocks: Some(vec![0xC0]),
-            ..Attack::default()
-        },
-    );
-    add(
-        "announced: 513 hashes",
-        send(NEW_BLOCK_HASHES_MSG, hash_list(&vec![unknown; 513])),
-    );
-    add(
-        "announced: known ones",
-        send(NEW_BLOCK_HASHES_MSG, hash_list(&[at(h), at(2)])),
-    );
-    add(
-        "Blocks: one that nobody asked for",
-        send(
-            BLOCKS_MSG,
-            encode_detailed_momentums(&[signed(child())]).unwrap_or_default(),
-        ),
-    );
-    add(
-        "sync: no answer",
-        Attack {
-            head: Some((unknown, h + 50)),
-            alone: true,
-            ..Attack::default()
-        },
-    );
-    // A side chain of three from two below the head.
-    let mut side = Vec::new();
-    let mut previous = at(h - 2);
-    for step in 1..=3u64 {
-        let d = with(&|m| {
-            m.previous_hash = previous;
-            m.height = h - 2 + step;
-            m.timestamp = ts(head.timestamp - 15 + 10 * step as i64);
-            m.changes_hash = Hash::from_bytes_panic(&[0xEE; 32]);
-        });
-        previous = d.momentum.hash;
-        side.push(d);
-    }
-    let side_hashes: Vec<Hash> = side.iter().map(|d| d.momentum.hash).collect();
-    add(
-        "sync: a side chain of three",
-        Attack {
-            head: Some((previous, h + 1)),
-            alone: true,
-            hashes: Some(hash_list(
-                &side_hashes
-                    .iter()
-                    .rev()
-                    .copied()
-                    .chain([at(h - 2), at(h - 3)])
-                    .collect::<Vec<_>>(),
-            )),
-            blocks: encode_detailed_momentums(&side).ok(),
-            ..Attack::default()
-        },
-    );
-
-    // Account blocks that are wrong do not cost a peer its session.
-    let block = |change: &dyn Fn(&mut AccountBlock)| {
-        let mut b = AccountBlock {
-            version: 1,
-            chain_identifier: CHAIN_ID,
-            block_type: BLOCK_TYPE_USER_SEND,
-            address: pub_key_to_address(&user.public),
-            to_address: PLASMA_CONTRACT,
-            height: 1,
-            public_key: user.public.to_vec(),
-            ..AccountBlock::default()
-        };
-        change(&mut b);
-        b.hash = b.compute_hash();
-        b.signature = user.sign(b.hash.bytes()).to_vec();
-        b
-    };
-    for (name, b) in [
-        ("without plasma", block(&|_| ())),
-        (
-            "of a contract",
-            block(&|b| b.block_type = BLOCK_TYPE_CONTRACT_SEND),
-        ),
-        ("of chain 1", block(&|b| b.chain_identifier = 1)),
-        ("of type 9", block(&|b| b.block_type = 9)),
-        (
-            "with a key of 5 bytes",
-            block(&|b| b.public_key = vec![1; 5]),
-        ),
-    ] {
-        if let Ok(raw) = encode_account_blocks(&[b]) {
-            add(&format!("Tx: a block {name}"), send(TX_MSG, raw));
-        }
-    }
-    all
+    })
 }
 
-/// The chain at a moment at which `go1` and `rs1` agree and the next momentum is 3.5 s or more away.
+/// `embedded.plasma.getVariables`.
+async fn plasma_variables(rpc: &RpcClient) -> Result<PlasmaVariables> {
+    let method = "embedded.plasma.getVariables";
+    let answer: serde_json::Value = rpc.call(method, json!([])).await?;
+    let number = |key: &str| {
+        let value = answer.get(key).and_then(serde_json::Value::as_u64);
+        value.ok_or_else(|| anyhow!("{method} without {key}: {answer}"))
+    };
+    Ok(PlasmaVariables {
+        max_base_plasma_in_momentum: number("MaxBasePlasmaInMomentum")?,
+        fused_plasma_target: number("FusedPlasmaTarget")?,
+        pow_plasma_target: number("PowPlasmaTarget")?,
+        max_price_change_percent: u8::try_from(number("MaxPriceChangePercent")?)?,
+        price_change_denominator: u8::try_from(number("PriceChangeDenominator")?)?,
+    })
+}
+
+/// The validator that has the slot after that of `head`. `None`: none of the six, or `rs1` has another
+/// head by now. An error: `rs1` wrote to its files while they were copied.
+fn next_elected(cluster: &MixedCluster, head: &RpcMomentum) -> Result<Option<usize>> {
+    let copy = cluster.work_dir.join("elections");
+    if copy.exists() {
+        std::fs::remove_dir_all(&copy)?;
+    }
+    copy_chain(&cluster.nodes[TARGETS[1]].data_dir, &copy)?;
+    let (at, elected) = elected_at(&copy, &cluster.genesis_path, head.timestamp + 10)?;
+    std::fs::remove_dir_all(&copy)?;
+    let of = |n: &ValidatorNode| n.producer_addr == elected;
+    let found = cluster.nodes.iter().position(of);
+    Ok(found.filter(|_| at.to_string() == head.hash))
+}
+
+/// A block of an account that is not used otherwise in phase 6, which waits for its momentum in both
+/// nodes. It has what a pillar adds to a block when it executes it.
+///
+/// `None`: one of an earlier attack still waits. Only the first one of an account can be the next in
+/// a momentum.
+async fn waiting_block(cluster: &MixedCluster, rpcs: &[RpcClient]) -> Result<Option<AccountBlock>> {
+    let user = &cluster.users[USER + 1];
+    for rpc in rpcs {
+        if !rpc.unconfirmed_blocks(user.address).await?.is_empty() {
+            return Ok(None);
+        }
+    }
+    let mut block = user
+        .build_block(
+            &rpcs[0],
+            BLOCK_TYPE_USER_SEND,
+            cluster.funder.address,
+            znn(),
+            I512::from(1u64),
+            Vec::new(),
+            Hash::ZERO,
+            None,
+        )
+        .await?;
+    if let Err(e) = rpcs[0].publish_block(&block).await? {
+        bail!("{} refuses the block for an attack: {e}", rpcs[0].name);
+    }
+    let text = block.hash.to_string();
+    let until = Instant::now() + Duration::from_secs(3);
+    for rpc in rpcs {
+        let found = loop {
+            let waiting = rpc.unconfirmed_blocks(user.address).await?;
+            if let Some(b) = waiting.into_iter().find(|b| b["hash"] == text.as_str()) {
+                break b;
+            }
+            if Instant::now() > until {
+                bail!("{} does not get the block {text}", rpc.name);
+            }
+            sleep(Duration::from_millis(50)).await;
+        };
+        let number = |key: &str| {
+            let value = found[key].as_u64();
+            value.ok_or_else(|| anyhow!("a block without {key}: {found}"))
+        };
+        block.base_plasma = number("basePlasma")?;
+        block.total_plasma = number("usedPlasma")?;
+        block.changes_hash = found["changesHash"]
+            .as_str()
+            .map(Hash::from_hex_panic)
+            .ok_or_else(|| anyhow!("a block without changesHash: {found}"))?;
+    }
+    Ok(Some(block))
+}
+
+/// What the attacks are made of, at a moment at which `go1` and `rs1` agree and the next momentum is
+/// 4 s or more away.
+///
+/// `with_block`: whether [`Material::waiting`] is needed. Else it is a block that nobody has.
 async fn between_momentums(
     cluster: &MixedCluster,
     rpcs: &[RpcClient],
-) -> Result<(Chain, Vec<Hash>, RpcMomentum)> {
+    with_block: bool,
+) -> Result<Material> {
+    let until = Instant::now() + Duration::from_secs(180);
+    let mut no_copy = None;
     loop {
+        if Instant::now() > until {
+            bail!("no moment within 180 s at which a hostile peer can attack: {no_copy:?}");
+        }
         let head = quiet_frontier(rpcs, Duration::from_secs(120)).await?;
-        if !(1_000..=6_500).contains(&now_ms().rem_euclid(10_000)) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if !(1_000..=6_000).contains(&now_ms().rem_euclid(10_000)) {
+            sleep(Duration::from_millis(100)).await;
             continue;
         }
-        let hashes = momentum_hashes(&rpcs[0], head.height).await?;
-        let chain = Chain {
-            genesis: cluster.genesis_hash,
-            head: Hash::from_hex_panic(&head.hash),
-            height: head.height,
+        let elected = match next_elected(cluster, &head) {
+            Ok(Some(elected)) => elected,
+            // The slot is of the pillar that nobody runs, or `rs1` wrote while it was copied.
+            other => {
+                no_copy = other.err();
+                sleep(Duration::from_millis(500)).await;
+                continue;
+            }
         };
-        return Ok((chain, hashes, head));
+        let hashes = momentum_hashes(&rpcs[0], head.height).await?;
+        let last = rpcs[0].momentums_by_height(head.height - 2, 3).await?;
+        let last: Vec<Momentum> = last.iter().map(header).collect::<Result<_>>()?;
+        let last: [Momentum; 3] = last
+            .try_into()
+            .map_err(|_| anyhow!("the chain has fewer than three momentums"))?;
+        let producer = cluster
+            .nodes
+            .iter()
+            .find(|n| n.producer_addr.to_string() == head.producer)
+            .ok_or_else(|| anyhow!("h={} is of no validator: {}", head.height, head.producer))?;
+        let user = &cluster.users[USER];
+        let good_block = user
+            .build_block(
+                &rpcs[0],
+                BLOCK_TYPE_USER_SEND,
+                cluster.funder.address,
+                znn(),
+                I512::from(1u64),
+                Vec::new(),
+                Hash::ZERO,
+                None,
+            )
+            .await?;
+        let waiting = match with_block {
+            true => waiting_block(cluster, rpcs).await?,
+            false => Some(good_block.clone()),
+        };
+        let Some(waiting) = waiting else {
+            sleep(Duration::from_millis(500)).await;
+            continue;
+        };
+        if hashes[0] != cluster.genesis_hash {
+            bail!("another genesis than that of the net");
+        }
+        return Ok(Material {
+            chain: Chain { hashes },
+            last,
+            variables: plasma_variables(&rpcs[0]).await?,
+            producer_of_head: producer.producer_account.keypair.clone(),
+            elected: cluster.nodes[elected].producer_account.keypair.clone(),
+            not_elected: cluster.nodes[(elected + 1) % ALL_SIX.len()]
+                .producer_account
+                .keypair
+                .clone(),
+            waiting,
+            user: user.keypair.clone(),
+            good_block,
+        });
     }
+}
+
+/// Whether both nodes still have the head for which the attacks were made.
+async fn same_head(rpcs: &[RpcClient], chain: &Chain) -> Result<bool> {
+    for rpc in rpcs {
+        if rpc.frontier_momentum().await?.hash != chain.head().to_string() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// One attack and what each node did, by the index in [`TARGETS`].
+struct Outcome {
+    attack: Attack,
+    status: Vec<u8>,
+    courses: BTreeMap<usize, Course>,
+}
+
+/// Runs the attacks with these names at the same time, at one head of the chain. Adds to `heads` how
+/// often a new momentum came in between.
+async fn run_group(
+    cluster: &MixedCluster,
+    rpcs: &[RpcClient],
+    names: &[String],
+    heads: &mut usize,
+) -> Result<Vec<Outcome>> {
+    for _ in 0..HEADS {
+        let with_block = names.iter().any(|n| n.contains(WITH_BLOCK));
+        let material = between_momentums(cluster, rpcs, with_block).await?;
+        let group: Vec<Attack> = attacks(&material)?
+            .into_iter()
+            .filter(|a| names.contains(&a.name))
+            .collect();
+        let status = material.chain.status().rlp_encode();
+        let moment = Arc::new(Moment {
+            chain: material.chain,
+            status,
+        });
+        let nodes = TARGETS.map(|i| &cluster.nodes[i]);
+        let logged = nodes.map(|n| std::fs::metadata(&n.log_path).map(|m| m.len()));
+        let runs: Vec<(usize, usize)> = group
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| (0..TARGETS.len()).map(move |t| (i, t, a.target)))
+            .filter(|(_, t, only)| only.is_none_or(|o| o == *t))
+            .map(|(i, t, _)| (i, t))
+            .collect();
+        let courses = join_all(
+            runs.iter()
+                .map(|&(i, t)| run_attack(&nodes[t].multiaddr, &group[i], &moment))
+                .collect(),
+        )
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+        // Without a status nothing but the status of the node depends on the chain, and that comes
+        // at once. The node waits so long that there is always a new momentum.
+        let any_head = group.iter().all(|a| matches!(a.first, First::Nothing));
+        if !any_head && !same_head(rpcs, &moment.chain).await? {
+            *heads += 1;
+            continue;
+        }
+        let mut outcomes: Vec<Outcome> = group
+            .into_iter()
+            .map(|attack| Outcome {
+                attack,
+                status: moment.status.clone(),
+                courses: BTreeMap::new(),
+            })
+            .collect();
+        // A line can come a moment after the end of the session.
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut all_there = true;
+            for (&(i, t), (peer, course)) in runs.iter().zip(&courses) {
+                let from = *logged[t]
+                    .as_ref()
+                    .map_err(|e| anyhow!("log of {}: {e}", nodes[t].name))?;
+                let log = std::fs::read(&nodes[t].log_path)?;
+                let new = String::from_utf8_lossy(&log[from as usize..]);
+                let found = verdicts(&new, peer);
+                all_there &= found.len() >= outcomes[i].attack.wanted.verdicts.len();
+                let course = Course {
+                    verdicts: found,
+                    ..course.clone()
+                };
+                outcomes[i].courses.insert(t, course);
+            }
+            if all_there || Instant::now() > until {
+                return Ok(outcomes);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    bail!("a new momentum came {HEADS} times while the hostile peer attacked: {names:?}")
+}
+
+/// Whether the node has the block of `address`, on the chain or waiting for a momentum.
+async fn has_block(rpc: &RpcClient, address: Address, hash: Hash) -> Result<bool> {
+    // In this order: one that a momentum takes in between is found all the same.
+    let text = hash.to_string();
+    let waiting = rpc.unconfirmed_blocks(address).await?;
+    Ok(waiting.iter().any(|b| b["hash"] == text.as_str())
+        || rpc.block_by_hash(hash).await?.is_some())
+}
+
+/// The account blocks of an attack which a node does not have as it should. They are of `address`.
+async fn wrong_blocks(
+    rpcs: &[RpcClient],
+    address: Address,
+    attack: &Attack,
+) -> Result<Vec<String>> {
+    let mut wrong = Vec::new();
+    for &(hash, wanted) in &attack.wanted.blocks {
+        for rpc in rpcs {
+            // One that the other node was given comes on its own way.
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut has = has_block(rpc, address, hash).await?;
+            while !has && wanted && Instant::now() < until {
+                sleep(Duration::from_millis(100)).await;
+                has = has_block(rpc, address, hash).await?;
+            }
+            if has != wanted {
+                let has = if has { "has" } else { "does not have" };
+                wrong.push(format!("{} {has} the block {hash}", rpc.name));
+            }
+        }
+    }
+    Ok(wrong)
 }
 
 /// Phase 6: every attack against `go1` and `rs1` at the same time.
@@ -724,112 +632,94 @@ async fn between_momentums(
 pub async fn run_phase_6(cluster: &mut MixedCluster, only: &str) -> Result<()> {
     let phase = "Phase6-Hostile-Peer";
     println!("\n=== {phase} ===");
-    let addresses: Vec<String> = TARGETS
-        .iter()
-        .map(|&i| cluster.nodes[i].multiaddr.clone())
-        .collect();
     let rpcs = cluster.clients(&TARGETS);
-    // Not the key of the next producer or of one that is on: one of a pillar that is there.
-    let pillar = cluster.nodes[0].producer_account.keypair.clone();
-    let user = cluster.users[9].keypair.clone();
+    let user = cluster.users[USER].address;
 
-    // What each node did, of the attacks that have not gone the same way yet.
-    let mut different: BTreeMap<String, [Vec<Course>; 2]> = BTreeMap::new();
-    let mut courses: Vec<(String, Course)> = Vec::new();
-    // Names of the attacks that are left, in groups that run at once.
-    let (chain, hashes, head) = between_momentums(cluster, &rpcs).await?;
-    let (alone, together): (Vec<_>, Vec<_>) = attacks(&chain, &hashes, &head, &pillar, &user)
-        .into_iter()
-        .filter(|a| a.name.contains(only))
-        .partition(|a| a.alone);
+    // Groups of names: the attacks are made anew for each group.
+    let (single, together): (Vec<_>, Vec<_>) =
+        attacks(&between_momentums(cluster, &rpcs, false).await?)?
+            .into_iter()
+            .filter(|a| a.name.contains(only))
+            .partition(|a| a.alone || matches!(a.first, First::Nothing));
     let names = |some: &[Attack]| some.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
     let mut groups: Vec<Vec<String>> = together.chunks(SESSIONS_AT_ONCE).map(names).collect();
-    groups.extend(alone.chunks(1).map(names));
-    for trip in 1..=TRIPS {
-        for group in &groups {
-            // Made anew for each group: a wrong child has to be one of the head of now.
-            let (chain, hashes, head) = between_momentums(cluster, &rpcs).await?;
-            let group: Vec<Attack> = attacks(&chain, &hashes, &head, &pillar, &user)
-                .into_iter()
-                .filter(|a| group.contains(&a.name))
-                .collect();
-            let both = join_all(
-                group
-                    .iter()
-                    .flat_map(|a| addresses.iter().map(move |t| (a, t)))
-                    .map(|(a, t)| run_attack(t, a, &chain))
-                    .collect(),
-            )
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-            for (a, pair) in group.iter().zip(both.chunks(2)) {
-                let none = Course {
-                    said: Vec::new(),
-                    end: "no session",
-                };
-                let seen = different.entry(a.name.clone()).or_default();
-                for (of_node, now) in seen.iter_mut().zip(pair) {
-                    of_node.push(now.clone().unwrap_or(none.clone()));
-                }
-                let same = seen[0]
-                    .iter()
-                    .find(|&c| *c != none && seen[1].contains(c))
-                    .cloned();
-                if let Some(course) = same {
-                    different.remove(&a.name);
-                    courses.push((a.name.clone(), course));
-                }
+    groups.extend(single.chunks(1).map(names));
+    if groups.is_empty() {
+        bail!("no attack has {only:?} in its name");
+    }
+
+    let mut report = Vec::new();
+    let mut told: [BTreeSet<News>; 2] = Default::default();
+    let (mut heads, mut raced, mut differ, mut ended) = (0, 0, 0, 0);
+    for group in &groups {
+        let mut leaves_a_sync = false;
+        for outcome in run_group(cluster, &rpcs, group, &mut heads).await? {
+            let Outcome {
+                attack,
+                status,
+                courses,
+            } = outcome;
+            leaves_a_sync |= attack.leaves_a_sync;
+            let mut wrong = wrong_blocks(&rpcs, user, &attack).await?;
+            for (&t, course) in &courses {
+                told[t].extend(&course.news);
+                let kind = cluster.nodes[TARGETS[t]].kind;
+                let judged = judge(&attack, &status, kind, course);
+                wrong.extend(judged.iter().map(|w| format!("{}: {w}", rpcs[t].name)));
+                raced += usize::from(match &attack.wanted.race {
+                    Some(Race::Question(q)) => course.said.contains(q),
+                    Some(Race::Status) => course.status.is_none(),
+                    None => false,
+                });
             }
+            let shown_courses: Vec<String> = courses
+                .iter()
+                .map(|(&t, c)| format!("{}: {}", rpcs[t].name, c.shown()))
+                .collect();
+            let all: Vec<&Course> = courses.values().collect();
+            let same = all.windows(2).all(|w| {
+                same_bytes(&attack, w[0], w[1])
+                    && (w[0].verdicts == w[1].verdicts || attack.wanted.both_faults)
+            });
+            if !same {
+                wrong.push("the two nodes did not do the same".into());
+            }
+            if !wrong.is_empty() {
+                differ += 1;
+                cluster.record_finding(
+                    "CRITICAL",
+                    phase,
+                    format!(
+                        "Not what go-zenon-v1 does with a hostile peer: {}",
+                        attack.name
+                    ),
+                    format!("{}. {}", wrong.join("; "), shown_courses.join("; ")),
+                );
+            }
+            ended += usize::from(attack.wanted.ends);
+            report.push(json!({
+                "attack": attack.name,
+                "wrong": wrong,
+                "courses": shown_courses,
+            }));
         }
-        if different.is_empty() {
-            break;
+        if leaves_a_sync {
+            let height = rpcs[0].frontier_momentum().await?.height;
+            cluster
+                .wait_all_height(&TARGETS, height + 1, Duration::from_secs(120))
+                .await?;
         }
-        println!(
-            "  Trip {trip}: {} attacks went differently: {}",
-            different.len(),
-            different.keys().cloned().collect::<Vec<_>>().join("; ")
-        );
-        // Alone, because the others can have been the reason.
-        groups = different.keys().map(|n| vec![n.clone()]).collect();
     }
-    for (name, [go, rs]) in &different {
-        cluster.record_finding(
-            "CRITICAL",
-            phase,
-            format!("go1 and rs1 treat a hostile peer differently: {name}"),
-            format!("go1: {go:?}; rs1: {rs:?}"),
-        );
-    }
-    let ended = courses
-        .iter()
-        .filter(|(_, c)| c.end == "ended by the node")
-        .count();
-    let answered = courses.iter().filter(|(_, c)| c.said.len() > 1).count();
-    println!(
-        "  [SAME] {} sessions of a hostile peer: {ended} ended by the node, {answered} with an answer or a question.",
-        courses.len()
-    );
     std::fs::write(
         cluster.work_dir.join("hostile_peer.json"),
-        serde_json::to_string_pretty(
-            &courses
-                .iter()
-                .map(|(n, c)| serde_json::json!({ "attack": n, "said": c.said, "end": c.end }))
-                .collect::<Vec<_>>(),
-        )?,
+        serde_json::to_string_pretty(&report)?,
     )?;
-    if only.is_empty() && (ended < 20 || answered < 20) {
-        cluster.record_finding(
-            "HIGH",
-            phase,
-            "The hostile peer hardly reached the nodes",
-            format!(
-                "{ended} sessions ended, {answered} answered of {}",
-                courses.len()
-            ),
-        );
-    }
+    let total = report.len();
+    println!(
+        "  [{}] {total} attacks of a hostile peer, {differ} not as go-zenon-v1 does it. {ended} of them have to end the session. \
+         The moment decided {raced} times whether a question or the status came. New momentums came in between {heads} times.",
+        if differ == 0 { "SAME" } else { "DIFFERENT" }
+    );
 
     // Bytes that are no libp2p at all, and a start that is.
     let hello = b"\x13/multistream/1.0.0\n";
@@ -845,6 +735,7 @@ pub async fn run_phase_6(cluster: &mut MixedCluster, only: &str) -> Result<()> {
         ("two greetings", [&hello[..], &hello[..]].concat()),
         ("a line without an end", vec![0x0A, b'/', b'a']),
     ];
+    let mut differ = 0;
     for (name, bytes) in &probes {
         let answers = join_all(
             TARGETS
@@ -852,8 +743,11 @@ pub async fn run_phase_6(cluster: &mut MixedCluster, only: &str) -> Result<()> {
                 .map(|&i| raw_bytes(cluster.nodes[i].p2p_port, bytes))
                 .collect(),
         )
-        .await;
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
         if answers[0] != answers[1] {
+            differ += 1;
             cluster.record_finding(
                 "CRITICAL",
                 phase,
@@ -863,14 +757,71 @@ pub async fn run_phase_6(cluster: &mut MixedCluster, only: &str) -> Result<()> {
         }
     }
     println!(
-        "  [SAME] {} kinds of raw bytes on the P2P port.",
+        "  [{}] {} kinds of raw bytes on the P2P port.",
+        if differ == 0 { "SAME" } else { "DIFFERENT" },
         probes.len()
     );
 
     let height = cluster.go1().frontier_momentum().await?.height;
-    cluster
+    let height = cluster
         .wait_all_height(&ALL_SIX, height + 2, Duration::from_secs(120))
         .await?;
+    check_news(cluster, phase, &told, height).await?;
     cluster.check_all(phase).await?;
     Ok(())
+}
+
+/// Everything that the nodes told the hostile peer by themselves is on the chain. So neither has
+/// passed on anything that another session had sent it.
+async fn check_news(
+    cluster: &mut MixedCluster,
+    phase: &str,
+    told: &[BTreeSet<News>; 2],
+    height: u64,
+) -> Result<()> {
+    let go1 = cluster.go1();
+    let chain: BTreeSet<Hash> = momentum_hashes(&go1, height).await?.into_iter().collect();
+    for (t, news) in told.iter().enumerate() {
+        let mut wrong = Vec::new();
+        for n in news {
+            let there = match n {
+                News::Momentum(h) => chain.contains(h),
+                News::Block(h) => go1.block_by_hash(*h).await?.is_some(),
+            };
+            if !there {
+                wrong.push(format!("{n:?}"));
+            }
+        }
+        let name = cluster.nodes[TARGETS[t]].name.clone();
+        println!(
+            "  {name} told the hostile peer of {} momentums and account blocks by itself.",
+            news.len()
+        );
+        if !wrong.is_empty() {
+            cluster.record_finding(
+                "CRITICAL",
+                phase,
+                format!("{name} tells its peers of what is not on the chain"),
+                wrong.join(", "),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_node_that_nobody_can_reach_has_not_answered_raw_bytes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Nobody listens on the port of a client, and nobody else can take it.
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let port = client.local_addr().unwrap().port();
+        let e = raw_bytes(port, b"GET / HTTP/1.1\r\n\r\n").await;
+        let e = e.expect_err("nobody listens there").to_string();
+        let wanted = format!("connect to the P2P port {port}: ");
+        assert!(e.starts_with(&wanted), "{e}");
+    }
 }

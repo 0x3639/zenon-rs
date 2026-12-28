@@ -64,9 +64,7 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
     // Restart crashed nodes and verify LevelDB / zenon-store (redb + HeightLog) recovery + convergence!
     cluster.nodes[1].start()?;
     cluster.nodes[4].start()?;
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-        .await?;
+    cluster.wait_whole().await?;
     let target_h = cluster.go1().frontier_momentum().await?.height + 2;
     cluster
         .wait_all_height(&ALL_SIX, target_h, Duration::from_secs(90))
@@ -95,9 +93,7 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
     }
     sleep(Duration::from_secs(5)).await;
     cluster.start_all()?;
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-        .await?;
+    cluster.wait_whole().await?;
     cluster
         .wait_all_height(&ALL_SIX, halt_height + 4, Duration::from_secs(90))
         .await?;
@@ -480,8 +476,8 @@ async fn wait_for_the_end(
     );
     for i in ALL_SIX {
         let n = &mut cluster.nodes[i];
-        // The Rust node says in front of the reason what it means for the node (section 31.1 of
-        // the test ledger).
+        // The Rust node says in front of the reason what it means for the node
+        // (`UNIMPLEMENTED_SPORK_MSG` in zenon-protocol).
         let expected = match n.kind {
             NodeImpl::Go => format!("fatal runtime error: {reason}"),
             NodeImpl::Rust => format!(
@@ -540,6 +536,8 @@ pub async fn run_phase_11(cluster: &mut MixedCluster) -> Result<()> {
         .await?;
     let id = created.hash.to_string();
     cluster.wait_spork(&id, false).await?;
+    // Nobody can make the slots after the last momentum.
+    cluster.halts = true;
     let activate = ABI_SPORK
         .pack_method(SPORK_ACTIVATE_METHOD_NAME, &[AbiValue::Hash(created.hash)])
         .map_err(|e| anyhow!("pack ActivateSpork: {e}"))?;

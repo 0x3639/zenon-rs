@@ -6,9 +6,7 @@
 //! every block hash, every hash that could be the id of a contract entry, every call that was ever
 //! made (for the price of a block), and a fixed set of wrong parameters for every method.
 //!
-//! An answer depends on the frontier, so a question counts as answered differently only when all
-//! nodes had the same frontier before and after it. A difference that stays over
-//! [`MAX_DIFFERENT_TRIPS`] momentums is a finding.
+//! When answers count as different is said in [`crate::answers`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -18,14 +16,15 @@ use serde_json::{json, Value};
 use tokio::time::sleep;
 use zenon_common::types::Address;
 
-use crate::cluster::{MixedCluster, NodeImpl};
+use crate::answers::{
+    ask, body_of, compare, compare_body, Difference, Nodes, Query, Round, NO_ANSWER,
+};
+use crate::cluster::MixedCluster;
 use crate::rpc_client::{RpcClient, RpcMomentum};
 use crate::shim::{join_all, Result};
 
 /// Questions sent in one JSON-RPC batch.
 const BATCH: usize = 48;
-/// Momentums over which a difference has to stay before it is a finding.
-const MAX_DIFFERENT_TRIPS: usize = 5;
 /// Upper bound for one comparison.
 const COMPARE_TIMEOUT: Duration = Duration::from_secs(420);
 /// Every momentum is asked for in pages of this size.
@@ -120,33 +119,9 @@ const ALL_METHODS: &[&str] = &[
     "stats.syncInfo",
 ];
 
-/// Methods whose good answer describes the process and not the chain; [`compare_stats`] compares
-/// them field by field.
+/// Methods whose good answer describes the process and not the chain. [`crate::stats`] compares
+/// them.
 const PROCESS_METHODS: &[&str] = &["stats.networkInfo", "stats.osInfo", "stats.processInfo"];
-
-/// One question: a method and its parameters (`None` leaves `params` out of the request).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Query {
-    pub method: String,
-    pub params: Option<Value>,
-}
-
-fn ask(method: &str, params: Value) -> Query {
-    Query {
-        method: method.to_owned(),
-        params: Some(params),
-    }
-}
-
-impl Query {
-    fn request(&self, id: usize) -> Value {
-        let mut req = json!({ "jsonrpc": "2.0", "id": id, "method": self.method });
-        if let Some(params) = &self.params {
-            req["params"] = params.clone();
-        }
-        req
-    }
-}
 
 /// What the chain holds, read from the detailed momentums of one node.
 #[derive(Debug, Default)]
@@ -278,7 +253,7 @@ fn odd_params(method: &str) -> Vec<Option<Value>> {
         Some(json!([1, 2, 3, 4, 5, 6, 7])),
     ];
     if PROCESS_METHODS.contains(&method) {
-        // These three describe the process: `compare_stats` compares their good answers.
+        // Their good answers are compared in `stats.rs`.
         all.retain(|p| !matches!(p, None | Some(Value::Null)) && p != &Some(json!([])));
     }
     all
@@ -638,119 +613,121 @@ async fn ask_all(rpcs: &[RpcClient], body: &str) -> Vec<String> {
         .into_iter()
         .map(|r| match r {
             Ok((status, text)) => format!("{status} {text}"),
-            Err(e) => format!("no answer: {e}"),
+            Err(e) => format!("{NO_ANSWER}: {e}"),
         })
         .collect()
 }
 
-fn body_of(queries: &[Query]) -> String {
-    match queries {
-        [one] => one.request(1).to_string(),
-        many => Value::Array(
-            many.iter()
-                .enumerate()
-                .map(|(i, x)| x.request(i + 1))
-                .collect(),
-        )
-        .to_string(),
+/// Nodes that answer over HTTP.
+struct Live<'a> {
+    rpcs: &'a [RpcClient],
+    /// The accounts whose waiting blocks make up the pool.
+    accounts: Vec<String>,
+    /// The frontier that all nodes had last.
+    frontier: Option<RpcMomentum>,
+    /// What each node had in its pool at this frontier.
+    pools: Option<Vec<String>>,
+    deadline: Instant,
+}
+
+/// Accounts in one question for the pool. A node takes 1,000 calls in one request.
+const POOL_ACCOUNTS: usize = 500;
+
+impl<'a> Live<'a> {
+    fn new(rpcs: &'a [RpcClient], accounts: Vec<String>) -> Self {
+        Self {
+            rpcs,
+            accounts,
+            frontier: None,
+            pools: None,
+            deadline: Instant::now() + COMPARE_TIMEOUT,
+        }
+    }
+
+    fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// All account blocks that wait in each node. The text also tells their order.
+    async fn waiting(&self) -> Vec<String> {
+        let mut all = vec![String::new(); self.rpcs.len()];
+        for some in self.accounts.chunks(POOL_ACCOUNTS) {
+            let method = "ledger.getUnconfirmedBlocksByAddress";
+            let queries: Vec<Query> = some
+                .iter()
+                .map(|a| ask(method, json!([a, 0, 1024])))
+                .collect();
+            for (text, answer) in all
+                .iter_mut()
+                .zip(ask_all(self.rpcs, &body_of(&queries)).await)
+            {
+                text.push_str(&answer);
+            }
+        }
+        all
     }
 }
 
-/// One group of questions that still has no equal answers.
-struct Open {
-    queries: Vec<Query>,
-    /// Frontiers at which a single question was answered differently.
-    different_at: BTreeSet<u64>,
-    answers: Vec<String>,
-}
-
-/// A question that the nodes keep answering differently, with the answer of each node.
-pub struct Difference {
-    pub query: Query,
-    pub answers: Vec<(String, String)>,
-}
-
-/// Puts every question to every node until all answers agree, and returns the ones that are still
-/// answered differently at `trips` frontiers.
-pub async fn compare_queries(
-    rpcs: &[RpcClient],
-    queries: Vec<Query>,
-    batch: usize,
-    trips: usize,
-) -> Result<Vec<Difference>> {
-    let deadline = Instant::now() + COMPARE_TIMEOUT;
-    let mut open: Vec<Open> = queries
-        .chunks(batch)
-        .map(|c| Open {
-            queries: c.to_vec(),
-            different_at: BTreeSet::new(),
-            answers: Vec::new(),
+impl Nodes for Live<'_> {
+    async fn ask(&mut self, body: &str, pools: bool) -> Result<Round> {
+        let quiet = (300..=8_500).contains(&now_ms().rem_euclid(10_000));
+        let before = match self.frontier.take().filter(|_| quiet) {
+            Some(m) => m,
+            None => {
+                self.pools = None;
+                quiet_frontier(self.rpcs, self.left()).await?
+            }
+        };
+        if pools && self.pools.is_none() {
+            self.pools = Some(self.waiting().await);
+        }
+        let answers = ask_all(self.rpcs, body).await;
+        // Nodes that agree have shown all there is to see.
+        if answers.iter().all(|a| *a == answers[0]) {
+            let height = Some(before.height);
+            self.frontier = Some(before);
+            return Ok(Round {
+                answers,
+                height,
+                same_pools: true,
+            });
+        }
+        let mut same_pools = false;
+        if pools {
+            // At one frontier blocks only come into a pool, so what was there before and is there
+            // now was there in between.
+            let now = self.waiting().await;
+            same_pools = self.pools.as_ref() == Some(&now) && now.iter().all(|p| *p == now[0]);
+            self.pools = Some(now);
+        }
+        let after = same_frontier(self.rpcs).await;
+        let moved = after.is_none_or(|m| m.hash != before.hash);
+        let height = (!moved).then_some(before.height);
+        self.frontier = (!moved).then_some(before);
+        Ok(Round {
+            answers,
+            height,
+            same_pools,
         })
-        .collect();
-    let mut found = Vec::new();
-    while !open.is_empty() {
-        let mut next = Vec::new();
-        let left = || deadline.saturating_duration_since(Instant::now());
-        let mut frontier = quiet_frontier(rpcs, left()).await?;
-        for mut o in open {
-            if !(300..=8_500).contains(&now_ms().rem_euclid(10_000)) {
-                frontier = quiet_frontier(rpcs, left()).await?;
+    }
+
+    async fn next_frontier(&mut self) -> Result<bool> {
+        let last = match self.frontier.take() {
+            Some(m) => m,
+            None => quiet_frontier(self.rpcs, self.left()).await?,
+        };
+        self.pools = None;
+        loop {
+            let halted = now_ms() - last.timestamp * 1000 > 60_000;
+            if halted || Instant::now() > self.deadline {
+                return Ok(false);
             }
-            let answers = ask_all(rpcs, &body_of(&o.queries)).await;
-            if answers.iter().all(|a| a == &answers[0]) && !answers[0].starts_with("no answer") {
-                continue;
-            }
-            let after = same_frontier(rpcs).await;
-            if after.as_ref().map(|m| &m.hash) != Some(&frontier.hash) {
-                next.push(o); // a momentum came in between: the answers may differ
-                frontier = quiet_frontier(rpcs, left()).await?;
-                continue;
-            }
-            if o.queries.len() > 1 {
-                next.extend(o.queries.into_iter().map(|x| Open {
-                    queries: vec![x],
-                    different_at: BTreeSet::new(),
-                    answers: Vec::new(),
-                }));
-                continue;
-            }
-            o.different_at.insert(frontier.height);
-            o.answers = answers;
-            next.push(o);
-        }
-        let out_of_time = Instant::now() > deadline;
-        let halted = now_ms() - frontier.timestamp * 1000 > 60_000;
-        open = Vec::new();
-        for o in next {
-            let stays = o.different_at.len() >= trips
-                || (!o.different_at.is_empty() && (out_of_time || halted));
-            if stays {
-                found.push(Difference {
-                    query: o.queries[0].clone(),
-                    answers: rpcs.iter().map(|r| r.name.clone()).zip(o.answers).collect(),
-                });
-            } else if out_of_time {
-                bail!(
-                    "the comparison did not come to an end: {:?} was never asked at a quiet moment",
-                    o.queries[0]
-                );
-            } else {
-                open.push(o);
-            }
-        }
-        if open.iter().any(|o| !o.different_at.is_empty()) {
-            // Ask again after the next momentum.
-            let h = frontier.height;
-            let until = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < until {
-                match same_frontier(rpcs).await {
-                    Some(m) if m.height > h => break,
-                    _ => sleep(Duration::from_millis(300)).await,
-                }
+            match same_frontier(self.rpcs).await {
+                Some(m) if m.height > last.height => return Ok(true),
+                _ => sleep(Duration::from_millis(300)).await,
             }
         }
     }
-    Ok(found)
 }
 
 /// The part of two texts around the first byte that differs.
@@ -788,12 +765,12 @@ impl MixedCluster {
     pub async fn assert_differences_are_found(&self) -> Result<()> {
         let mut queries: Vec<Query> = (0..5).map(|_| ask("rpc.modules", json!([]))).collect();
         queries.insert(2, ask("stats.processInfo", json!([])));
-        let found = compare_queries(&self.clients(&[0, 3]), queries, BATCH, 1).await?;
-        match found.as_slice() {
-            [d] if d.query.method == "stats.processInfo" => Ok(()),
+        let rpcs = self.clients(&[0, 3]);
+        let compared = compare(&mut Live::new(&rpcs, Vec::new()), queries, BATCH).await?;
+        match compared.found.as_slice() {
+            [d] if matches!(&d.queries[..], [q] if q.method == "stats.processInfo") => Ok(()),
             other => bail!(
-                "the comparison is broken: it found {} differences instead of the one in stats.processInfo",
-                other.len()
+                "the comparison is broken: it found {other:?} instead of the difference in stats.processInfo"
             ),
         }
     }
@@ -807,212 +784,92 @@ impl MixedCluster {
 
     /// [`Self::assert_same_answers`] for any set of clients.
     pub async fn compare_answers(&mut self, phase: &str, rpcs: &[RpcClient]) -> Result<()> {
+        if rpcs.len() < 2 {
+            bail!("nothing to compare: {} nodes", rpcs.len());
+        }
         let started = Instant::now();
         let view = ChainView::read(&rpcs[0]).await?;
         let queries = questions(self, &rpcs[0], &view).await?;
         let asked = queries.len();
-        let different = self.compare_bodies(phase, rpcs, queries, BATCH).await?;
+        let mut accounts: BTreeSet<String> = view.accounts.keys().cloned().collect();
+        accounts.extend(self.test_addresses().iter().map(ToString::to_string));
+        let mut nodes = Live::new(rpcs, accounts.into_iter().collect());
+        let compared = compare(&mut nodes, queries, BATCH).await?;
+        for d in &compared.found {
+            self.record_difference(phase, rpcs, d)?;
+        }
+        let again: Vec<String> = compared
+            .again
+            .iter()
+            .map(|(method, n)| format!("{n} {method}"))
+            .collect();
         println!(
-            "  [SAME] {asked} questions to {} nodes at h={}: {different} answered differently ({} blocks of {} accounts, {:.1}s).",
+            "  [{}] {asked} questions to {} nodes at h={}: {} answered differently ({} blocks of {} accounts, {:.1}s). Put again: {}.",
+            if compared.found.is_empty() { "SAME" } else { "DIFFERENT" },
             rpcs.len(),
             view.tip,
+            compared.found.len(),
             view.blocks.len(),
             view.accounts.len(),
-            started.elapsed().as_secs_f64()
+            started.elapsed().as_secs_f64(),
+            if again.is_empty() { "none".to_owned() } else { again.join(", ") }
         );
         Ok(())
     }
 
-    /// Puts one request body to every node and records it when the answers are not the same.
-    pub async fn compare_raw(&mut self, phase: &str, rpcs: &[RpcClient], body: &str) -> Result<()> {
-        let mut answers = Vec::new();
-        for _ in 0..4 {
-            quiet_frontier(rpcs, Duration::from_secs(60)).await?;
-            answers = ask_all(rpcs, body).await;
-            if answers.iter().all(|a| a == &answers[0]) {
-                return Ok(());
-            }
-        }
-        let other = answers.iter().position(|a| a != &answers[0]).unwrap_or(0);
-        let shown: String = body.chars().take(120).collect();
+    /// Makes a finding of a difference, with the whole answers in a file.
+    fn record_difference(&mut self, phase: &str, rpcs: &[RpcClient], d: &Difference) -> Result<()> {
+        let what = match &d.queries[..] {
+            [one] => one.method.clone(),
+            many => format!("a batch of {} calls, but none of them alone,", many.len()),
+        };
+        self.record_answers(phase, rpcs, &what, &body_of(&d.queries), &d.answers)
+    }
+
+    fn record_answers(
+        &mut self,
+        phase: &str,
+        rpcs: &[RpcClient],
+        what: &str,
+        body: &str,
+        answers: &[String],
+    ) -> Result<()> {
+        let n = self.findings.len();
+        let path = self.work_dir.join(format!("DIFFERENT_{phase}_{n}.json"));
+        let of_each: Vec<Value> = rpcs
+            .iter()
+            .zip(answers)
+            .map(|(r, text)| json!({ "node": r.name, "text": text }))
+            .collect();
+        let whole = json!({ "request": body, "answers": of_each });
+        fs::write(&path, serde_json::to_string_pretty(&whole)?)?;
+        let other = answers.iter().position(|a| *a != answers[0]);
+        let details = match other {
+            Some(i) => first_difference(&answers[0], &answers[i]),
+            None => format!("all of them: {}", answers[0]),
+        };
         self.record_finding(
             "CRITICAL",
             phase,
             format!(
-                "{} and {} answer a raw request differently",
-                rpcs[0].name, rpcs[other].name
+                "{} and {} answer {what} differently",
+                rpcs[0].name,
+                rpcs[other.unwrap_or(0)].name
             ),
-            format!(
-                "`{shown}`: {}",
-                first_difference(&answers[0], &answers[other])
-            ),
+            format!("{details} (whole answers in {path:?})"),
         );
         Ok(())
     }
 
-    /// Puts `queries` to every node in batches of `batch`. Returns how many the nodes answer
-    /// differently; each of them becomes a finding.
-    pub async fn compare_bodies(
-        &mut self,
-        phase: &str,
-        rpcs: &[RpcClient],
-        queries: Vec<Query>,
-        batch: usize,
-    ) -> Result<usize> {
-        let found = compare_queries(rpcs, queries, batch, MAX_DIFFERENT_TRIPS).await?;
-        for d in &found {
-            let n = self.findings.len();
-            let path = self.work_dir.join(format!("DIFFERENT_{phase}_{n}.json"));
-            fs::write(
-                &path,
-                serde_json::to_string_pretty(&json!({
-                    "method": d.query.method,
-                    "params": d.query.params,
-                    "answers": d.answers.iter().map(|(name, text)| json!({ "node": name, "text": text })).collect::<Vec<_>>(),
-                }))?,
-            )?;
-            let (first_name, first) = &d.answers[0];
-            let (other_name, other) = d
-                .answers
-                .iter()
-                .find(|(_, t)| t != first)
-                .unwrap_or(&d.answers[0]);
-            self.record_finding(
-                "CRITICAL",
-                phase,
-                format!(
-                    "{first_name} and {other_name} answer {} differently",
-                    d.query.method
-                ),
-                format!(
-                    "{} (whole answers in {path:?})",
-                    first_difference(first, other)
-                ),
-            );
-        }
-        Ok(found.len())
-    }
-
-    /// The three `stats` answers that describe the process: the fields and their order are the
-    /// same everywhere, and so are the values that do not belong to one process.
-    pub async fn compare_stats(&mut self, phase: &str, indices: &[usize]) -> Result<()> {
-        let mut os = Vec::new();
-        let mut process = Vec::new();
-        let mut network = Vec::new();
-        for &i in indices {
-            let n = &self.nodes[i];
-            let mut texts = Vec::new();
-            for method in ["stats.osInfo", "stats.processInfo", "stats.networkInfo"] {
-                let (_, text) = n
-                    .rpc
-                    .post_raw_body(&ask(method, json!([])).request(1).to_string())
-                    .await?;
-                texts.push(text);
-            }
-            let [o, p, w] = <[String; 3]>::try_from(texts).expect("three answers");
-            os.push((
-                n.name.clone(),
-                without_values(&o, &["memoryFree", "numGoroutine"]),
-            ));
-            // The version and the commit name the program, so only nodes of one kind share them.
-            let program = match n.kind {
-                NodeImpl::Go => "go",
-                NodeImpl::Rust => "rs",
-            };
-            process.push((n.name.clone(), program, p));
-            network.push((n.name.clone(), known_peers(&w, &n.name)?));
-        }
-        let mut wrong = Vec::new();
-        for (name, text) in &os[1..] {
-            if text != &os[0].1 {
-                wrong.push(format!(
-                    "stats.osInfo of {} and {name}: {}",
-                    os[0].0,
-                    first_difference(&os[0].1, text)
-                ));
-            }
-        }
-        for (name, program, text) in &process[1..] {
-            let shape = without_values(text, &["version", "commit"]);
-            if shape != without_values(&process[0].2, &["version", "commit"]) {
-                wrong.push(format!(
-                    "stats.processInfo of {name} has other fields: {text}"
-                ));
-            }
-            if let Some((other, _, same)) = process.iter().find(|(_, p, _)| p == program) {
-                if same != text {
-                    wrong.push(format!(
-                        "stats.processInfo of {other} and {name}: {same} and {text}"
-                    ));
-                }
-            }
-        }
-        // Peers come in the order in which they connected, so each node's list is sorted.
-        for (name, peers) in &network[1..] {
-            if peers != &network[0].1 {
-                wrong.push(format!(
-                    "stats.networkInfo: {} knows {:?}, {name} knows {peers:?}",
-                    network[0].0, network[0].1
-                ));
-            }
-        }
-        for w in wrong {
-            self.record_finding("HIGH", phase, "stats answers differ", w);
+    /// Puts one request body to every node and records it when the answers are not the same. Again
+    /// only if a momentum comes in between.
+    pub async fn compare_raw(&mut self, phase: &str, rpcs: &[RpcClient], body: &str) -> Result<()> {
+        let found = compare_body(&mut Live::new(rpcs, Vec::new()), body).await?;
+        if let Some(answers) = found {
+            let shown: String = body.chars().take(120).collect();
+            let what = format!("the raw request `{shown}`");
+            self.record_answers(phase, rpcs, &what, body, &answers)?;
         }
         Ok(())
     }
-}
-
-/// Replaces the values of the named members of a flat JSON object by `_`; everything else, also
-/// the order of the members, stays as it is in `text`.
-fn without_values(text: &str, names: &[&str]) -> String {
-    let mut out = text.to_owned();
-    for name in names {
-        let key = format!("\"{name}\":");
-        if let Some(from) = out.find(&key).map(|p| p + key.len()) {
-            let quoted = out[from..].starts_with('"');
-            let len = if quoted {
-                out[from + 1..].find('"').map(|p| p + 2)
-            } else {
-                out[from..].find([',', '}'])
-            };
-            if let Some(len) = len {
-                out.replace_range(from..from + len, "_");
-            }
-        }
-    }
-    out
-}
-
-/// All nodes that a `stats.networkInfo` answer names, in the form `publicKey ip name`. The node
-/// itself is in there as `*self*` and gets its `own_name`. Checks that `numPeers` counts the peers.
-fn known_peers(text: &str, own_name: &str) -> Result<BTreeSet<String>> {
-    let v: Value = serde_json::from_str(text)?;
-    let result = v.get("result").cloned().unwrap_or_default();
-    let peers = result
-        .get("peers")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if result.get("numPeers").and_then(Value::as_u64) != Some(peers.len() as u64) {
-        bail!("stats.networkInfo counts its peers wrong: {text}");
-    }
-    let own = result.get("self").cloned().unwrap_or_default();
-    if text_of(&own, "name") != "*self*" {
-        bail!("stats.networkInfo does not call its own node *self*: {text}");
-    }
-    let mut all = BTreeSet::from([format!(
-        "{} {} {own_name}",
-        text_of(&own, "publicKey"),
-        text_of(&own, "ip")
-    )]);
-    for p in &peers {
-        all.insert(format!(
-            "{} {} {}",
-            text_of(p, "publicKey"),
-            text_of(p, "ip"),
-            text_of(p, "name")
-        ));
-    }
-    Ok(all)
 }

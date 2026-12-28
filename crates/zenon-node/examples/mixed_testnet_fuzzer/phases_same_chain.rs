@@ -325,6 +325,11 @@ async fn own_slot(cluster: &mut MixedCluster) -> Result<()> {
         stop_nodes(&mut nodes);
     }
     println!("  A pillar that is started 0.3, 1.0 and 1.7 s into its own slot makes the momentum of that slot: Go {:?}, Rust {:?}.", made[0], made[1]);
+    if !made.iter().flatten().any(|made| *made) {
+        bail!(
+            "{PHASE}: no pillar that was started in its own slot made it, so nothing was compared"
+        );
+    }
     if made[0] != made[1] {
         cluster.record_finding(
             "HIGH",

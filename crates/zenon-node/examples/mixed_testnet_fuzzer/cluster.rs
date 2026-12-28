@@ -26,7 +26,7 @@ use zenon_p2p::modern::backend::peer_id_from_ecdsa;
 use zenon_vm::embedded::implementation::group_a::swap::pub_key_to_key_id_hash;
 use zenon_wallet::KeyStore;
 
-use crate::compare::{now_ms, quiet_frontier};
+use crate::compare::{now_ms, quiet_frontier, same_frontier};
 use crate::nets::{end_all, spawn_node, NodeConfig};
 use crate::rpc_client::{
     add_amounts, coins, DiffPublishResult, RpcClient, RpcMomentum, TestAccount, ONE_COIN,
@@ -220,6 +220,8 @@ pub struct MixedCluster {
     old_logs: HashMap<PathBuf, u64>,
     /// Height of all validators since [`Self::stop_in_step`], as long as none was started.
     stopped_at: Option<u64>,
+    /// The chain halts at an unknown spork, so nobody can make the slots after its last momentum.
+    pub halts: bool,
     pub nodes: Vec<ValidatorNode>,
     pub spork_account: TestAccount,
     pub funder: TestAccount,
@@ -772,6 +774,7 @@ impl MixedCluster {
             base_port,
             genesis_time: genesis_ts,
             stopped_at: None,
+            halts: false,
             nodes,
             spork_account,
             funder,
@@ -1014,11 +1017,33 @@ impl MixedCluster {
         self.assert_same_state(phase, label, &all)
     }
 
+    /// Waits until all six validators know each other and have the same chain. From then on each of
+    /// them has to make its slots ([`crate::slots`]).
+    pub async fn wait_whole(&mut self) -> Result<()> {
+        let started = Instant::now();
+        let within = Duration::from_secs(180);
+        self.wait_ready(&ALL_SIX, ALL_SIX.len() - 1, within).await?;
+        let rpcs = self.clients(&ALL_SIX);
+        while same_frontier(&rpcs).await.is_none() {
+            if started.elapsed() > within {
+                bail!("the six validators do not come to the same chain within {within:?}");
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        for n in &mut self.nodes {
+            n.lives.last_mut().map(Life::settle);
+        }
+        println!(
+            "  All six validators know each other and have the same chain after {:.1}s.",
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
     /// Waits until all six validators have peers, are at `height` or above and agree on the whole
     /// chain, and compares everything that they answer.
     pub async fn converge(&mut self, phase: &str, height: u64) -> Result<u64> {
-        self.wait_ready(&ALL_SIX, 5, Duration::from_secs(180))
-            .await?;
+        self.wait_whole().await?;
         self.wait_all_height(&ALL_SIX, height, Duration::from_secs(300))
             .await?;
         self.check_all(phase).await
@@ -1031,9 +1056,6 @@ impl MixedCluster {
         self.assert_differences_are_found().await?;
         self.assert_same_answers(phase, &ALL_SIX).await?;
         self.compare_stats(phase, &ALL_SIX).await?;
-        for n in &mut self.nodes {
-            n.lives.last_mut().map(Life::settle);
-        }
         Ok(h)
     }
 

@@ -3,16 +3,18 @@
 //! A slot without a momentum leaves no trace in the answers of the nodes: the chain just goes on
 //! with the next one. So this looks for them after the run, in the chain that the validators made.
 //! Whose slot it was is asked of the consensus code on a copy of the chain. A pillar may lose its
-//! slot while nodes start, end or do not know each other. From the time on at which all six have been
-//! seen with the same chain until one of them is stopped, a loss is an error of the pillar.
+//! slot while nodes start, end or do not know each other. From the time on at which all six know each
+//! other and have the same chain ([`MixedCluster::wait_whole`]) until one of them is stopped, a loss
+//! is an error of the pillar.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Value;
 use zenon_common::time::unix_secs_to_system_time;
-use zenon_common::types::Address;
+use zenon_common::types::{Address, Hash};
 use zenon_node::zenon::{Zenon, ZenonConfig, ZenonImpl};
 
 use crate::cluster::{MixedCluster, NodeImpl};
@@ -62,12 +64,11 @@ impl Life {
     fn covers(&self, slot: i64) -> bool {
         self.knows_all
             && self.settled.is_some_and(|settled| settled <= slot)
-            && self.until.is_none_or(|until| slot + 2 * SLOT_SEC <= until)
+            && self.until.is_none_or(|until| slot + SLOT_SEC <= until)
     }
 }
 
-/// A slot between two momentums of a chain: whose it was, and the height of the momentum in it, or
-/// of the one before it.
+/// A slot of a chain: whose it was, and the height of the momentum in it, or of the one before it.
 struct Slot {
     time: i64,
     elected: Address,
@@ -76,15 +77,17 @@ struct Slot {
 }
 
 /// The slots from the first momentum to the last one of `momentums` (their height and producer by
-/// their time). `elected` says whose a slot is.
+/// their time), and further to those that have ended at `until`. `elected` says whose a slot is.
 fn slots_of(
     mut momentums: BTreeMap<i64, (u64, Address)>,
+    until: Option<i64>,
     elected: impl Fn(i64) -> Result<Address>,
 ) -> Result<Vec<Slot>> {
     let ends = momentums.keys().next().zip(momentums.keys().next_back());
     let Some((&first, &last)) = ends else {
         bail!("no momentum after genesis");
     };
+    let last = until.map_or(last, |until| last.max(until - SLOT_SEC));
     let mut slots = Vec::new();
     let mut height = 1;
     for time in (first..=last).step_by(SLOT_SEC as usize) {
@@ -110,14 +113,34 @@ fn slots_of(
     Ok(slots)
 }
 
-/// The slots of a chain, which is opened as a node opens it. That may write, so `data_dir` is a
-/// copy.
-fn read_slots(data_dir: &Path, genesis: &Path) -> Result<Vec<Slot>> {
-    let node = ZenonImpl::new(ZenonConfig {
+/// Opens a chain as a node does. That may write, so `data_dir` is a copy.
+fn open(data_dir: &Path, genesis: &Path) -> Result<Arc<ZenonImpl>> {
+    Ok(ZenonImpl::new(ZenonConfig {
         data_dir: data_dir.to_path_buf(),
         genesis_file: genesis.to_string_lossy().into_owned(),
         ..ZenonConfig::default()
-    })?;
+    })?)
+}
+
+/// The head of the chain in `data_dir`, a copy, and whose slot `time` is. The slot is the next one
+/// of the chain: an election needs the chain up to the tick before.
+pub fn elected_at(data_dir: &Path, genesis: &Path, time: i64) -> Result<(Hash, Address)> {
+    let node = open(data_dir, genesis)?;
+    let read = || {
+        let store = node.chain().get_frontier_momentum_store();
+        let store = store.ok_or_else(|| anyhow!("no frontier in {data_dir:?}"))?;
+        let head = store.get_frontier_identifier()?.hash;
+        let time = unix_secs_to_system_time(time);
+        Ok((head, node.consensus().get_momentum_producer(time)?))
+    };
+    let elected = read();
+    node.close_unstarted()?;
+    elected
+}
+
+/// The slots of a chain. `data_dir` is a copy.
+fn read_slots(data_dir: &Path, genesis: &Path, until: Option<i64>) -> Result<Vec<Slot>> {
+    let node = open(data_dir, genesis)?;
     let read = || {
         let store = node
             .chain()
@@ -130,7 +153,7 @@ fn read_slots(data_dir: &Path, genesis: &Path) -> Result<Vec<Slot>> {
                 .ok_or_else(|| anyhow!("no momentum at h={height}"))?;
             momentums.insert(m.timestamp_unix as i64, (height, m.producer()));
         }
-        slots_of(momentums, |time| {
+        slots_of(momentums, until, |time| {
             let time = unix_secs_to_system_time(time);
             Ok(node.consensus().get_momentum_producer(time)?)
         })
@@ -178,16 +201,36 @@ fn count(slots: &[Slot], validators: &[Validator]) -> [Count; 2] {
     counts
 }
 
+/// What is wrong with the count of the Go and of the Rust pillars. `whole_run`: every phase from the
+/// first one on has run, so both kinds had slots.
+fn wrong_counts([go, rust]: &[Count; 2], whole_run: bool) -> Vec<(&'static str, String)> {
+    let mut wrong = Vec::new();
+    if !rust.lost.is_empty() {
+        wrong.push((
+            "Rust pillars of a whole net lost slots",
+            rust.lost.join(", "),
+        ));
+    }
+    if whole_run && (go.made == 0 || rust.made == 0) {
+        let text = format!("Go made {} slots, Rust {}", go.made, rust.made);
+        wrong.push(("Nothing was found out about the slots", text));
+    }
+    wrong
+}
+
 impl MixedCluster {
     /// Counts the slots that the validators made and lost in this run while the net was whole. Only
-    /// for nodes that do not run.
-    pub fn report_slots(&mut self) -> Result<()> {
+    /// for nodes that do not run. `whole_run`: see [`wrong_counts`].
+    pub fn report_slots(&mut self, whole_run: bool) -> Result<()> {
         let copy = self.work_dir.join("slots");
         if copy.exists() {
             fs::remove_dir_all(&copy)?;
         }
         copy_chain(&self.nodes[3].data_dir, &copy)?;
-        let slots = read_slots(&copy, &self.genesis_path)?;
+        // The slots after the last momentum count too, unless nobody could make them.
+        let ends = self.nodes.iter().filter_map(|n| n.lives.last()?.until);
+        let until = ends.min().filter(|_| !self.halts);
+        let slots = read_slots(&copy, &self.genesis_path, until)?;
         fs::remove_dir_all(&copy)?;
 
         let validators: Vec<_> = self
@@ -200,7 +243,9 @@ impl MixedCluster {
                 lives: &n.lives,
             })
             .collect();
-        let [go, rust] = count(&slots, &validators);
+        let counts = count(&slots, &validators);
+        let wrong = wrong_counts(&counts, whole_run);
+        let [go, rust] = counts;
         println!(
             "\n  Slots while the net of the six validators was whole: Go made {} and lost {}, Rust made {} and lost {}.",
             go.made,
@@ -211,13 +256,8 @@ impl MixedCluster {
         for text in go.lost.iter().chain(&rust.lost) {
             println!("    Lost: {text}");
         }
-        if !rust.lost.is_empty() {
-            self.record_finding(
-                "HIGH",
-                "Slots",
-                "Rust pillars of a whole net lost slots",
-                rust.lost.join(", "),
-            );
+        for (title, details) in wrong {
+            self.record_finding("HIGH", "Slots", title, details);
         }
         Ok(())
     }
@@ -262,7 +302,16 @@ mod tests {
 
     /// Counts the slots of `chain(missing)` for six validators that lived as `lives` says.
     fn counted(missing: &[i64], lives: impl Fn(usize) -> Vec<Life>) -> [Count; 2] {
-        let slots = slots_of(chain(missing), |t| Ok(elected(t))).expect("a chain");
+        counted_until(missing, None, lives)
+    }
+
+    /// [`counted`] for a net that was stopped at `until`.
+    fn counted_until(
+        missing: &[i64],
+        until: Option<i64>,
+        lives: impl Fn(usize) -> Vec<Life>,
+    ) -> [Count; 2] {
+        let slots = slots_of(chain(missing), until, |t| Ok(elected(t))).expect("a chain");
         let lives: Vec<_> = (0..6).map(lives).collect();
         let validators: Vec<_> = (0..6)
             .map(|i| Validator {
@@ -312,10 +361,47 @@ mod tests {
         };
         let [go, rust] = counted(&[110, 120], fork);
         assert_eq!((go.lost, rust.lost), (vec![], vec![]));
-        // 0 to 70 are left (the slot at 80 may end after the stop), and 180 to 260, the last momentum.
-        assert_eq!((go.made, rust.made), (4 + 3, 3 + 5));
+        // 0 to 80 are left (the slot at 90 ends after the stop), and 180 to 260, the last momentum.
+        assert_eq!((go.made, rust.made), (5 + 3, 3 + 5));
         let [_, rust] = counted(&[40, 110, 190], fork);
         assert_eq!(rust.lost, ["rs2 at 40 after h=5", "rs3 at 190 after h=16"]);
+    }
+
+    #[test]
+    fn the_last_slot_before_a_stop_counts() {
+        let stopped_at = |until| move |_| vec![life(Some(0), Some(until), true)];
+        // The slot at 110 is over at 120.
+        assert_eq!(counted(&[110], stopped_at(120))[1].lost.len(), 1);
+        assert!(counted(&[110], stopped_at(119))[1].lost.is_empty());
+    }
+
+    #[test]
+    fn a_slot_after_the_last_momentum_counts() {
+        // rs2 has the slot at 250, rs3 that at 260, and then comes the pillar that nobody runs.
+        let missing = [250, 260];
+        let life = |_| vec![life(Some(0), Some(275), true)];
+        let [go, rust] = counted_until(&missing, Some(275), life);
+        assert_eq!(go.lost, [""; 0]);
+        assert_eq!(
+            rust.lost,
+            ["rs2 at 250 after h=23", "rs3 at 260 after h=23"]
+        );
+        // Of a halted chain nobody could make them.
+        assert!(counted(&missing, life)[1].lost.is_empty());
+    }
+
+    #[test]
+    fn a_count_without_a_slot_is_a_finding() {
+        let count = |made, lost: &[&str]| Count {
+            made,
+            lost: lost.iter().map(ToString::to_string).collect(),
+        };
+        let findings = |go, rust, whole| wrong_counts(&[go, rust], whole).len();
+        assert_eq!(findings(count(9, &["go1 at 0"]), count(9, &[]), true), 0);
+        assert_eq!(findings(count(9, &[]), count(9, &["rs1 at 30"]), true), 1);
+        assert_eq!(findings(count(0, &[]), count(9, &[]), true), 1);
+        assert_eq!(findings(count(9, &[]), count(0, &[]), true), 1);
+        assert_eq!(findings(count(0, &[]), count(0, &[]), false), 0);
     }
 
     #[test]
@@ -330,10 +416,10 @@ mod tests {
     fn a_chain_that_does_not_fit_the_elections_is_refused() {
         let mut wrong = chain(&[]);
         wrong.insert(110, (12, pillar(0)));
-        assert!(slots_of(wrong, |t| Ok(elected(t))).is_err());
+        assert!(slots_of(wrong, None, |t| Ok(elected(t))).is_err());
         let mut off = chain(&[]);
         off.insert(115, (12, pillar(4)));
-        assert!(slots_of(off, |t| Ok(elected(t))).is_err());
-        assert!(slots_of(BTreeMap::new(), |t| Ok(elected(t))).is_err());
+        assert!(slots_of(off, None, |t| Ok(elected(t))).is_err());
+        assert!(slots_of(BTreeMap::new(), None, |t| Ok(elected(t))).is_err());
     }
 }

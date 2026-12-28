@@ -87,6 +87,8 @@ fn compare_files(a: &Path, b: &Path) -> Result<Difference> {
     let (mut x, mut y) = (left.next().transpose()?, right.next().transpose()?);
     loop {
         let order = match (&x, &y) {
+            // Two dumps that failed in the same way are no state that is the same.
+            (None, None) if d.entries == 0 => bail!("{a:?} and {b:?} have no entry"),
             (None, None) => return Ok(d),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -123,6 +125,9 @@ impl MixedCluster {
     /// Compares the whole state of `nodes`, which do not run and are at the same momentum. The
     /// files stay in the work directory as `state_<label>_<node>.txt` only if they differ.
     pub fn assert_same_state(&mut self, phase: &str, label: &str, nodes: &[Stopped]) -> Result<()> {
+        if nodes.len() < 2 {
+            bail!("{phase} ({label}): nothing to compare the state with: {nodes:?}");
+        }
         let mut files = Vec::new();
         for (name, kind, data_dir) in nodes {
             let to = self.work_dir.join(format!("state_{label}_{name}.txt"));
@@ -170,5 +175,50 @@ impl MixedCluster {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compares two dumps with these texts. Returns how many entries they have and how many differ.
+    fn compared(name: &str, texts: [&str; 2]) -> Result<(usize, usize)> {
+        let dir = std::env::temp_dir().join(format!("mixed-state-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let files = ["a", "b"].map(|f| dir.join(f));
+        for (file, text) in files.iter().zip(texts) {
+            std::fs::write(file, text)?;
+        }
+        let d = compare_files(&files[0], &files[1]);
+        std::fs::remove_dir_all(&dir)?;
+        d.map(|d| (d.entries, d.differing))
+    }
+
+    #[test]
+    fn every_entry_counts() {
+        let same = "5 aa\n01 aa\n03 bb\n";
+        assert_eq!(compared("same", [same, same]).expect("two dumps"), (2, 0));
+        for (i, other) in ["5 aa\n01 aa\n03 bc\n", "5 aa\n01 aa\n", "5 aa\n03 bb\n"]
+            .into_iter()
+            .enumerate()
+        {
+            let d = compared(&format!("other-{i}"), [same, other]).expect("two dumps");
+            assert_eq!(d, (2, 1), "{other}");
+        }
+    }
+
+    #[test]
+    fn dumps_without_an_entry_or_at_two_momentums_are_an_error() {
+        for (i, texts) in [
+            ["", ""],
+            ["5 aa\n", "5 aa\n"],
+            ["5 aa\n01 aa\n", "6 ab\n01 aa\n"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(compared(&format!("wrong-{i}"), texts).is_err(), "{texts:?}");
+        }
     }
 }

@@ -21,6 +21,9 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// The texts of one stream, in the order in which they came.
 type Texts = BTreeMap<String, Vec<String>>;
 
+/// The name under which the answers to `ledger.subscribe` are kept.
+const ANSWERS: &str = "answers to the subscriptions";
+
 /// Subscribes to every stream of some nodes and keeps every text they push.
 pub struct Recorder {
     rpcs: Vec<RpcClient>,
@@ -30,7 +33,8 @@ pub struct Recorder {
 
 /// Subscribes to `streams` at `url` and records until `stop` says so. It answers the pings of the
 /// node, which ends the connection of a client that it does not hear. Each node invents its own
-/// subscription ids, so the text holds the name of the stream instead.
+/// subscription ids, so the texts of a stream hold its name instead. The answers to the subscriptions
+/// are kept too, with the form of the id ([`form_of`]).
 async fn record(
     url: String,
     streams: Vec<Vec<String>>,
@@ -59,7 +63,11 @@ async fn record(
                         continue;
                     }
                     match v.get("result").and_then(Value::as_str) {
-                        Some(id) => break id.to_owned(),
+                        Some(id) => {
+                            let answer = text.replace(id, form_of(id));
+                            texts.entry(ANSWERS.to_owned()).or_default().push(answer);
+                            break id.to_owned();
+                        }
                         None => bail!("{url} refuses the subscription {label}: {text}"),
                     }
                 }
@@ -86,6 +94,21 @@ async fn record(
             Some(Err(e)) => bail!("{url}: {e}"),
             None => bail!("{url} closed the connection"),
         }
+    }
+}
+
+/// What stands for a subscription id of go-zenon-v1 (`generateSubID` in `internal/rpc/ws.go`): 16
+/// random bytes in hex without the zeros in front. Any other id stands for itself.
+fn form_of(id: &str) -> &str {
+    let digits = id.strip_prefix("0x").unwrap_or_default();
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    let right = (1..=32).contains(&digits.len())
+        && digits.bytes().all(hex)
+        && (digits == "0" || !digits.starts_with('0'));
+    if right {
+        "0x<up to 32 digits>"
+    } else {
+        id
     }
 }
 
@@ -195,5 +218,22 @@ impl MixedCluster {
             self.record_finding("CRITICAL", phase, "The nodes push different texts", w);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_id_with_the_form_of_go_zenon_v1_is_like_another() {
+        let right = ["0x0", "0x1", "0xf0", &format!("0x{}", "a1".repeat(16))];
+        for id in right {
+            assert_eq!(form_of(id), form_of("0x1"), "{id}");
+        }
+        let long = format!("0x1{}", "0".repeat(32));
+        for id in ["", "0x", "1f", "0x01", "0x00", "0xF1", "0xg", "0X1", &long] {
+            assert_eq!(form_of(id), id);
+        }
     }
 }

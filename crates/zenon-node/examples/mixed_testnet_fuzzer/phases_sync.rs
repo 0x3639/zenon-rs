@@ -60,7 +60,7 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
             .iter()
             .find(|(t, _)| *t == k)
             .map(|(_, t)| t.clone())
-            .unwrap_or_default()
+            .expect("a taker of each kind is rolled back")
     };
     check_rollback_texts(cluster, PHASE, &text(NodeImpl::Go), &text(NodeImpl::Rust));
     let cut: Vec<_> = [9usize, 11].iter().map(|&i| nodes[i].stopped()).collect();

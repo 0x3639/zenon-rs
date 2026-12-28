@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::compare::quiet_frontier;
+use crate::compare::{quiet_frontier, same_frontier};
 use crate::shim::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -768,15 +768,19 @@ pub async fn publish_differential(
     publish_differential_json(go_rpc, rs_rpc, wire).await
 }
 
+/// How often a momentum may come while a block is sent to two nodes.
+const PUBLISH_TRIES: usize = 10;
+
 pub async fn publish_differential_json(
     go_rpc: &RpcClient,
     rs_rpc: &RpcClient,
     wire: Value,
 ) -> Result<DiffPublishResult> {
     // A refusal may name a price or a height, which a momentum between the two answers changes.
-    // So nodes that refuse with different texts are asked again when they have the same frontier.
-    let mut tries = 0;
-    loop {
+    // So nodes that refuse with different texts are asked again if that happened, and only then.
+    let rpcs = [go_rpc.clone(), rs_rpc.clone()];
+    for _ in 0..PUBLISH_TRIES {
+        let before = same_frontier(&rpcs).await;
         let (go_raw, rs_raw) = tokio::join!(
             go_rpc.publish_raw_json(wire.clone()),
             rs_rpc.publish_raw_json(wire.clone())
@@ -785,10 +789,14 @@ pub async fn publish_differential_json(
             go_res: go_raw?.map_err(|e| e.to_string()),
             rs_res: rs_raw?.map_err(|e| e.to_string()),
         };
-        tries += 1;
-        if !res.other_words() || tries == 4 {
+        if !res.other_words() {
             return Ok(res);
         }
-        quiet_frontier(&[go_rpc.clone(), rs_rpc.clone()], Duration::from_secs(60)).await?;
+        let after = same_frontier(&rpcs).await;
+        if before.zip(after).is_some_and(|(b, a)| b.hash == a.hash) {
+            return Ok(res);
+        }
+        quiet_frontier(&rpcs, Duration::from_secs(60)).await?;
     }
+    bail!("a momentum came each of {PUBLISH_TRIES} times while a block was sent to two nodes")
 }

@@ -29,8 +29,8 @@ use zenon_nom::{
     BLOCK_TYPE_USER_SEND,
 };
 
+use crate::answers::{body_of, Query};
 use crate::cluster::{MixedCluster, CHAIN_ID};
-use crate::compare::Query;
 use crate::rpc_client::{
     coins, publish_differential, publish_differential_json, qsr, znn, BlockMutator,
 };
@@ -880,7 +880,7 @@ pub async fn run_phase_4(
         params: Some(json!([])),
     }));
     let count = probes.len();
-    cluster.compare_bodies(phase, &pair, probes, count).await?;
+    cluster.compare_raw(phase, &pair, &body_of(&probes)).await?;
     // Requests that are no good JSON-RPC, and a batch over the limit of 1000 calls.
     let call = r#"{"jsonrpc":"2.0","id":1,"method":"ledger.getFrontierMomentum","params":[]}"#;
     let raw: Vec<String> = [
@@ -1398,6 +1398,6 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
         burst_hashes.len()
     );
 
-    cluster.assert_same_answers(phase, &ALL_SIX).await?;
+    cluster.check_all(phase).await?;
     Ok(())
 }

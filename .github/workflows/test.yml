@@ -200,6 +200,7 @@ jobs:
                   cargo test --locked -p "$pkg"
                   ;;
               esac
+              [ "$pkg" != zenon-node ] || cargo test --locked -p "$pkg" --example mixed_testnet_fuzzer
             done
           else
             cargo test --locked --workspace --exclude zenon-common --exclude zenon-store --exclude zenon-abi --exclude zenon-chain --exclude zenon-consensus --exclude zenon-vm --exclude zenon-protocol --exclude zenon-pillar --exclude zenon-node

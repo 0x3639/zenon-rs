@@ -170,9 +170,7 @@ pub async fn run_phase_1(cluster: &mut MixedCluster) -> Result<()> {
     let phase = "Phase1-Bootstrap-PreSpork";
     println!("\n=== {phase} ===");
     cluster.start_all()?;
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-        .await?;
+    cluster.wait_whole().await?;
     println!("  All 6 validators (3 Go + 3 Rust) peered over legacy devp2p.");
 
     earn_in_epoch_0(cluster).await?;
@@ -1907,7 +1905,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     }
     println!("  [OK] 9/12 Swap (RetrieveAssets valid secp256k1 claim + invalid sig refusal).");
 
-    // --- 10. SPORK: already exercised live across 8 sporks; also verified in Phase 10 ---
+    // --- 10. SPORK: already exercised live across 8 sporks; also verified in Phase 11 ---
     println!("  [OK] 10/12 Spork (all 8 implemented sporks live-activated & verified).");
 
     // --- 11 & 12. BRIDGE & LIQUIDITY (Fund, BurnZnn, Donate, PR #347 ChangeTssECDSAPubKey, PR #210 SetTokenTuple, admin/halted refusals) ---

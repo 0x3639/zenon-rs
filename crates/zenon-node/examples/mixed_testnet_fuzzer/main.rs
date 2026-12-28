@@ -38,6 +38,8 @@ macro_rules! bail {
 
 mod shim;
 
+mod answers;
+mod attacks;
 mod cluster;
 mod compare;
 mod events;
@@ -51,6 +53,7 @@ mod phases_wire;
 mod rpc_client;
 mod slots;
 mod state;
+mod stats;
 mod traffic;
 
 use std::fs;
@@ -60,7 +63,7 @@ use std::time::Instant;
 use crate::shim::Result;
 use serde_json::json;
 
-use crate::cluster::MixedCluster;
+use crate::cluster::{Finding, MixedCluster};
 
 /// The last phase.
 const PHASES: u8 = 11;
@@ -250,8 +253,7 @@ async fn main() -> Result<()> {
 
     if args.compare_state_only {
         cluster.assert_validators_same_state("CompareState", "now")?;
-        println!("  {} findings", cluster.findings.len());
-        return Ok(());
+        return verdict(&cluster.findings);
     }
     if args.compare_only {
         let all = [0, 1, 2, 3, 4, 5];
@@ -261,14 +263,12 @@ async fn main() -> Result<()> {
         cluster.assert_differences_are_found().await?;
         cluster.assert_same_answers("CompareOnly", &all).await?;
         cluster.compare_stats("CompareOnly", &all).await?;
-        println!("  {} findings", cluster.findings.len());
-        return Ok(());
+        return verdict(&cluster.findings);
     }
 
     if let Some(only) = &args.hostile_peer_only {
         phases_wire::run_phase_6(&mut cluster, only).await?;
-        println!("  {} findings", cluster.findings.len());
-        return Ok(());
+        return verdict(&cluster.findings);
     }
 
     let mut completed_phases = Vec::new();
@@ -276,17 +276,13 @@ async fn main() -> Result<()> {
         if args.start_phase > 1 {
             cluster.configure_full_mesh(3, "")?;
             cluster.start_all()?;
-            cluster
-                .wait_ready(&[0, 1, 2, 3, 4, 5], 3, std::time::Duration::from_secs(90))
-                .await?;
+            cluster.wait_whole().await?;
             // Like go-zenon-v1's harness: let every node pass the highest frontier seen at restart
             // before comparing chains, so forks left by an interrupted partition (Phase 8) can
             // reorg onto the heavier chain first.
             let mut max_h = 0;
             for node in &cluster.nodes {
-                if let Ok(fm) = node.rpc.frontier_momentum().await {
-                    max_h = max_h.max(fm.height);
-                }
+                max_h = max_h.max(node.rpc.frontier_momentum().await?.height);
             }
             cluster
                 .wait_all_height(
@@ -350,7 +346,8 @@ async fn main() -> Result<()> {
 
     cluster.stop_all();
     cluster.search_side_logs()?;
-    if let Err(e) = cluster.report_slots() {
+    let whole_run = args.start_phase == 1 && run_res.is_ok();
+    if let Err(e) = cluster.report_slots(whole_run) {
         cluster.record_finding(
             "HIGH",
             "Slots",
@@ -405,8 +402,35 @@ async fn main() -> Result<()> {
     println!("=========================================================================");
 
     run_res?;
-    if cluster.findings.iter().any(|f| f.severity != "INFO") {
-        bail!("{} findings", cluster.findings.len());
+    verdict(&cluster.findings)
+}
+
+/// How a run ends: with an error, if anything was found that is more than a note.
+fn verdict(findings: &[Finding]) -> Result<()> {
+    let wrong = findings.iter().filter(|f| f.severity != "INFO").count();
+    println!("  {} findings", findings.len());
+    if wrong > 0 {
+        bail!("{wrong} findings");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_with_a_finding_ends_with_an_error() {
+        let finding = |severity: &str| Finding {
+            severity: severity.to_owned(),
+            phase: "CompareOnly".to_owned(),
+            title: String::new(),
+            details: String::new(),
+        };
+        assert!(verdict(&[]).is_ok());
+        assert!(verdict(&[finding("INFO")]).is_ok());
+        for severity in ["CRITICAL", "HIGH", "MEDIUM"] {
+            assert!(verdict(&[finding("INFO"), finding(severity)]).is_err());
+        }
+    }
 }
