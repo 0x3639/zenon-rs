@@ -295,7 +295,7 @@
 | N36 | Phase 1a/1c | `zenon-store` | `crates/zenon-store/tests/sigkill_chaos.rs` | `integration_test` | 4 | 703 | Real OS `SIGKILL` (`kill -9`) 6-round mid-flush crash-recovery chaos across all 8 `WriteOnceStore` prefixes + reverse range & `HistoricalView` parity + canonical `<dir>/state.db`, `<dir>/history/` & `<dir>/write_once/` layout + Step-A->Step-B `HeightLog` tail reconciliation, orphan `run_*.dat`/`run_*.tmp` cleanup on reopen & post-crash `pop_to` (Phase 6: relaxed load-sensitive `last_durable_h >= 6` -> `>= 3` with `pop_delta = (last_durable_h / 3).clamp(1, 20)` per P5 Note #2) |
 | N37 | Phase 1a | `zenon-store` | `crates/zenon-store/tests/bend_storage_overlay.rs` | `integration_test` | 4 | 1196 | Layer-local live Bend 2.0.40 `storage_overlay/trace.bend` differential parity (`FlatOverlay`, `VersionedStore`, 256-shard `HotStateCache`, `RedbEngine` `ChainCache` `[0x01]` shadow & prune) |
 | N38 | Phase 1b/2a | `zenon-common` | `crates/zenon-common/src/storage.rs` | `inline_cfg_test` | 5 | 282 | Zero-`fjall` `KvRead`/`KvWrite`/`KvError`/`MemKv`/`prefix_end` traits, blanket impls, N15 `PrefixedKv<K>` (`SubKv` replacement) isolation & bidirectional `iter_prefix` (`prefixed_kv_isolation_and_bidirectional_iter`) & `zenon-testkit` shrinking model-equivalence prop |
-| N39 | Phase 1c/2a | `zenon-store` | `crates/zenon-store/src/write_once.rs` | `inline_cfg_test` | 14 | 1041 | Real crash-safe, reorg-safe `WriteOnceStore` (8-prefix classification + sound O(1) range-overlap prop, `ZNWORUN1`/`ZNWOFTR1` 4 KiB CRC-32C sorted runs, 14-bit/key `k=10` Bloom filters with single-pass zero-rescan merge construction N30, universal size-tiered compaction with hard `WRITE_ONCE_MAX_RUNS=12` cap, `b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp` [10k in-mem + 600 on-disk single-key flushes] & N32 `n32_prepare_commit_binds_max_runs_cap_end_to_end`, tombstone preservation over older runs, B2 `b2_discard_and_drop_never_unlink_prepared_run_and_open_cleans_orphans` with monotonic `next_run_id`, pinned snapshots across compaction, streaming `bulk_preload_sorted_run`, bit-rot detection across header/index/bloom/footer/data-block, bidirectional K-way merge model prop & N27 multi-block `prop_write_once_multiblock_bidirectional_range_matches_model`) |
+| N39 | Phase 1c/2a | `zenon-store` | `crates/zenon-store/src/write_once.rs` | `inline_cfg_test` | 14 | 1041 | Real crash-safe, reorg-safe `WriteOnceStore` (8-prefix classification + sound O(1) range-overlap prop, `ZNWORUN1`/`ZNWOFTR1` 4 KiB CRC-32C sorted runs, 14-bit/key `k=10` Bloom filters with single-pass zero-rescan merge construction N30, universal size-tiered compaction with hard `WRITE_ONCE_MAX_RUNS=12` cap [since 40.7: 12 usual, 32 at most], `b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp` [10k in-mem + 600 on-disk single-key flushes] & N32 `n32_prepare_commit_binds_max_runs_cap_end_to_end`, tombstone preservation over older runs, B2 `b2_discard_and_drop_never_unlink_prepared_run_and_open_cleans_orphans` with monotonic `next_run_id`, pinned snapshots across compaction, streaming `bulk_preload_sorted_run`, bit-rot detection across header/index/bloom/footer/data-block, bidirectional K-way merge model prop & N27 multi-block `prop_write_once_multiblock_bidirectional_range_matches_model`) |
 | N40 | Phase 1c | `zenon-store` | `crates/zenon-store/src/engine/redb_engine.rs` | `inline_cfg_test` | 1 | 56 | N24 `storage_database_closed_maps_to_store_closed`: verifies `redb::StorageError::DatabaseClosed` & live `RedbSnapshot` queried after `RedbEngine` drop map to non-fatal `StoreError::Closed` (`get` + `range`) |
 | N41 | Phase 2a | `zenon-pow` | `crates/zenon-pow/tests/bend_plasma_dp.rs` | `integration_test` | 5 | 203 | Layer-local differential parity against `test/bend/plasma/LAWS.bend` (`Pow.*` threshold/target monotonicity & PR #346 unsigned/legacy wraparound, `Dp.*` Euclidean `next_resource_price` floor step-down & price validity) |
 | N42 | Phase 2b | `zenon-chain` | `crates/zenon-chain/src/indexes/mod.rs` | `inline_cfg_test` | 0 | 43 | `#[cfg(test)]` shared helpers for O(1) index test suites |
@@ -2999,7 +2999,7 @@ Mutations: eleven new ones in `sync_speed.json`; `node_hot_cache_is_capped_by_a_
 
 ### 40.6 A Merge Of Write-Once Files That Does Not Repeat Itself
 
-`WriteOnceStore` has twelve files at most and merges four neighbours of about the same size, or two small ones. When there were thirteen and no such neighbours, it merged the two neighbours with the fewest entries together. After some millions of momentums those are the new batch and the newest file, each time, so every batch wrote the newest file again. In a replay of the main network that was 155 to 200 MB for each batch above height 12.4 million, and the import waited for it: 700 to 4,400 momentums a second there. A node at the tip has a batch for each momentum. The one of the full sync on 2026-12-28 had 13 MB in its newest file, which is more than 100 GB of writes a day.
+`WriteOnceStore` merges four neighbours of about the same size, or two small ones, and had twelve files at most (40.7 changes that). When there were thirteen and no such neighbours, it merged the two neighbours with the fewest entries together. After some millions of momentums those are the new batch and the newest file, each time, so every batch wrote the newest file again. In a replay of the main network that was 155 to 200 MB for each batch above height 12.4 million, and the import waited for it: 700 to 4,400 momentums a second there. A node at the tip has a batch for each momentum. The one of the full sync on 2026-12-28 had 13 MB in its newest file, which is more than 100 GB of writes a day.
 
 It merges the neighbours now, any number of them, of which the largest part moves out of smaller files. The files keep their format, and a store that is stuck like this gets out of it with the first merge.
 
@@ -3036,7 +3036,62 @@ That took 1,459 s. At the tip 547 MiB were in use; the most was a footprint of 9
 
 | Test | Change |
 |---|---|
-| `zenon-store` `write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time` | New, failed before |
+| `zenon-store` `write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time` | New, failed before. See 40.7 |
 | `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Same checks; its comment says what is merged now |
 
 Mutations: `write_once_cap_merges_the_smallest_neighbours` (the old rule) and `write_once_cap_merges_two_runs_only` in `sync_speed.json`.
+
+### 40.7 Large Write-Once Files Are Merged Beside The Commits
+
+A commit merged whatever was due, however large. Until it ended, the next momentum waited with the locks of the chain held: a merge of nearly all files (3.4 GB) took 25 s, and a pillar whose slot began then missed it. Imports, transactions from the RPC, a rollback and a stop waited as well. `dev` has the same construction, four neighbours of about the same size are merged in the commit there too, however large. By plan it does not get that far at the tip: it writes its newest large file again with each commit, 180 to 260 GB a day.
+
+Now a commit merges what it brings with small files only, 8 MiB of them at most. The thread `zenon-store-merger` does the rest, one merge at a time. Commits put new files in front of those that are being merged, so their place stays, and the next commit puts the new file there, in the same manifest as its own changes and in the same transaction of the database.
+
+- **A rollback** is a commit like any other: it puts deletions in front. A merge under way goes on, and what it finds deleted in its own files it drops only if there is no older file.
+- **A stop** ends the merge, which looks every 4,096 entries whether it should go on. The pillar tells it first, before it waits for its slot.
+- **A crash** leaves the files of the last manifest. What a merge has left goes away when the store opens, as before.
+- **A merge that fails**, for want of space for example, costs the chain nothing: its file is deleted, one warning is logged, and the next try comes after a minute, then after two, up to a day. While the last space is taken, for the part of a second until the file is deleted, a commit can fail for want of space too, and that stops the node as always.
+- **The limit** is 32 files. A commit that would leave more waits for a merge, and does it itself if there is none; then a failure of the merge is one of the commit. By plan this does not happen in a sync (19 files at most), nor in a year at the tip with merges a hundred times slower than measured (17 at most).
+- **The old files** are deleted by that thread, once nobody reads them. That takes 30 to 120 ms for 3 GB.
+- **An older version** opens a store with more than 12 files and loses nothing: checked with `dev` (8f2e27f8) and 20 files, reads, a commit, a rollback and back to this version. Its first commit merges them.
+
+| Written at the tip by plan, 43,200 entries or 4.4 MB a day | In the commit | In all |
+|---|---|---|
+| `dev` | 13 to 20 MB each | 180 to 260 GB a day |
+| 40.6, everything in the commit | up to 3.3 GB | 0.21 GB a day in the first 30 days |
+| Now | 8 MiB and what it brings | 0.21 GB a day in the first 30 days, 0.09 over a year |
+
+Which neighbours get merged is decided as in 40.6. Narrower choices write as much or more: two neighbours only 0.14 GB a day over a year, and from ten files on instead of twelve also more.
+
+Measured on the Mac of 40.6, with the chain of the main network:
+
+| | 40.6 | Now |
+|---|---|---|
+| A commit that merges as much as it may (8 MiB), with 26,000 entries of its own | up to 25 s, whatever was due | up to 61 ms |
+| At the tip, one momentum at a time, each stored before the next: the wait for the store | 20 ms, or the whole merge | 20 ms, 57 at most in 5,100 beside a merge of 32 million entries, 52 without one |
+| The same, `stage_momentum` with the import | | 0.1 ms, 15 at most |
+| A stop in the middle of that merge, with 1.8 GB written | the whole merge | 29 ms |
+| The whole chain from a file, macOS | 1,459 s, 21 of them without a momentum at height 11.78 million | 1,344 s, 8,960 momentums in the slowest ten seconds |
+| Its memory: most footprint, most RSS | 909 and 1,118 MiB | 756 and 1,207 MiB, 550 of them freed pages |
+| The whole chain in Linux with four cores | 1,745 s, 929 MiB RSS at most | 1,836 s, 792 MiB |
+
+The merge of 32 million entries takes 21 s, and 55 s while commits sync the disk all the time. When something else wrote much to the same disk, a virtual machine with a sync of its own, single commits took up to 1.7 s, 0.7 and 0.5 s in other runs. All imports ran beside other work, so 100 s more or less mean nothing.
+
+Reads with more files, 3.2 million entries in all: an entry that is there takes 9.5 µs with 12 files and 10.0 µs with 32, one that is not there 0.5 and 1.3 µs, the first entry of a range 137 and 358 µs. At the tip there are about ten on average.
+
+A merge makes the index of its file with the right size at once. It grew by copies before, and on macOS the memory of those stayed with the process as freed pages.
+
+What else a commit does was looked at for work that grows with the store. `HeightLog` appends to its last segment and to the index of the heights, and the cache of the chain removes one height for each that it gets. The database writes the pages on the way to the changed rows, so it grows with the depth of its tree only; with 6.3 GB at the tip a whole commit takes the 20 ms above. What does grow with the chain is a start: it reads all of `history` for the timestamps, 40 to 60 s with a cold cache.
+
+| Test | Change |
+|---|---|
+| `zenon-store` `write_once::merge_test`, 15 tests | New: commits, crashes, failures, stops and the limit with a merge under way that is held, random ones against a plain map, and the plans above with the real functions |
+| `batch_committer::tests::a_merge_holds_nobody_up` | New: import, drain, rollback and stop of the whole store with a merge that is held |
+| `zenon-node` `tests/pillar_tests.rs` `a_merge_in_the_store_costs_no_slot` | New: the momentum is made, stored and sent in its slot, another node imports it, also in the place of one that is being merged, and stops |
+| `zenon-node` `zenon::zenon::tests::a_stop_ends_the_merges_of_the_store_first` | New |
+| `write_once::tests::a_batch_does_not_rewrite_a_large_run_each_time`, `write_amplification` (40.6) | Gone. `merge_test::at_the_tip_no_commit_waits` and `a_sync_does_not_write_its_entries_too_often` check the same, with merges that take time |
+| `write_once::tests::b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp`, `batch_committer::tests::b1_versioned_store_600_single_flushes_enforces_max_runs_cap` | At most 12 files, as before; the constant for that is `WRITE_ONCE_USUAL_RUNS` now |
+| `write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end` | Fills the store with 32 files, which is the limit now |
+| `tests/offline.rs` `a_compacted_store_is_smaller_and_says_the_same` | 2,300 momentums instead of 2,000, and the store merges nothing beside: otherwise it had done already what the test wants to see |
+
+Mutations: 21 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.
