@@ -108,6 +108,15 @@
     "test": "momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes"
   },
   {
+    "name": "pool_reorg_ends_on_a_chain_halted_meanwhile",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if self.fence.halted().is_some() {\n            return;\n        }\n        let Some(window)",
+    "replace": "        let Some(window)",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::reorg_tests::a_halt_that_comes_as_the_reorg_ends_keeps_the_pool"
+  },
+  {
     "name": "bridge_import_on_a_halted_chain_fails_for_something_else",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
     "find": "            (Some(err), Err(halted)) if !err.is_unimplemented_spork() => Some(halted.into()),\n",

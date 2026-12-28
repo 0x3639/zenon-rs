@@ -2066,6 +2066,10 @@ impl AccountPool {
             return;
         }
         let mut state = self.ap_mu.lock();
+        // Asked again: a failed write halts the chain without the insert lock.
+        if self.fence.halted().is_some() {
+            return;
+        }
         let Some(window) = state.window.take() else {
             return;
         };

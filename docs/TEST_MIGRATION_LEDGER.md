@@ -2468,3 +2468,7 @@ There are two messages now: "the chain could not be stored, can't continue" and 
 | `zenon-node` `tests/protocol_mock_tests.rs`, `tests/v1_execution/mod.rs`, `rpc::api::publish_tests`, `zenon-protocol` `tests/bend_sync_reorg.rs` | Their handlers hear the chain, too |
 
 Mutations: `failed_write.json` is new. Seven entries of `p6.json`, one of `p8.json` and three of `pillar.json` describe the same mistakes in the new code; where a call of the bridge or the broadcaster is gone, they take that of the chain away.
+
+### 30.2 A Halt While A Reorg Ends
+
+`AccountPool::end_reorg_window` looks whether the chain is halted, and then waits for the pool. A failed write can halt the chain in between, since a drain has no insert lock. The pool then went back to its blocks as if the reorg had ended well. It looks again now. New: `zenon-chain` `account_pool::reorg_tests::a_halt_that_comes_as_the_reorg_ends_keeps_the_pool`, with a mutation in `failed_write.json`.
