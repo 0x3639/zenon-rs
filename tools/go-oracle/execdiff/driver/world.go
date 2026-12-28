@@ -139,6 +139,8 @@ type Stats struct {
 
 	Foreign map[string]int `json:"foreign,omitempty"` // forgery -> momentums of the chain that have it
 
+	Rivals map[string]int `json:"rivals,omitempty"` // competing user blocks: kind|verdict of both nodes -> n
+
 	Extra map[string]string `json:"extra,omitempty"`
 }
 
@@ -197,6 +199,7 @@ type World struct {
 	deadlines bool
 	isProd    map[types.Address]bool
 	forger    *forger
+	rivals    *rivals
 }
 
 // Divergence is returned when the two nodes disagree.
@@ -346,6 +349,9 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 	if a == nil {
 		panic("unknown sender " + from.String())
 	}
+	if w.rivals.isApart(from) {
+		return false // the nodes do not have the same last block of it
+	}
 	gossip := w.gossip && !w.isProd[from] // the producing worker sends its own blocks from producer accounts
 	// It is not always the last one that was sent: the pool may have dropped that, for example at a spork.
 	last, err := w.lastBlocks(gossip, from)
@@ -354,15 +360,10 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 		return false
 	}
 	w.sign(a.kp, last[0].HashHeight, b)
-	err = w.offer(b, label, gossip, fromRPC)
-	if gossip && err != nil && w.fail == nil {
-		// A pool takes a block once, so the rule for peers can only be compared on what the other refuses.
-		w.st.PeerOffers++
-		w.wantLate = w.wantLate || w.late && strings.Contains(err.Error(), pow.ErrBlockPriceTooSmall.Error())
-		if err = w.offer(b, label, gossip, fromPeer); err == nil && w.fail == nil {
-			w.st.PeerOnly++
-		}
+	if gossip {
+		w.rivals.keep(b)
 	}
+	err = w.admit(b, label, gossip)
 	w.unchecked = false
 	if w.fail == nil && err != nil && strings.Contains(err.Error(), vmerr.ErrABPreviousMissing.Error()) {
 		// All later blocks of the account would be refused, too.
@@ -389,7 +390,23 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 	w.sendOf[b.Hash] = b
 	w.st.UserBlocks++
 	w.notePoW(b)
+	w.maybeCompete(a.kp)
 	return true
+}
+
+// admit offers a signed block as from RPC and, if that is refused, as from a peer. With gossip both nodes
+// get it.
+func (w *World) admit(b *nom.AccountBlock, label string, gossip bool) error {
+	err := w.offer(b, label, gossip, fromRPC)
+	if gossip && err != nil && w.fail == nil {
+		// A pool takes a block once, so the rule for peers can only be compared on what the other refuses.
+		w.st.PeerOffers++
+		w.wantLate = w.wantLate || w.late && strings.Contains(err.Error(), pow.ErrBlockPriceTooSmall.Error())
+		if err = w.offer(b, label, gossip, fromPeer); err == nil && w.fail == nil {
+			w.st.PeerOnly++
+		}
+	}
+	return err
 }
 
 // offer gives a signed block to the producer and returns its verdict. With compare the other node gets
@@ -443,7 +460,7 @@ func (w *World) comparePools() error {
 	}
 	var addrs []types.Address
 	for addr := range w.accts {
-		if !w.isProd[addr] {
+		if !w.isProd[addr] && !w.rivals.isApart(addr) {
 			addrs = append(addrs, addr)
 		}
 	}
@@ -553,6 +570,9 @@ func (w *World) step(slots uint64) error {
 	}
 	w.now, w.height, w.last, w.before = t, dm.Momentum.Height, dm.Momentum, w.last
 	w.st.Momentums++
+	if w.rivals != nil {
+		w.decided()
+	}
 	if err := w.comparePools(); err != nil {
 		return err
 	}

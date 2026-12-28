@@ -127,6 +127,11 @@ def standard():
     ):
         name = "rollback-foreign-" + re.search(r"-seed (\d+)", mode)[1]
         yield name, f"-mode {mode} -foreign {kinds} -sporks {sporks} -rollbacks {back}"
+    # Competing blocks of one height.
+    for i in range(12):
+        sporks = (PRE, ALL, f"{PRE},D40,R50,E60", "D2")[i // 2 % 4]
+        flags = f"-mode random -n 100 -seed {7200 + i} -producer {PRODUCERS[i % 2]} -sporks {sporks}"
+        yield f"rivals-{7200 + i}-{PRODUCERS[i % 2]}", f"{flags} -gossip -rivals 40" + " -pow 20" * (i >= 8)
 
 
 def known():

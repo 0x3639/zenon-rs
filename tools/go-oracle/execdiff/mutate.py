@@ -171,6 +171,17 @@ MUTANTS = [
     ),
 ]
 
+# Changes that only one kind of chain of batch.py notices: it has the chain instead of the sporks.
+POOL = "../chain/account_pool.go"
+OWN_CHAIN = [
+    (
+        "rival-with-larger-hash", POOL,
+        "if bytes.Compare(incoming.Hash[:], existing.Hash[:]) < 0 {",
+        "if bytes.Compare(incoming.Hash[:], existing.Hash[:]) > 0 {",
+        "rivals-7200-go",
+    ),
+]
+
 CHAINS = [
     "-mode boundary -producer go",
     "-mode boundary -producer rust",
@@ -194,6 +205,7 @@ LIST_BLOCKS = """        for address in addresses {
 """
 KEEP_CONFIRMED = "if let Err(err) = self.rebuild_locked(&mut state, detailed) {"
 SCREEN = "prices.check(&cheapest, PriceGrace::ParentMomentum)"
+SMALLER_HASH = " && a.hash.bytes() >= b.hash.bytes()"
 RUST_MUTANTS = [
     ("rust-pool-keeps-all", {KEEP_STALE: "", KEEP_EXPIRED: ""}, "random-pow-9022-go", 3),
     ("rust-pool-keeps-stale", {KEEP_STALE: ""}, "pool-go", 3),
@@ -201,6 +213,7 @@ RUST_MUTANTS = [
     ("rust-pool-keeps-confirmed", {KEEP_CONFIRMED: "if let Err(err) = Ok::<(), ChainError>(()) {"}, "random-few-blocks-go", 3),
     ("rust-pool-has-one-account", {"accounts >= self.params.max_uncommitted_accounts": "accounts >= 1"}, "random-few-blocks-go", 3),
     ("rust-pool-screens-peers-by-the-last-price", {SCREEN: SCREEN.replace("ParentMomentum", "Strict")}, "pow-gossip-go", 3),
+    ("rust-pool-keeps-the-first-rival", {SMALLER_HASH: ""}, "rivals-7200-go", 3),
     ("rust-pool-panics", {LIST_BLOCKS: '        blocks.push(panic!("{} accounts", addresses.len()));\n'}, "scenario-none-rust", 2),
 ]
 
@@ -225,12 +238,14 @@ def build(chains, name, file, text, replacement):
 
 def check(chains, mutant):
     name, file, text, replacement, sporks = mutant
+    own = dict(standard()).get(sporks)
+    runs = [own] if own else [f"{chain} -sporks {sporks}" for chain in CHAINS]
     binary, error = build(chains, name, file, text, replacement)
     if binary is None:
         return name, "ERROR", error
-    for chain in CHAINS:
+    for chain in runs:
         code, out, err = chains.run(
-            [HERE / "run.sh", f"mutant-{name}", *chain.split(), "-sporks", sporks],
+            [HERE / "run.sh", f"mutant-{name}", *chain.split()],
             env=dict(os.environ, EXECDIFF_BIN=str(binary)),
         )
         if code == 3:
@@ -288,7 +303,7 @@ def check_rust(chains, mutant, built):
 
 def main():
     selected, rust = (
-        [m for m in mutants if len(sys.argv) < 2 or m[0] in sys.argv[1:]] for mutants in (MUTANTS, RUST_MUTANTS)
+        [m for m in mutants if len(sys.argv) < 2 or m[0] in sys.argv[1:]] for mutants in (MUTANTS + OWN_CHAIN, RUST_MUTANTS)
     )
     jobs = int(os.environ.get("JOBS", "4"))
     bad = 0

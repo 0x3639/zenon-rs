@@ -19,6 +19,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
 // reference is the go-zenon-v1 commit this driver was compiled with; build.sh sets it.
@@ -125,6 +126,10 @@ func run() int {
 		// For the same reason, but these change the chain.
 		must(w.foreign(rand.New(rand.NewSource(o.seed^0x666f726569676e)), o.foreignKinds))
 	}
+	if o.rivals > 0 {
+		w.rivals = &rivals{rng: rand.New(rand.NewSource(o.seed ^ 0x726976616c)), percent: o.rivals, apart: map[types.Address]apart{}}
+		w.st.Rivals = map[string]int{}
+	}
 	w.prod, w.imp = g, r
 	if o.producer == "rust" {
 		w.prod, w.imp = r, g
@@ -175,6 +180,9 @@ func run() int {
 		if w.fail != nil { // found while sending the last blocks
 			return w.fail
 		}
+		if err := w.settleRivals(); err != nil {
+			return err
+		}
 		if err := w.comparePools(); err != nil {
 			return err
 		}
@@ -211,6 +219,9 @@ func run() int {
 	if o.foreign != "" {
 		extent += fmt.Sprintf(" foreign=%d", w.st.foreign())
 	}
+	if w.rivals != nil {
+		extent += fmt.Sprintf(" rivals=%d", w.st.rivals())
+	}
 	if o.rollbacks != "" {
 		extent += fmt.Sprintf(" rollbacks=%d", w.st.Rollbacks)
 	}
@@ -233,6 +244,8 @@ func (w *World) comparedAll() error {
 		return errors.New("the PoW price has risen, but no node took a block that pays the price before it")
 	case w.forger != nil && w.st.Forgeries == 0:
 		return errors.New("-forge offered no momentum to both nodes")
+	case w.rivals != nil && w.st.rivals() == 0:
+		return errors.New("-rivals offered no competing block")
 	case w.st.Foreign != nil && w.st.foreign() == 0:
 		return errors.New("-foreign changed no momentum")
 	case w.powShare > 0 && len(w.st.PoW) == 0:

@@ -14,7 +14,7 @@ import (
 // options are the flags of a run.
 type options struct {
 	mode, profile, producer, sporks, live, dir, rsnode, focus, kcase, forgeKinds, foreign, vector, rollbacks string
-	n, secs, dumpEvery, ops, pow, forge                                                                      int
+	n, secs, dumpEvery, ops, pow, forge, rivals                                                              int
 	seed                                                                                                     int64
 	forgeEnd                                                                                                 uint64
 	verbose, gossip, keep                                                                                    bool
@@ -136,6 +136,12 @@ func (o *options) rules() map[string]flagRule {
 		"dump-every": {random, func() error { return atLeast(0, o.dumpEvery) }},
 		"ops":        {random, func() error { return atLeast(0, o.ops) }},
 		"pow":        {random, func() error { return percentage(o.pow) }},
+		"rivals": {random, func() error {
+			if !o.gossip {
+				return errors.New("needs -gossip")
+			}
+			return percentage(o.rivals)
+		}},
 		"focus": {random, func() error {
 			if focusSets[o.focus] == "" {
 				return errors.New("no such focus")
@@ -215,6 +221,7 @@ func parseFlags() (*options, error) {
 	flag.StringVar(&o.focus, "focus", "", "bridge|rewards|govern: weights for a few contracts (random mode)")
 	flag.StringVar(&o.kcase, "case", "", "known mode: which recorded difference to reproduce")
 	flag.IntVar(&o.pow, "pow", 0, "percent of the random user blocks that pay with PoW or PoW and fused plasma")
+	flag.IntVar(&o.rivals, "rivals", 0, "percent of the random user blocks that get a competing block of the same height, or one that was offered before (with -gossip)")
 	flag.IntVar(&o.forge, "forge", 0, "percent of the momentums that are also offered in altered copies (Go producer)")
 	flag.Uint64Var(&o.forgeEnd, "forge-end", 0, "height from which a forgery that Go accepts is offered to Rust and ends the run (default: random in the second half of a random or empty chain, never in a script)")
 	flag.StringVar(&o.forgeKinds, "forge-kinds", "", "regular expression: only these forgeries (default all but unhashed-* and stale-*)")

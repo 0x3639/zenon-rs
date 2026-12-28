@@ -30,6 +30,7 @@ DRIVER = os.environ.get("EXECDIFF_BIN", str(WORK / "bin/execdiff-hook"))
 NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
 SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 RISES = "-mode random -n 30 -seed 33 -sporks A2,B2,H2,P2,D2,E2 -pow 100 -gossip"  # the PoW price rises
+RIVALS = "-mode random -n 20 -seed 3 -sporks A2,B2,H2,P2 -gossip -rivals 50"
 NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
@@ -124,6 +125,13 @@ CASES = [
     # Without -gossip, too, an account goes on after the spork at height 10 has dropped its waiting block.
     ("send-after-dropped-block", "-mode random -n 30 -ops 150 -seed 3 -sporks A2,B2,H2,P2,D2,E10,R17,L25", NO_FAULT, *AGREE),
     ("send-after-lost-block", f"{SHORT} -producer rust", "last_block 1 other-height", BROKEN, r"^HARNESS ERROR block 3 of \w+ does not follow the last one that rust has: .*previous block is missing"),
+    # Competing blocks: the verdict on one, and which one both have after they got each other's.
+    ("rivals", RIVALS, NO_FAULT, 0, r"^AGREE .* rivals=[1-9]\d*$"),
+    ("rival-refused", RIVALS, "submit 31 refuse", DIVERGED, "for a rival of a waiting block: go says <nil>, rust says refused"),
+    ("rival-accepted", RIVALS, "refused-submit 1 accept", DIVERGED, "for a rival .*: go says .*, rust says <nil>"),
+    ("rival-not-exchanged", RIVALS, "last_block 24 other-hash", DIVERGED, "after the first got block"),
+    ("rivals-without-gossip", f"{SHORT} -rivals 50", NO_FAULT, BROKEN, "-rivals 50: needs -gossip"),
+    ("rivals-of-nobody", f"{SHORT} -gossip -rivals 1 -n 2", NO_FAULT, BROKEN, "-rivals offered no competing block"),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),
