@@ -40,7 +40,7 @@ use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
     momentums_by_height, momentums_by_page, AccountBlock, AccountBlockList, BalanceInfo,
     DetailedMomentum, DetailedMomentumList, LedgerReads, MomentumList,
-    DETAILED_MOMENTUMS_BYTE_BUDGET, DETAILED_MOMENTUMS_ENVELOPE_BYTES,
+    DETAILED_MOMENTUMS_BYTE_BUDGET, DETAILED_MOMENTUMS_ENVELOPE_BYTES, MAX_PAIRED_DEPTH,
 };
 use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
@@ -469,6 +469,26 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
         let start = Instant::now();
         assert!(AccountBlock::unmarshal_json(text.as_bytes()).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn test_account_block_unmarshal_json_paired_blocks_have_a_limit() {
+    let nested = |depth: usize| {
+        let open = r#"{"height":1,"nonce":"0000000000000000","pairedAccountBlock":"#;
+        format!("{}null{}", open.repeat(depth + 1), "}".repeat(depth + 1))
+    };
+    let mut block = AccountBlock::unmarshal_json(nested(MAX_PAIRED_DEPTH).as_bytes()).unwrap();
+    let mut depth = 0;
+    while let Some(paired) = block.paired_account_block {
+        block = *paired;
+        depth += 1;
+    }
+    assert_eq!(depth, MAX_PAIRED_DEPTH);
+
+    for depth in [MAX_PAIRED_DEPTH + 1, 2000] {
+        let err = AccountBlock::unmarshal_json(nested(depth).as_bytes()).unwrap_err();
+        assert_eq!(err, "paired block at depth 17: too many paired blocks");
     }
 }
 

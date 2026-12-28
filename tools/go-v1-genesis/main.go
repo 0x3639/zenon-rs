@@ -8,11 +8,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -364,6 +366,8 @@ func main() {
 	raw, err := genesis.MarshalGenesisJSON(&genesis.GenesisConfig{PillarConfig: &name})
 	must(err)
 
+	marshalErrors := marshalErrors(doc(entries), znn)
+
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
@@ -373,6 +377,7 @@ func main() {
 		"profiles":                profiles,
 		"marshalled":              marshalled,
 		"marshalled_name":         string(raw),
+		"marshal_errors":          marshalErrors,
 		"embedded":                embedded,
 		"variable_documents":      variableDocuments,
 		"shape_documents":         shapeDocuments,
@@ -382,6 +387,43 @@ func main() {
 		"syntax":                  syntax(open),
 		"mutations":               mutate(addr, hash, znn, qsr),
 	}))
+}
+
+// marshalErrors spoils a genesis step by step, from its last entry to its first, and records what
+// MarshalGenesisJSON says after each step: always something about the newest one.
+func marshalErrors(document, znn string) []string {
+	cfg, err := genesis.ParseGenesisJSON([]byte(document))
+	must(err)
+	zts, err := types.ParseZTS(znn)
+	must(err)
+	tooLong, err := common.FromBigInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(77), nil))
+	must(err)
+
+	pillars, tokens, fusions := cfg.PillarConfig, cfg.TokenConfig, cfg.PlasmaConfig
+	swaps, sporks := cfg.SwapConfig, cfg.SporkConfig
+	var texts []string
+	for _, spoil := range []func(){
+		func() { cfg.GenesisBlocks = append(cfg.GenesisBlocks, nil) },
+		func() { cfg.GenesisBlocks[0].BalanceList[zts] = tooLong },
+		func() { swaps.Entries = append(swaps.Entries, nil) },
+		func() { swaps.Entries[0].Qsr = tooLong },
+		func() { swaps.Entries[0].Znn = tooLong },
+		func() { fusions.Fusions = append(fusions.Fusions, nil) },
+		func() { fusions.Fusions[0].Amount = tooLong },
+		func() { tokens.Tokens = append(tokens.Tokens, nil) },
+		func() { tokens.Tokens[0].MaxSupply = tooLong },
+		func() { tokens.Tokens[0].TotalSupply = tooLong },
+		func() { pillars.Pillars = append(pillars.Pillars, nil) },
+		func() { pillars.Pillars[0].Name, pillars.Pillars[0].Amount = "\"\xff", tooLong },
+		func() { pillars.LegacyPillars = append(pillars.LegacyPillars, nil) },
+		func() { pillars.Delegations = append(pillars.Delegations, nil) },
+		func() { sporks.Sporks = append(sporks.Sporks, nil) },
+	} {
+		spoil()
+		_, err := genesis.MarshalGenesisJSON(cfg)
+		texts = append(texts, err.Error())
+	}
+	return texts
 }
 
 func blocks(addr func(byte) string, znn, qsr, znnAmount string) string {

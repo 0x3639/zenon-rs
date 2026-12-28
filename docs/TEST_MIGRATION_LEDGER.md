@@ -2576,3 +2576,50 @@ Mutations: `failed_write.json` is new. Seven entries of `p6.json`, one of `p8.js
 ### 31.3 No Slots On A Halted Chain
 
 A pillar went through its slot and failed at each step. Now the slot ends before the first one, with the cause as the reason. New: `zenon-pillar` `tests::manager_gate_test::a_halted_chain_has_no_slots`, with a mutation in `failed_write.json`. `only_what_is_wrong_with_the_node_is_logged_as_an_error` also asks for the level when the chain is lost during the slot, since a chain that is lost before it no longer gets there. One entry of `pillar.json` has a new anchor.
+
+## 32. go-zenon-v1 Parity: What Was Left Around The Operator Tools (`fix/operator-follow-ups`)
+
+### 32.1 A Test That Took 3 ms For Enough
+
+| Test | Reason |
+|------|--------|
+| `zenon-node` `tests/rpc_v1_parity/framing.rs` `framing::requests_end_where_go_ends_them` | Five of its connections send a byte after a request to `/wait`, which the server must not have read together with it: Go cancels the request then, and so do we (`the end during a request that came with a byte`). The test sent the byte after 3 ms and failed three times in CI, where the server was not that quick. Now it waits until a handler has the request. The recording and what is compared are the same. With a server that begins 50 ms late, these five failed before |
+
+### 32.2 The Clients In The Node
+
+No program of ours uses them outside tests and the fuzzer in `examples`. New tests, failed before:
+
+| Test | What was wrong |
+|------|----------------|
+| `zenon-node` `rpc::transport::client::tests` `no_more_of_a_chunk_is_read_than_is_kept`, `a_line_between_chunks_has_a_limit` | Of an error page 64 KiB are kept, but a chunk was read whole first, of whatever size, and a line between two chunks had no limit |
+| `zenon-node` `rpc::server::tests_parity::test_ended_client_subscriptions_are_forgotten` | An ended subscription was forgotten only when something still came for it, or when the connection ended |
+| `zenon-node` `rpc::api::tests::test_account_block_unmarshal_json_paired_blocks_have_a_limit` | Each paired block reads all that is nested in it once more. An answer of 640 KB with 9,000 of them took 55 s in a debug build. A node nests one, 16 are read now |
+
+### 32.3 A Genesis That Cannot Be Written
+
+`marshal_genesis_json` wrote an amount of 78 digits, which no node reads, and `null` for an empty entry. It has the errors of `genesis.MarshalGenesisJSON` now. `devnet-keygen` makes no such genesis.
+
+| Test | Reason |
+|------|--------|
+| `zenon-genesis` `tests/go_v1_parity.rs` `a_genesis_that_cannot_be_written_has_the_errors_of_go_v1` | New, failed before: 15 errors and their order, against what `tools/go-v1-genesis` has recorded (section `marshal_errors`) |
+
+### 32.4 The Umask Of Whoever Runs The Tests
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/devnet_keygen.rs` `devnets_are_those_of_go_v1` | With another umask than 022 the modes of 20 of the 58 scenarios differed (077). The programs run with 022 now unless a scenario has one of its own, and the directories that the test makes have 0755. `tools/go-v1-devnet-keygen/run.sh` records with 022. No other recorder writes modes down |
+
+### 32.5 A Password With `%40`
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/plasma_setvars.rs` `no_error_has_a_piece_of_a_password` | Two URLs more. An escaped `@` in a name or password that is where it belongs hides nothing else of the URL. It was right before, but no test said so |
+
+### 32.6 `genesishash` Without A Reader
+
+The program ended in a panic (101) if nobody read what it printed, or if an argument was not UTF-8. The first is a signal for `go-zenon-v1`. Here the exit code stays the same, as in `devnet-keygen` and `plasma-setvars`. The second is a path like any other, as in `go-zenon-v1`.
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/cli_smoke.rs` `genesishash_needs_no_reader`, `genesishash_takes_a_path_that_is_not_utf8` | New, failed before |
+| `zenon-app` `src/bin/genesishash.rs` `tests::wrong_arg_count_returns_exit_2` | Gives the arguments without the name of the program, as the function takes them now |

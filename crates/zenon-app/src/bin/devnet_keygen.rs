@@ -181,8 +181,9 @@ fn generate(flags: &ParsedFlags) -> Result<String> {
         .map_err(|err| app_err!("write devnet keyfile: {err}"))?;
 
     let genesis = genesis(&accounts, timestamp, &flags.string("plasma-profile"))?;
-    write_file(&genesis_file, &marshal_genesis_json(&genesis), 0o644)
-        .map_err(|err| app_err!("write genesis.json: {err}"))?;
+    let json =
+        marshal_genesis_json(&genesis).map_err(|err| app_err!("marshal devnet genesis: {err}"))?;
+    write_file(&genesis_file, &json, 0o644).map_err(|err| app_err!("write genesis.json: {err}"))?;
 
     for ((node, dir), config_file) in NODES.iter().zip(&node_dirs).zip(&config_files) {
         go_mkdir_all_0700(Path::new(dir))
