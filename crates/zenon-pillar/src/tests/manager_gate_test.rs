@@ -429,13 +429,16 @@ async fn only_what_is_wrong_with_the_node_is_logged_as_an_error() {
         let what = format!("{start}..{end}, stopped: {stopped}, lost: {lost}");
         assert_eq!(got, Some(level), "{what}");
     }
-    // A step can also fail for another reason in a slot whose time is up.
+    // A step can also fail for another reason in a slot whose time is up, or as the chain is lost.
     let (mgr, event) = pillar_with_a_slot(96, 106, false);
-    let failure = PillarError::SequencedBlockMissing;
-    assert_eq!(
-        mgr.worker_for_test().level_in_slot(&failure, &event),
-        Level::ERROR
-    );
+    let lost = ChainError::Halted("half a rollback".into());
+    for (failure, level) in [
+        (PillarError::SequencedBlockMissing, Level::ERROR),
+        (PillarError::from(lost), Level::INFO),
+    ] {
+        let got = mgr.worker_for_test().level_in_slot(&failure, &event);
+        assert_eq!(got, level, "{failure}");
+    }
 }
 
 /// Nothing is made on a halted chain, which is why the slot ends, and not that it isn't synced.
