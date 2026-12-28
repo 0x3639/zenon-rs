@@ -56,10 +56,28 @@
   {
     "name": "library_forgets_a_cache_that_was_to_go_back",
     "file": "crates/zenon-node/src/node/rollback.rs",
-    "find": "                if height <= planned.target.height {\n",
-    "replace": "                if planned.cache_action == CacheAction::Rebuilt {\n",
+    "find": "                    result.cache_action = CacheAction::Rebuilt;\n                    result.cache_to = cached.height;\n",
+    "replace": "                    if planned.cache_action == CacheAction::Rebuilt {\n                        result.cache_action = CacheAction::Rebuilt;\n                        result.cache_to = cached.height;\n                    }\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "rollback::a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got"
+  },
+  {
+    "name": "library_says_that_a_cache_on_another_chain_was_made_again",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "                    CachePosition::Empty | CachePosition::Behind | CachePosition::Aligned,\n",
+    "replace": "                    CachePosition::Empty | CachePosition::Behind | CachePosition::Unusable,\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::rollback::tests::a_chain_cache_that_has_not_changed_is_not_said_to_be_made_again"
+  },
+  {
+    "name": "library_says_that_a_cache_nobody_can_read_was_made_again",
+    "file": "crates/zenon-node/src/node/rollback.rs",
+    "find": "                )) = chain_cache_position(&pool.frontier_view(), planned.target)\n",
+    "replace": "                )) = chain_cache_position(&pool.frontier_view(), planned.target)\n                    .or(Ok::<_, ChainError>((CachePosition::Empty, HashHeight::ZERO)))\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::rollback::tests::a_chain_cache_that_has_not_changed_is_not_said_to_be_made_again"
   }
 ]

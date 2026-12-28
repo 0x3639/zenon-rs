@@ -633,13 +633,15 @@ fn align_cache(
             if aligned.is_err() {
                 // The next start goes on from what is on disk.
                 let _ = pool.drain();
-                let cache = chain_cache_position(&pool.frontier_view(), planned.target);
-                let height = cache.map_or(0, |(_, cached)| cached.height);
                 // A cache that went back very far is made again, too: it could not follow a
-                // reorg. One that is still above the target has not changed.
-                if height <= planned.target.height {
+                // reorg. One that is still above the target or on another chain has not changed.
+                if let Ok((
+                    CachePosition::Empty | CachePosition::Behind | CachePosition::Aligned,
+                    cached,
+                )) = chain_cache_position(&pool.frontier_view(), planned.target)
+                {
                     result.cache_action = CacheAction::Rebuilt;
-                    result.cache_to = height;
+                    result.cache_to = cached.height;
                 }
             }
             let step = match planned.cache_action {
@@ -669,9 +671,146 @@ fn compact(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use zenon_common::fs_lock::ScratchDir;
+    use zenon_store::{
+        encode_cache_value, HeightLog, HeightLogConfig, KvIter, MemEngine, StateBackend,
+        StateSnapshot, StoreError, WriteBatch,
+    };
 
     use super::*;
+
+    /// A database that writes nothing once it is broken. If `reads_break`, it does not read the
+    /// chain cache then either.
+    struct Breaking {
+        inner: MemEngine,
+        reads_break: bool,
+        broken: Arc<AtomicBool>,
+    }
+
+    struct BreakingSnapshot {
+        inner: Arc<dyn StateSnapshot>,
+        broken: Option<Arc<AtomicBool>>,
+    }
+
+    fn check_disk(broken: &AtomicBool) -> Result<(), StoreError> {
+        match broken.load(Ordering::SeqCst) {
+            true => Err(StoreError::Io(io::Error::other("the disk is broken"))),
+            false => Ok(()),
+        }
+    }
+
+    impl StateBackend for Breaking {
+        fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+            Ok(Arc::new(BreakingSnapshot {
+                inner: self.inner.snapshot()?,
+                broken: self.reads_break.then(|| Arc::clone(&self.broken)),
+            }))
+        }
+
+        fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+            check_disk(&self.broken)?;
+            self.inner.commit_batch(batch)
+        }
+    }
+
+    impl BreakingSnapshot {
+        fn check(&self, table: TableId) -> Result<(), StoreError> {
+            match &self.broken {
+                Some(broken) if table == TableId::ChainCache => check_disk(broken),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl StateSnapshot for BreakingSnapshot {
+        fn tx_id(&self) -> u64 {
+            self.inner.tx_id()
+        }
+
+        fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.check(table)?;
+            self.inner.get(table, key)
+        }
+
+        fn range(&self, table: TableId, start: &[u8], end: &[u8]) -> Result<KvIter, StoreError> {
+            self.check(table)?;
+            self.inner.range(table, start, end)
+        }
+    }
+
+    /// go-zenon-v1 `reconcileCacheAfterRollback` notes a cache that is made again only once it is
+    /// reset.
+    #[test]
+    fn a_chain_cache_that_has_not_changed_is_not_said_to_be_made_again() {
+        let id = |chain: &[u8], height| HashHeight::new(Hash::new(chain), height);
+        let target = id(b"this chain", 100);
+        for (cached, cache_action, reads_break) in [
+            (id(b"another chain", 50), CacheAction::Rebuilt, false),
+            (id(b"another chain", 100), CacheAction::Rebuilt, false),
+            (id(b"another chain", 50), CacheAction::Rebuilt, true),
+            (id(b"this chain", 150), CacheAction::Popped, true),
+        ] {
+            let what = format!("{} {cache_action} {reads_break}", cached.height);
+            let inner = MemEngine::new();
+            let mut row = WriteBatch::new();
+            let value = encode_cache_value(&cached.serialize());
+            row.put(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY.to_vec(), value);
+            inner.commit_batch(row).unwrap();
+
+            let dir = ScratchDir::new("rollback").unwrap();
+            let broken = Arc::new(AtomicBool::new(false));
+            let backend = Arc::new(Breaking {
+                inner,
+                reads_break,
+                broken: Arc::clone(&broken),
+            });
+            let history = HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap();
+            let (history, cfg) = (Arc::new(history), StoreConfig::default());
+            let store = VersionedStore::from_parts_in_dir(backend.clone(), history, None, cfg);
+            let params = Arc::new(ProtocolParams::default());
+            let chain = Chain::with_params(store.unwrap(), String::new(), false, None, params);
+
+            let untouched = RollbackResult {
+                data_path: String::new(),
+                from: target,
+                target,
+                current: target,
+                chunks_completed: 0,
+                dry_run: false,
+                no_op: false,
+                compact_targets: Vec::new(),
+                cache_action: CacheAction::Unchanged,
+                cache_from: cached.height,
+                cache_to: 0,
+                consensus_pruned: false,
+            };
+            let plan = Plan {
+                result: RollbackResult {
+                    cache_action,
+                    cache_to: target.height,
+                    ..untouched.clone()
+                },
+                points: Vec::new(),
+            };
+            let mut result = RollbackResult {
+                cache_from: 0,
+                ..untouched.clone()
+            };
+            broken.store(true, Ordering::SeqCst);
+            let failed = align_cache(&CancellationToken::new(), &chain, &plan, &mut result);
+            let failed = failed.unwrap_err().to_string();
+            assert!(failed.ends_with("the disk is broken"), "{what}: {failed}");
+            assert_eq!(result, untouched, "{what}");
+
+            let row = backend.inner.snapshot().unwrap();
+            let row = row.get(TableId::ChainCache, FRONTIER_IDENTIFIER_KEY);
+            let value = encode_cache_value(&cached.serialize());
+            assert_eq!(row.unwrap(), Some(value), "{what}");
+        }
+    }
 
     /// The other tests are in `tests/v1_execution/rollback.rs`.
     #[test]
