@@ -2,8 +2,8 @@
   {
     "name": "store_says_not_what_ended_it",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "        self.fatal_error.as_deref()\n",
-    "replace": "        None\n",
+    "find": "        self.fatal_error.as_deref().or(half)\n",
+    "replace": "        let _ = half;\n        None\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::a_failed_write_is_the_cause_whatever_fails_next"

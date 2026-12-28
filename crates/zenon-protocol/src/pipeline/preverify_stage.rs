@@ -289,19 +289,17 @@ impl PreverifyPool {
                         let Ok(work) = item else {
                             break;
                         };
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            checks(&work.detailed, &mut vk_cache)
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                checks(&work.detailed, &mut vk_cache)
+                            }));
                         let preverified = match outcome {
                             Ok(c) => with_checks(work.detailed, c),
                             Err(_) => {
-                                // The cache may hold a half-updated entry: start a fresh one.
+                                // The node stops now, as go-zenon-v1 does. Until it has, whoever
+                                // waits for this momentum gets it. The cache may hold a
+                                // half-updated entry: start a fresh one.
                                 vk_cache = VerifyingKeyCache::new(vk_cache_cap);
-                                zenon_common::zwarn!(
-                                    target: zenon_common::logs::targets::PROTOCOL,
-                                    seq = work.seq,
-                                    "Stage-2 pre-verification panicked; Stage 4 re-verifies the momentum"
-                                );
                                 unchecked(work.detailed)
                             }
                         };

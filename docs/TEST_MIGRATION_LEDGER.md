@@ -2866,3 +2866,98 @@ The clock can still go back between that and the start of the slot. That slot co
 | `zenon-pillar` `manager_gate_test::test_should_process_all_gates` | A slot that has not begun is no longer refused |
 
 Mutations: `slots_that_have_not_begun_are_refused` is new in `pillar_slots.json`.
+
+## 39. go-zenon-v1 Parity: A Panic Stops The Node (`fix/stop-on-panic`)
+
+### 39.1 What A Panic Does
+
+In go-zenon-v1 a panic ends the process with exit code 2, unless something recovers it. Here the runtime and every join catch a panic, and only some of them told the node. So it could go on without its importer, its slots or its peers, and look alive.
+
+Now every panic stops the node, unless it is in a place that recovers. The hook of `log_panics` decides, since it sees a panic before anybody can catch it, in every kind of task. The places that recover say so while they run, with a mark on the thread (`zenon_common::panics`: `recover`, `Recover` for a future, `recover_blocking` for work on another thread). A new task needs nothing for it, and can't be forgotten.
+
+- `znnd` records the panic as the reason, halts the node, writes the line of the log with a backtrace, stops as after any other fatal failure, and ends with 2. Without a node, or if the main thread panics, it ends on the spot. So it does once the node has stopped, up to the last flush of the log, whatever exit code it had by then. The commands of `znnd`, `rollback` too, never have a node.
+- `libznn` stops the node. The process of the host goes on, unlike in go-zenon-v1.
+- A failure that came before the panic stays the reason.
+- Several can panic at once. Only the first one has a backtrace, and waits for its line. `Crash` alone decides which one that is, so it is the one that the last words name. In `libznn` each node has a first one.
+- A panic inside the hook ends the process with a signal. Rust gives no way around that.
+
+### 39.2 What Is Recovered
+
+| Here | In go-zenon-v1 |
+|---|---|
+| The VM on an account-block: `run_vm` in the supervisor, for 3, 4 and 7 of the table in `DEAL_WITH_ERR_LEDGER.md` 2.2 | `runSafe` (three places) and `generateChainedSafe` |
+| A method of the RPC, and the threads and caches that work for it | `invokeHandler` |
+| The answer over a WebSocket to a call that failed outside of its method | `ws.go` |
+| A connection over HTTP | `net/http` |
+| The handshakes of noise and multistream, and the two halves of a yamux session | go-libp2p, go-multistream and go-yamux |
+| The functions of `libznn`, and what watches its node | `cmd/libznn/controller.go` |
+
+The loop that reads a WebSocket is recovered in neither. A panic of the check of a momentum before its import (`preverify_stage.rs`) ends the node, as there.
+
+The supervisor also recovered a panic in the check of an account-block, in what is read for it, in its hash and signature, in the check or the application of a momentum, in one that the pillar makes, and in the genesis momentum. That came from go-zenon, and go-zenon-v1 has none of it. A node with such a panic did not import the momentum, and looked alive. These end the node now. For a momentum:
+
+- On top of the chain, nothing of the momentum stays, and the chain is not halted. The node stops.
+- In a reorg the own branch is gone by then. The chain is halted before the insert lock is free, so nobody goes on with it. It tells the node "panic inside momentum reorg window", as `ReorgManager.applyLocked` does. The panic itself came first and stays the reason.
+
+### 39.3 The Stop After It
+
+The stop after a panic has a limit of 30 s, since it may wait for something that has panicked. After that `znnd` ends with 2, and `libznn` lets go of the node. In `libznn` the limit holds after every failure with which the node can't go on. Any other stop has none, as before.
+
+`TaskGroup` hands a panic back instead of raising it again. Raised again, it ended the stop half way: the store was not closed.
+
+A stop writes what is staged, which a crash in go-zenon-v1 does not. These are whole momentums. A change that a panic has cut off leaves the lock of the staged state poisoned, and the store refuses every write then. It counts as a failed write (`fatal_error`, also after a stop). So the next change of the chain halts it, whatever the panic cut off, a momentum, a batch of the consensus or the chain cache.
+
+The last words of `znnd` wait for the line of the panic, for 2 s at most: a node can stop faster than a backtrace is written. One thread says them, and any other one that would end the process waits for that.
+
+### 39.4 What A Stranger Can Reach
+
+Whoever can make a task panic can stop the node now. All code that reads what a stranger sends was read again: P2P of both kinds, discovery, the messages, the transport of the RPC, all decoders below them, and the checks of account-blocks and momentums.
+
+One panic was within reach, on Windows only. A momentum in a gossip message names its own timestamp, which became a `SystemTime` before any check. Windows has none after the year 30828. Such a time is now the last one that the platform has.
+
+In a release build the arithmetic of integers wraps, as in Go. It panics only in a debug build, so an overflow can't stop a released node.
+
+### 39.5 Left As It Was
+
+- The operator tools (`devnet-keygen`, `genesishash`, `plasma-setvars`) run no node and set no hook. After a panic they end with 101, as any program in Rust, not with 2.
+- `Stage4bVerifier::drain_all_ordered` would wait for ever for a worker that has panicked. Only tests make one, no node does.
+
+### 39.6 Tests
+
+| Test | Change |
+|---|---|
+| `zenon-common` `panics::tests::*` (2) | New. The mark, nested and between the polls of a future |
+| `zenon-common` `tests/log_panics.rs` `a_panic_that_nobody_recovers_is_told_first` | New. Each kind of task, recovered or not |
+| `zenon-common` `tests/log_panics.rs` (the other tests on panics) | Pass a handler to `log_panics` |
+| `zenon-common` `logs::tests::the_log_thread_may_panic` | New. The line that explains it is written nevertheless, also if the log thread ends the process itself, in the last flush. The same goes for the last words of another thread while the hook keeps the log thread |
+| `zenon-common` `task::tests::{task_group_preserves_async_panic_across_subsequent_spawns,task_group_preserves_os_thread_panic_across_subsequent_spawns}` | `cancel_and_join_all` and `cancel_and_join_all_blocking` return the panic. They raised it again |
+| `zenon-common` `task::tests::{task_group_cancels_and_joins_async_and_os_threads,held_async_handle_retains_panic_across_sibling_spawn_without_double_raise,held_os_thread_handle_retains_panic_across_sibling_spawn_without_double_raise}` | Look at that result as well |
+| `zenon-common` `time::tests::a_time_out_of_range_is_as_far_away_as_can_be` | New. With the limit of Windows, on every platform |
+| `zenon-store` `batch_committer::tests::a_change_that_panics_half_way_is_never_written` | New, failed before. Everybody who asks hears of it, before the next write, and after the second stop. That a chain is halted by what `fatal_error` says is in `a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on` (31.1) |
+| `zenon-vm` `supervisor::tests::only_a_panic_of_the_vm_is_recovered` | Was `all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert`. A panic of the VM is `VmRunPanic` at three boundaries. One before the VM, or at the other four, ends the process. Each runs under the hook, in a process of its own |
+| `zenon-protocol` `chain_bridge::tests::a_panic_of_a_momentum_goes_through_the_import` | New, failed before. At each question for a producer, on top of the chain and in a reorg |
+| `zenon-node` `protocol_mock_tests::test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic` | Was `..._and_panic_recovery`. The panic of the store in the check of a block goes through the import. It was `VmRunPanic` |
+| `zenon-node` `pillar_tests::{a_contract_that_failed_gets_its_next_turn,an_update_that_fails_does_not_end_the_run}` (22.3, 22.4) | The contract fails because its block is refused. It was a panic while the state is read, which ends the node now. Assertions unchanged |
+| `zenon-protocol` `sidechain_rejection::tests::{validation_failure_classification,c3_anti_poisoning_split_disposition}`, `tests::handler_lifecycle_test::reject_peer_spares_only_what_is_no_fault_of_the_peer` | Without a `VmRunPanic` that is not of an account-block, since there is none any more |
+| `zenon-node` `tests/rpc_v1_parity/panics.rs` `calls_that_panic_do_not_end_the_node` | New. HTTP and WebSocket, single and in a batch, each way to run a method |
+| `zenon-node` `rpc::server::service::tests::a_handler_is_recovered_before_and_after_its_first_await` | New. Without the mark that both transports set around it |
+| `zenon-node` `os_info::tests::a_query_that_panics_does_not_end_the_node` | New |
+| `zenon-p2p` `modern::tests::a_panic_in_a_handshake_or_a_session_ends_the_connection` | New |
+| `zenon-pillar` `manager_gate_test::an_election_that_fails_is_asked_for_again` (38.2) | The line of a panic comes from the hook now, so the manager writes none |
+| `zenon-pillar` `manager_gate_test::the_worker_stops_also_after_a_panic_of_the_scheduler` | New, failed before |
+| `zenon-app` `cli::tests::a_panic_in_a_task_ends_a_running_node_with_2` | New. Seven kinds of tasks |
+| `zenon-app` `cli::tests::a_panic_ends_the_process_with_2_at_any_time` | New. Before there is a node, in the start, in the stop, in a stop that never ends, after it, on the main thread, in the middle of an import, 16 at once, and two of which the second one is written first. The one that the last words name has the backtrace, and no other one |
+| `zenon-app` `cli::tests::a_panic_in_the_last_flush_ends_the_process_with_2` | New, failed before. On the thread of a log, on another one, and on one that the end of the process overtakes, each with an exit code of 0 and of 1 before |
+| `zenon-app` `cli::tests::a_failure_while_the_stop_waits_for_rpc_ends_with_2` | Its client is `while_it_stops` now, for this test and the one above |
+| `zenon-app` `crash::tests::*` (3) | New. The first failure is the reason, the last words wait for the line, and nobody stops a node that is over |
+| `zenon-app` `controller::tests::only_the_stop_after_a_failure_has_a_limit`, `libznn::tests::a_panic_stops_the_node_but_not_its_host` | New. The first panic of each node has a backtrace |
+| `zenon-app` `tests/cli_smoke.rs` `znnd_ends_with_2_when_it_panics` | New. The real program, also without a thread for the log |
+| `zenon-app` `tests/cli_smoke.rs` `signals_end_a_node_like_go_v1` | Unchanged. It failed once on the CI, since `znnd` said after the stop that it had received the signal. It says so first now, as go-zenon-v1 does (`cmd/znnd` `setupSignalHandler`). `znnd_reports_a_signal_after_the_stop` in `p7.json` is new |
+
+Mutations: `stop_on_panic.json` is new, with 63 entries. Three of them let a task of the real program panic. In `failed_write.json`, `p0b.json`, `p1a.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 21 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
+
+No test outside `zenon-store` gets at the lock of the staged state. So in a copy of the repository `put_consensus_batch` was made to panic after half of a batch: the next momentum halts the chain, and the node is told once.
+
+In a copy of the repository, each of the 59 tasks that a node of a small devnet starts was made to panic in turn, in the real program, with the legacy P2P or the new one. Each time it ended with 2 and named that panic, and the next start went on with the chain.
+
+The same goes for a panic in the check of an account-block (one that a peer sends, or one of a momentum), in the check and the application of a momentum, in a momentum that the pillar makes, and in the genesis momentum. With a panic inside the VM the node goes on: it leaves that momentum alone, and quarantines the peer.

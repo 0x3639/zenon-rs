@@ -4,18 +4,16 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::pin::Pin;
+use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use crate::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::panics::{recover, recover_blocking, PanicPayload, Recover};
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{AdmissionLimiter, CallThreads};
@@ -197,14 +195,14 @@ impl Callback {
         let Self::Method(f) = self else {
             return Err(RpcCallError::method_not_found(method));
         };
-        let fut = match catch_unwind(AssertUnwindSafe(|| f(ctx, params))) {
+        let fut = match recover(|| f(ctx, params)) {
             Ok(fut) => fut,
             Err(payload) => {
                 log_handler_panic(method, &*payload);
                 return Err(RpcCallError::default_code("method handler crashed"));
             }
         };
-        match CatchUnwind(fut).await {
+        match Recover(fut).await {
             Ok(res) => res,
             Err(payload) => match payload.downcast::<EncodingPanic>() {
                 // Not of the handler, which has returned.
@@ -226,14 +224,14 @@ impl Callback {
         let Self::Subscription(f) = self else {
             return Err(RpcCallError::method_not_found(method));
         };
-        let fut = match catch_unwind(AssertUnwindSafe(|| f(ctx, args))) {
+        let fut = match recover(|| f(ctx, args)) {
             Ok(fut) => fut,
             Err(payload) => {
                 log_handler_panic(method, &*payload);
                 return Err(RpcCallError::default_code("method handler crashed"));
             }
         };
-        match CatchUnwind(fut).await {
+        match Recover(fut).await {
             Ok(res) => res,
             Err(payload) => {
                 log_handler_panic(method, &*payload);
@@ -244,32 +242,16 @@ impl Callback {
 }
 
 /// What a panic of the encoding of a result unwinds with.
-struct EncodingPanic(Box<dyn Any + Send>);
+struct EncodingPanic(PanicPayload);
 
 /// Encodes the result of a call, unless the call is `unanswered`.
 fn encode_result<R: Serialize>(result: &R, unanswered: bool) -> Result<RawJson, RpcCallError> {
     if unanswered {
         return Ok(RawJson::null());
     }
-    match catch_unwind(AssertUnwindSafe(|| RawJson::from_serialize(result))) {
+    match recover(|| RawJson::from_serialize(result)) {
         Ok(encoded) => Ok(encoded?),
         Err(payload) => resume_unwind(Box::new(EncodingPanic(payload))),
-    }
-}
-
-/// Polls a future, turning a panic inside `poll` into `Err(payload)`.
-pub(crate) struct CatchUnwind<F>(pub F);
-
-impl<F: Future + Unpin> Future for CatchUnwind<F> {
-    type Output = Result<F::Output, Box<dyn Any + Send>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = &mut self.0;
-        match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *inner).poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
-            Err(payload) => Poll::Ready(Err(payload)),
-        }
     }
 }
 
@@ -357,11 +339,9 @@ impl ServiceBuilder {
                     ctx.check_reader()?;
                     encode_result(&result, ctx.unanswered)
                 };
-                match tokio::task::spawn_blocking(run).await {
-                    Ok(res) => res,
-                    Err(join_err) if join_err.is_panic() => resume_unwind(join_err.into_panic()),
-                    Err(join_err) => Err(RpcCallError::default_code(join_err.to_string())),
-                }
+                recover_blocking(run)
+                    .await
+                    .unwrap_or_else(|err| Err(RpcCallError::default_code(err.to_string())))
             })
         });
         self.callbacks
@@ -579,6 +559,11 @@ pub fn format_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::task::Poll;
+
+    use zenon_common::panics::is_recovered;
+
     use super::*;
 
     struct Service;
@@ -588,6 +573,27 @@ mod tests {
             builder.method("read", |_ctx, _params| Ok(1));
             builder.method_publishing("publish", |_ctx, _params| Ok(1));
         }
+    }
+
+    /// Whoever calls it: both transports recover more than the handler (go-zenon-v1 `invokeHandler`).
+    #[tokio::test]
+    async fn a_handler_is_recovered_before_and_after_its_first_await() {
+        let says = |early: bool| RpcCallError::default_code(format!("{early} {}", is_recovered()));
+        let method = Callback::Method(Arc::new(move |_, _| {
+            let early = is_recovered();
+            Box::pin(async move { Err(says(early)) })
+        }));
+        let subscription = Callback::Subscription(Arc::new(move |_, _| {
+            let early = is_recovered();
+            Box::pin(async move { Err(says(early)) })
+        }));
+        let ctx = RpcContext::default();
+        let answer = method.call_method(ctx.clone(), "m", Params::default());
+        assert_eq!(answer.await.unwrap_err().message(), "true true");
+        let args = decode_params(&Params::default(), 0, 0).unwrap();
+        let answer = subscription.call_subscription(ctx, "s", args).await;
+        assert_eq!(answer.err().unwrap().message(), "true true");
+        assert!(!is_recovered());
     }
 
     /// Though there are threads for all of them.

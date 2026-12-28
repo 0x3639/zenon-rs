@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
@@ -4852,7 +4853,7 @@ fn test_insert_chain_nil_descendant_rejected_before_serialization() {
 }
 
 #[test]
-fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recovery() {
+fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic() {
     let z = new_mock_zenon();
     z.hold_inserts_for(Some(PILLAR_CONTRACT));
 
@@ -5011,16 +5012,23 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
         .contains(&VerifierError::MChangesHashInvalid.to_string()));
     assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
 
-    // 3. Storage panic on recv2 cache hit -> recovered as ErrVmRunPanic, unclassified, restores recv1.
+    // 3. Storage panic in the check of recv2, a cache hit: it goes through the import, which ends
+    //    the node (go-zenon-v1 recovers a panic of the VM only). Nothing of the momentum stays.
     guarded.set_panic_account_store_at(Some(exec2.transaction.block.previous()));
     guarded.reset_counts();
-    let (_, err) = bridge.insert_chain(&[Arc::clone(&genuine)]);
+    let import = catch_unwind(AssertUnwindSafe(|| {
+        bridge.insert_chain(&[Arc::clone(&genuine)])
+    }));
     guarded.set_panic_account_store_at(None);
-    let err = err.expect("panic recovered as error");
-    // Go `errors.Is(err, constants.ErrVmRunPanic)`.
-    assert!(err.is_vm_run_panic(), "got {err:?}");
-    assert!(side_chain_rejected(&err).is_none());
+    let panic = import.expect_err("a panic");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"injected storage read failure")
+    );
     assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
+    assert!(z.chain().check_not_halted().is_ok());
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    assert_eq!(store.identifier().unwrap(), genuine.momentum.previous());
     assert!(z
         .chain()
         .get_patch(

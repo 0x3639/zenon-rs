@@ -954,9 +954,8 @@ impl Chain {
 }
 
 /// Halts the chain when a momentum that had begun to change it ends in a panic, also one of a
-/// listener. In go-zenon-v1 that ends the process. Here it ends no more than the task it is in, and
-/// not every task has somebody who asks how it ended. A panic before that is of no consequence for
-/// the chain, and could be the doing of a peer.
+/// listener. In go-zenon-v1 that ends the process. Here the node stops, too, but while it does,
+/// others may still want to change the chain. A panic before that is of no consequence for it.
 struct HaltOnPanic<'a> {
     chain: &'a Chain,
     has_changed: Cell<bool>,

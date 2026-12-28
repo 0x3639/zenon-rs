@@ -35,7 +35,7 @@ use crate::node::rpc_exposure::{compute_rpc_exposure_warnings, RpcExposureWarnin
 use crate::node::rpcstack::HttpServer;
 use crate::rpc::apis::get_public_apis;
 use crate::rpc::server::{Api, CallThreads, DEFAULT_HTTP_TIMEOUTS};
-use crate::zenon::{Zenon, ZenonImpl};
+use crate::zenon::{FatalState, Zenon, ZenonImpl};
 
 /// Name of the exclusive lock file under `<DataDir>`.
 pub const DATA_DIR_LOCK_FILE: &str = ".lock";
@@ -390,6 +390,11 @@ impl Node {
     /// Returns the node's Zenon core (`Node.Zenon`).
     pub fn zenon(&self) -> Result<Arc<dyn Zenon>, NodeError> {
         self.zenon_ref.clone().ok_or(NodeError::NodeStopped)
+    }
+
+    /// Where a failure is recorded after which the node cannot go on. It does not keep the node.
+    pub fn fatal_state(&self) -> Option<Arc<FatalState>> {
+        self.zenon_ref.as_ref().and_then(|z| z.fatal_state())
     }
 
     /// Cancelled by the first failure after which the node cannot go on (`Node.FatalDone`). Whoever

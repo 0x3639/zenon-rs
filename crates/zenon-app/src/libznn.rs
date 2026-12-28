@@ -1,17 +1,18 @@
 //! C-ABI shared library (`libznn`) entry points (go-zenon-v1 `cmd/libznn/exports.go`).
 //!
 //! `unsafe` in this crate is strictly confined to the C FFI boundary in this file:
-//! `#[unsafe(no_mangle)]`, `CStr::from_ptr` (guarded by a null-pointer check), and `catch_unwind`
-//! so Rust panics never unwind across `extern "C"`.
+//! `#[unsafe(no_mangle)]`, `CStr::from_ptr` (guarded by a null-pointer check), and [`recover`] so
+//! Rust panics never unwind across `extern "C"`.
 
 use std::any::Any;
 use std::ffi::{c_char, c_int, CStr};
 use std::io::{self, Write};
 use std::mem;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::catch_unwind;
 use std::sync::{Arc, LazyLock};
 
 use zenon_common::logs;
+use zenon_common::panics::recover;
 
 use crate::controller::Controller;
 
@@ -27,9 +28,9 @@ static LIBZNN: LazyLock<Option<Libznn>> = LazyLock::new(|| {
     let start = || {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         let rt = builder.enable_all().build()?;
-        // Until here a panic is for the hook of the host, which needs no thread.
-        logs::log_panics();
         let controller = Controller::new(io::stdout(), logs::Stderr);
+        // Until here a panic is for the hook of the host, which needs no thread.
+        controller.crash.halt_node();
         io::Result::Ok(Libznn { rt, controller })
     };
     let why = match catch_unwind(start) {
@@ -46,7 +47,7 @@ static LIBZNN: LazyLock<Option<Libznn>> = LazyLock::new(|| {
 fn guarded<T>(name: &str, call: impl FnOnce(&Libznn) -> T) -> Option<T> {
     let answer = || {
         let libznn = LIBZNN.as_ref()?;
-        match catch_unwind(AssertUnwindSafe(|| call(libznn))) {
+        match recover(|| call(libznn)) {
             Ok(answer) => Some(answer),
             Err(panic) => {
                 let reason = panic_text(&*panic);
@@ -58,7 +59,7 @@ fn guarded<T>(name: &str, call: impl FnOnce(&Libznn) -> T) -> Option<T> {
         }
     };
     // What a panic leaves behind may panic itself when it is dropped, so the last one is not.
-    catch_unwind(AssertUnwindSafe(answer)).unwrap_or_else(|panic| {
+    recover(answer).unwrap_or_else(|panic| {
         mem::forget(panic);
         None
     })
@@ -117,9 +118,14 @@ mod tests {
     use std::ffi::CString;
     use std::panic::panic_any;
     use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use zenon_common::fs_lock::ScratchDir;
 
     use super::*;
     use crate::config::config_from_json;
+    use crate::controller::tests::quiet_config;
 
     /// Helper mirroring Go `cmd/libznn/test_helpers.go:runNodeWithConfigString`.
     fn run_node_with_config_str(s: Option<&str>) -> c_int {
@@ -227,6 +233,53 @@ mod tests {
             assert_eq!(said.len(), 1, "{setting}: {stderr}");
             assert!(said[0].starts_with("libznn: start async runtime: "));
             assert!(said[0].contains(why), "{setting}: {stderr}");
+        }
+    }
+
+    /// go-zenon-v1 ends the host with its node.
+    #[test]
+    fn a_panic_stops_the_node_but_not_its_host() {
+        const CONFIG: &str = "ZENON_TEST_LIBZNN_PANIC_CONFIG";
+        let reasons = ["the first node", "the second node"];
+        // The host is this test, started again: the hook belongs to the whole process.
+        if let Ok(config) = env::var(CONFIG) {
+            for reason in reasons {
+                // The next node runs as soon as the last one has stopped.
+                let start = Instant::now();
+                while run_node_with_config_str(Some(&config)) != 0 {
+                    assert!(start.elapsed() < Duration::from_secs(60), "{reason}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(thread::spawn(move || panic!("{reason}")).join().is_err());
+            }
+            return StopNode();
+        }
+        let dir = ScratchDir::new("zenon-app-libznn").unwrap();
+        let config = String::from_utf8(quiet_config(&dir)).unwrap();
+        let name = "libznn::tests::a_panic_stops_the_node_but_not_its_host";
+        let out = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CONFIG, config)
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {stderr}", out.status);
+        let said = stderr.lines().filter(|line| line.starts_with("libznn: "));
+        let said: Vec<&str> = said.collect();
+        assert_eq!(said.len(), 2, "{stderr}");
+        for (said, reason) in said.iter().zip(reasons) {
+            let why = "libznn: fatal runtime node error; stopping node: panic: ";
+            let why = format!("{why}{reason} (at {}:", file!());
+            assert!(said.starts_with(&why), "{stderr}");
+            let line = format!(" level=crit msg=panic thread=\"\" reason=\"{reason}\" ");
+            let line = stderr.lines().find(|said| said.contains(&line));
+            // Each node has a first panic of its own.
+            assert!(
+                line.is_some_and(|line| line.contains(" backtrace=")),
+                "{stderr}"
+            );
         }
     }
 }

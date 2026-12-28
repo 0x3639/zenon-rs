@@ -36,10 +36,10 @@
     "test": "tests::manager_gate_test::a_slot_begins_while_the_worker_is_busy_with_the_last_one"
   },
   {
-    "name": "slots_a_panic_leaves_no_line",
+    "name": "slots_a_panic_of_the_election_ends_the_scheduler",
     "file": "crates/zenon-pillar/src/manager.rs",
-    "find": "                    log_panic_payload(&*panic);\n",
-    "replace": "                    drop(panic);\n",
+    "find": "        asked.await.ok()?.ok().flatten()\n",
+    "replace": "        asked.await.expect(\"no panic\").ok().flatten()\n",
     "package": "zenon-pillar",
     "lib": true,
     "test": "tests::manager_gate_test::an_election_that_fails_is_asked_for_again"
@@ -47,8 +47,8 @@
   {
     "name": "slots_stop_leaves_the_election_behind",
     "file": "crates/zenon-pillar/src/manager.rs",
-    "find": "                scheduler.cancel_and_join_all().await;\n",
-    "replace": "                drop(scheduler);\n",
+    "find": "                Some(scheduler) => scheduler.cancel_and_join_all().await,\n",
+    "replace": "                Some(scheduler) => {\n                    drop(scheduler);\n                    Ok::<(), zenon_common::panics::PanicPayload>(())\n                }\n",
     "package": "zenon-pillar",
     "lib": true,
     "test": "tests::manager_gate_test::stop_waits_for_the_election_that_is_being_resolved"

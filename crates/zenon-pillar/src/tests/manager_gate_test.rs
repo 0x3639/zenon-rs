@@ -481,8 +481,8 @@ async fn a_slot_begins_while_the_worker_is_busy_with_the_last_one() {
 }
 
 /// An election that can't be resolved is asked for again, without a word: before the genesis time,
-/// without a momentum before its proof time, and after a failed read. One that panics is logged,
-/// and does not end the scheduler either.
+/// without a momentum before its proof time, and after a failed read. So is one that panics: it is
+/// up to the hook to log that and to stop the node.
 #[test]
 fn an_election_that_fails_is_asked_for_again() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -512,11 +512,32 @@ fn an_election_that_fails_is_asked_for_again() {
             let started = lines.0.lock().len();
             assert_eq!(pillar.asked_and_begun().await, (4, 0));
             logger.flush();
-            assert_eq!(lines.0.lock()[started..], [(Level::ERROR, "panic".into())]);
+            assert_eq!(lines.0.lock()[started..], []);
             assert_eq!(pillar.asked_and_begun().await, (5, 1));
             pillar.mgr.stop().await.expect("stop");
         });
     });
+}
+
+/// A panic of the scheduler itself does not keep the stop from going on to the worker.
+#[tokio::test(start_paused = true)]
+async fn the_worker_stops_also_after_a_panic_of_the_scheduler() {
+    let kp = KeyPair::from_seed([0x55; 32]);
+    let producer = kp.address;
+    let consensus = StubConsensus::with_slots(move |start_time| {
+        Ok(Some(ProducerEvent {
+            start_time,
+            // No clock gets there.
+            end_time: unix_secs_to_system_time(i64::MAX),
+            producer,
+            name: String::new(),
+        }))
+    });
+    let pillar = Scheduled::on(consensus, Arc::default(), true, kp);
+    assert_eq!(pillar.asked_and_begun().await, (1, 1));
+    let err = pillar.mgr.stop().await.unwrap_err().to_string();
+    assert!(err.starts_with("the slot scheduler panicked: "), "{err}");
+    assert!(pillar.mgr.worker_for_test().should_stop());
 }
 
 /// The levels and messages of lines.

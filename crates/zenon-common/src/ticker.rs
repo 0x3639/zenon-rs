@@ -5,6 +5,7 @@
 use std::time::{Duration, SystemTime};
 
 use crate::define_error;
+use crate::time::farthest;
 
 define_error! {
     /// Error returned by [`Ticker::tick_multiplier`].
@@ -72,35 +73,14 @@ impl FixedTicker {
     }
 }
 
-/// Saturating addition onto `SystemTime` that never panics when `offset` exceeds platform
-/// `SystemTime` range (e.g., `i64::MAX` seconds on Unix / macOS).
-fn saturating_add_system_time(base: SystemTime, offset: Duration) -> SystemTime {
-    if let Some(t) = base.checked_add(offset) {
-        return t;
-    }
-    // Binary-search the largest representable duration addable to `base` (at most 64 steps).
-    let mut lo: u64 = 0;
-    let mut hi: u64 = offset.as_secs();
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if base.checked_add(Duration::from_secs(mid)).is_some() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    base.checked_add(Duration::from_secs(lo)).unwrap_or(base)
-}
-
 impl Ticker for FixedTicker {
     fn to_time(&self, tick: u64) -> (SystemTime, SystemTime) {
         let s_offset = Duration::from_secs(self.interval_secs.saturating_mul(tick));
         let e_offset =
             Duration::from_secs(self.interval_secs.saturating_mul(tick.saturating_add(1)));
-        (
-            saturating_add_system_time(self.start_time, s_offset),
-            saturating_add_system_time(self.start_time, e_offset),
-        )
+        let start = self.start_time;
+        let after = |offset| farthest(start, offset, |d| start.checked_add(d));
+        (after(s_offset), after(e_offset))
     }
 
     fn to_tick(&self, tm: SystemTime) -> u64 {

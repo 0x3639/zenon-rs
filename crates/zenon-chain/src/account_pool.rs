@@ -2814,7 +2814,7 @@ impl AccountPool {
 }
 
 /// Halts the chain when dropped by a panic: neither the chain nor the pool is known to be whole
-/// then. It also tells the node. The panic doesn't: it ends no more than the task it is in.
+/// then, and others may still want to change them while the node stops.
 struct HaltOnPanic<'a>(&'a AccountPool);
 
 impl Drop for HaltOnPanic<'_> {

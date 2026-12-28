@@ -30,10 +30,10 @@ define_error! {
     /// 1. [`ExecError::Revert`] — deterministic contract/validation rejection -> rolls back
     ///    `FlatOverlay` to `saved_cp` and emits status-2 `ContractReceive` / refund.
     /// 2. [`ExecError::VmRunPanic`] — deterministic VM abort (ABI/key decode error in a contract,
-    ///    `SubBalance` underflow, unexpected numeric overflow, `ChainTicker` overflow, or
-    ///    defense-in-depth panic caught at the 7 `Supervisor` boundaries) -> discards the whole
-    ///    `FlatOverlay`, produces NO block, and is never remembered in `rejected_candidates`. The
-    ///    peer that delivered a user block which causes it is quarantined.
+    ///    `SubBalance` underflow, unexpected numeric overflow, `ChainTicker` overflow, or a panic
+    ///    that the `Supervisor` recovers) -> discards the whole `FlatOverlay`, produces NO block,
+    ///    and is never remembered in `rejected_candidates`. The peer that delivered a user block
+    ///    which causes it is quarantined.
     /// 3. [`ExecError::FatalStore`] — **ONLY** [`StoreError::Io`] or [`StoreError::Corrupt`]
     ///    (never peer-triggerable; aborts batch immediately). Intentionally has no `From<StoreError>`
     ///    impl so callers must classify via [`ExecError::from_dwe_store`] / [`ExecError::from_dwe_kv`].

@@ -23,7 +23,8 @@
 //!    - Any other verdict quarantines the peer, and is remembered only if the hash of the momentum
 //!      alone decides it (go-zenon-v1 `shouldBlacklistMomentumHash`): a wrong producer is not.
 //! 4. **`VmRunPanic`**: never remembered. One of an account-block a user signed is an
-//!    [`ProtocolError::UncommittedBody`], any other the fault of this node.
+//!    [`ProtocolError::UncommittedBody`], one of a contract receive the fault of this node. Any
+//!    other panic ends the node.
 //! 5. **`ImportDeferred`**: commits verified prefix `0..i` and emits [`PipelineControl::DeferSync`]
 //!    without EVER calling `sleep_until` on the Stage 4 OS thread.
 
