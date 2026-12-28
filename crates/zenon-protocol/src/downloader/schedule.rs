@@ -280,18 +280,20 @@ impl Downloader {
     /// What the importer needs soon is late already when a peer that is not slow would have
     /// answered. When every peer is slow, asking twice makes it worse, so no more than one request
     /// in [`SECOND_REQUEST_SHARE`] is a second one. Nothing is offered that no other peer could
-    /// take: the peer that has it would be left out for nothing.
+    /// take: the peer that has it would be left out for nothing. An origin that has not proved
+    /// itself is the only one to be asked, and gets no request twice.
     pub(super) fn expire_block_requests(&self, state: &mut State, now: Instant) {
         let late_after = state.late_after();
         let slow = state.slow_above().min(late_after);
         let Some(session) = state.session.as_mut() else {
             return;
         };
+        let verified = session.origin_verified;
         let window = &mut session.window;
         let peers = &state.peers;
         let another = |slow: &Arc<str>, height| {
             let mut others = peers.iter().filter(|(id, _)| *id != slow);
-            others.any(|(id, rec)| self.is_healthy(id, rec, height, now))
+            verified && others.any(|(id, rec)| self.is_healthy(id, rec, height, now))
         };
         let soon = window
             .order

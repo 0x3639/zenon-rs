@@ -23,11 +23,18 @@ const PEERS: [&str; 16] = [
     "origin", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
 ];
 
+/// Looks for late requests, with an origin that has proved itself.
 #[track_caller]
 fn expire(f: &Fixture) {
+    expire_with(f, true);
+}
+
+#[track_caller]
+fn expire_with(f: &Fixture, verified: bool) {
     {
         let downloader = &f.sim.downloader;
         let mut state = downloader.state.lock();
+        state.session.as_mut().expect("session").origin_verified = verified;
         downloader.expire_block_requests(&mut state, f.clock.now());
     }
     f.window(|window| check(window));
@@ -247,6 +254,20 @@ async fn late_request_of_the_origin_goes_to_another_peer() {
         assert_eq!(more.is_empty(), busy, "{more:?}");
         assert!(more.iter().take(1).all(|at| at[0] == 40), "{more:?}");
     }
+}
+
+/// Until the origin has proved itself nobody else is asked, so what it is slow with would go to it
+/// a second time.
+#[tokio::test]
+async fn nothing_is_offered_before_the_origin_has_proved_itself() {
+    let f = all_have_it(4_000, &["origin", "b"]);
+    answer_once(&f, 3_999);
+    f.dispatch("origin", &[0, 1]);
+    f.clock.advance(BLOCK_SOFT_TTL);
+    expire_with(&f, false);
+    assert_eq!(offered(&f), [] as [usize; 0]);
+    expire_with(&f, true);
+    assert_eq!(offered(&f), [0, 1]);
 }
 
 /// An empty reply that comes after the origin was asked as the second peer leaves nothing to be

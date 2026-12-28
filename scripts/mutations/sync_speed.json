@@ -252,6 +252,15 @@
     "test": "downloader::tests::window_test::nothing_is_offered_to_nobody"
   },
   {
+    "name": "downloader_asks_an_unproved_origin_twice",
+    "file": "crates/zenon-protocol/src/downloader/schedule.rs",
+    "find": "            verified && others.any(",
+    "replace": "            (verified || true) && others.any(",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::window_test::nothing_is_offered_before_the_origin_has_proved_itself"
+  },
+  {
     "name": "downloader_second_request_takes_more_along",
     "file": "crates/zenon-protocol/src/downloader/schedule.rs",
     "find": "chunk.truncate(chunk.iter().take_while(alike).count());",
