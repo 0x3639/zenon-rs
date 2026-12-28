@@ -2568,3 +2568,12 @@ No program of ours uses them outside tests and the fuzzer in `examples`. New tes
 | Test | Reason |
 |------|--------|
 | `zenon-app` `tests/plasma_setvars.rs` `no_error_has_a_piece_of_a_password` | Two URLs more. An escaped `@` in a name or password that is where it belongs hides nothing else of the URL. It was right before, but no test said so |
+
+### 32.6 `genesishash` Without A Reader
+
+The program ended in a panic (101) if nobody read what it printed, or if its argument was not UTF-8. The first is a signal for `go-zenon-v1`. Here the exit code stays the same, as in `devnet-keygen` and `plasma-setvars`. The second is an error like in those two; `go-zenon-v1` opens such a file.
+
+| Test | Reason |
+|------|--------|
+| `zenon-app` `tests/cli_smoke.rs` `genesishash_needs_no_reader`, `genesishash_refuses_an_argument_that_is_not_utf8` | New, failed before |
+| `zenon-app` `src/bin/genesishash.rs` `tests::wrong_arg_count_returns_exit_2` | Gives the arguments without the name of the program, as the function takes them now |

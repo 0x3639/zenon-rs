@@ -7,9 +7,10 @@
 //!
 //! Usage: `genesishash <genesis.json>`
 
-use std::env;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
+use zenon_app::goflag::process_args;
 use zenon_genesis::read_genesis_config_from_file;
 
 fn compute_genesis_hash(path: &str) -> Result<String, String> {
@@ -21,30 +22,36 @@ fn compute_genesis_hash(path: &str) -> Result<String, String> {
     Ok(momentum.hash.to_string())
 }
 
-fn run_args<I, S>(args: I) -> ExitCode
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
-    if args.len() != 2 {
-        eprintln!("usage: genesishash <genesis.json>");
+fn run_args(args: &[&str]) -> ExitCode {
+    let &[path] = args else {
+        complain("usage: genesishash <genesis.json>");
         return ExitCode::from(2);
-    }
-    match compute_genesis_hash(&args[1]) {
+    };
+    match compute_genesis_hash(path) {
         Ok(hash) => {
-            println!("{hash}");
+            let _ = writeln!(io::stdout(), "{hash}");
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            complain(&format!("error: {err}"));
             ExitCode::from(1)
         }
     }
 }
 
+/// Whoever closed the output does not want it.
+fn complain(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
 fn main() -> ExitCode {
-    run_args(env::args())
+    match process_args() {
+        Ok(args) => run_args(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        Err(err) => {
+            complain(&format!("error: {err}"));
+            ExitCode::from(1)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -78,7 +85,7 @@ mod tests {
 
     #[test]
     fn wrong_arg_count_returns_exit_2() {
-        assert_eq!(run_args(["genesishash"]), ExitCode::from(2));
-        assert_eq!(run_args(["genesishash", "a", "b"]), ExitCode::from(2));
+        assert_eq!(run_args(&[]), ExitCode::from(2));
+        assert_eq!(run_args(&["a", "b"]), ExitCode::from(2));
     }
 }

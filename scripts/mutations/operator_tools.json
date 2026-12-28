@@ -826,5 +826,23 @@
   "package": "zenon-app",
   "test_target": "plasma_setvars",
   "test": "no_error_has_a_piece_of_a_password"
+ },
+ {
+  "name": "genesishash_panics_without_a_reader",
+  "file": "crates/zenon-app/src/bin/genesishash.rs",
+  "find": "let _ = writeln!(io::stderr(), \"{line}\");",
+  "replace": "eprintln!(\"{line}\");",
+  "package": "zenon-app",
+  "test_target": "cli_smoke",
+  "test": "genesishash_needs_no_reader"
+ },
+ {
+  "name": "genesishash_panics_without_a_reader_of_the_hash",
+  "file": "crates/zenon-app/src/bin/genesishash.rs",
+  "find": "let _ = writeln!(io::stdout(), \"{hash}\");",
+  "replace": "println!(\"{hash}\");",
+  "package": "zenon-app",
+  "test_target": "cli_smoke",
+  "test": "genesishash_needs_no_reader"
  }
 ]

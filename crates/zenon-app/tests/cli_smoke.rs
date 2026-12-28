@@ -855,3 +855,38 @@ fn genesishash_smoke() {
         .expect("failed to execute genesishash with no args");
     assert_eq!(bad_args.status.code(), Some(2));
 }
+
+/// Whoever closed the output does not want it, and gets no panic. Go is killed then.
+#[test]
+fn genesishash_needs_no_reader() {
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
+    let genesis = dir.path().join("genesis.json");
+    fs::write(&genesis, EMBEDDED_GENESIS_JSON).unwrap();
+    let missing = dir.path().join("missing.json");
+    for (args, code) in [(vec![], 2), (vec![&missing], 1), (vec![&genesis], 0)] {
+        let closed = || {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            writer
+        };
+        let status = Command::new(env!("CARGO_BIN_EXE_genesishash"))
+            .args(&args)
+            .stdout(closed())
+            .stderr(closed())
+            .status();
+        assert_eq!(status.unwrap().code(), Some(code), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn genesishash_refuses_an_argument_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(env!("CARGO_BIN_EXE_genesishash"))
+        .arg(std::ffi::OsStr::from_bytes(b"\xff.json"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let error = "error: argument \"\u{fffd}.json\" is not valid UTF-8\n";
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), error);
+}
