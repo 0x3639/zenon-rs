@@ -290,7 +290,7 @@
  {
   "name": "panic_leaves_the_stop_without_a_limit",
   "file": "crates/zenon-app/src/crash.rs",
-  "find": "                thread::sleep(limit);\n                crash.exit();",
+  "find": "                thread::sleep(limit);\n                crash.end_if_panicked();",
   "replace": "                thread::sleep(limit);\n                drop(crash);",
   "package": "zenon-app",
   "lib": true,
@@ -306,13 +306,58 @@
   "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
  },
  {
-  "name": "panic_after_the_stop_is_missed",
+  "name": "panic_is_said_twice",
   "file": "crates/zenon-app/src/cli.rs",
-  "find": "crash.last_words() {",
-  "replace": "crash.last_words().filter(|_| answer.code != 0) {",
+  "find": "    crash.end_if_panicked();\n    // Whoever closed",
+  "replace": "    // Whoever closed",
   "package": "zenon-app",
   "lib": true,
   "test": "cli::tests::a_panic_ends_the_process_with_2_at_any_time"
+ },
+ {
+  "name": "panic_in_the_last_flush_is_missed",
+  "file": "crates/zenon-app/src/cli.rs",
+  "find": "    flush(&answer.stderr);\n    crash.end_if_panicked();\n",
+  "replace": "    flush(&answer.stderr);\n",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_in_the_last_flush_ends_the_process_with_2"
+ },
+ {
+  "name": "panic_waits_for_the_stop_of_a_node_that_is_gone",
+  "file": "crates/zenon-app/src/cli.rs",
+  "find": "let _watching = crash.watch_while(&node);",
+  "replace": "crash.watch(&node);",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_in_the_last_flush_ends_the_process_with_2"
+ },
+ {
+  "name": "panic_is_said_by_two_threads",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "let _ending = self.ending.lock();",
+  "replace": "drop(self.ending.lock());",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "cli::tests::a_panic_in_the_last_flush_ends_the_process_with_2"
+ },
+ {
+  "name": "node_that_is_over_is_not_let_go",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "self.0.seen.lock().is_run = false;",
+  "replace": "let _ = self.0;",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "crash::tests::nobody_stops_a_node_that_is_over"
+ },
+ {
+  "name": "panic_after_the_node_hides_its_failure",
+  "file": "crates/zenon-app/src/crash.rs",
+  "find": "self.0.seen.lock().is_run = false;",
+  "replace": "self.0.seen.lock().node = None;",
+  "package": "zenon-app",
+  "lib": true,
+  "test": "crash::tests::nobody_stops_a_node_that_is_over"
  },
  {
   "name": "panic_leaves_no_time_for_its_line",

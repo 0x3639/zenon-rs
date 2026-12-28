@@ -2875,7 +2875,7 @@ In go-zenon-v1 a panic ends the process with exit code 2, unless something recov
 
 Now every panic stops the node, unless it is in a place that recovers. The hook of `log_panics` decides, since it sees a panic before anybody can catch it, in every kind of task. The places that recover say so while they run, with a mark on the thread (`zenon_common::panics`: `recover`, `Recover` for a future, `recover_blocking` for work on another thread). A new task needs nothing for it, and can't be forgotten.
 
-- `znnd` records the panic as the reason, halts the node, writes the line of the log with a backtrace, stops as after any other fatal failure, and ends with 2. Without a node, or if the main thread panics, it ends on the spot.
+- `znnd` records the panic as the reason, halts the node, writes the line of the log with a backtrace, stops as after any other fatal failure, and ends with 2. Without a node, or if the main thread panics, it ends on the spot. So it does once the node has stopped, up to the last flush of the log, whatever exit code it had by then. The commands of `znnd`, `rollback` too, never have a node.
 - `libznn` stops the node. The process of the host goes on, unlike in go-zenon-v1.
 - A failure that came before the panic stays the reason.
 - Several can panic at once. Only the first one has a backtrace, and waits for its line. `Crash` alone decides which one that is, so it is the one that the last words name. In `libznn` each node has a first one.
@@ -2907,7 +2907,7 @@ The stop after a panic has a limit of 30 s, since it may wait for something that
 
 A stop writes what is staged, which a crash in go-zenon-v1 does not. These are whole momentums. A change that a panic has cut off leaves the lock of the staged state poisoned, and the store refuses every write then.
 
-The last words of `znnd` wait for the line of the panic, for 2 s at most: a node can stop faster than a backtrace is written.
+The last words of `znnd` wait for the line of the panic, for 2 s at most: a node can stop faster than a backtrace is written. One thread says them, and any other one that would end the process waits for that.
 
 ### 39.4 What A Stranger Can Reach
 
@@ -2929,7 +2929,7 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-common` `panics::tests::*` (2) | New. The mark, nested and between the polls of a future |
 | `zenon-common` `tests/log_panics.rs` `a_panic_that_nobody_recovers_is_told_first` | New. Each kind of task, recovered or not |
 | `zenon-common` `tests/log_panics.rs` (the other tests on panics) | Pass a handler to `log_panics` |
-| `zenon-common` `logs::tests::the_log_thread_may_panic` | New. The line that explains it is written nevertheless |
+| `zenon-common` `logs::tests::the_log_thread_may_panic` | New. The line that explains it is written nevertheless, also if the log thread ends the process itself, in the last flush |
 | `zenon-common` `task::tests::{task_group_preserves_async_panic_across_subsequent_spawns,task_group_preserves_os_thread_panic_across_subsequent_spawns}` | `cancel_and_join_all` and `cancel_and_join_all_blocking` return the panic. They raised it again |
 | `zenon-common` `task::tests::{task_group_cancels_and_joins_async_and_os_threads,held_async_handle_retains_panic_across_sibling_spawn_without_double_raise,held_os_thread_handle_retains_panic_across_sibling_spawn_without_double_raise}` | Look at that result as well |
 | `zenon-common` `time::tests::a_time_out_of_range_is_as_far_away_as_can_be` | New. With the limit of Windows, on every platform |
@@ -2947,12 +2947,13 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-pillar` `manager_gate_test::the_worker_stops_also_after_a_panic_of_the_scheduler` | New, failed before |
 | `zenon-app` `cli::tests::a_panic_in_a_task_ends_a_running_node_with_2` | New. Seven kinds of tasks |
 | `zenon-app` `cli::tests::a_panic_ends_the_process_with_2_at_any_time` | New. Before there is a node, in the start, in the stop, in a stop that never ends, after it, on the main thread, in the middle of an import, 16 at once, and two of which the second one is written first. The one that the last words name has the backtrace, and no other one |
+| `zenon-app` `cli::tests::a_panic_in_the_last_flush_ends_the_process_with_2` | New, failed before. On the thread of a log, on another one, and on one that the end of the process overtakes, each with an exit code of 0 and of 1 before |
 | `zenon-app` `cli::tests::a_failure_while_the_stop_waits_for_rpc_ends_with_2` | Its client is `while_it_stops` now, for this test and the one above |
-| `zenon-app` `crash::tests::*` (2) | New. The first failure is the reason, and the last words wait for the line |
+| `zenon-app` `crash::tests::*` (3) | New. The first failure is the reason, the last words wait for the line, and nobody stops a node that is over |
 | `zenon-app` `controller::tests::only_the_stop_after_a_failure_has_a_limit`, `libznn::tests::a_panic_stops_the_node_but_not_its_host` | New. The first panic of each node has a backtrace |
 | `zenon-app` `tests/cli_smoke.rs` `znnd_ends_with_2_when_it_panics` | New. The real program, also without a thread for the log |
 
-Mutations: `stop_on_panic.json` is new, with 53 entries. Three of them let a task of the real program panic. In `p0b.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 17 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
+Mutations: `stop_on_panic.json` is new, with 58 entries. Three of them let a task of the real program panic. In `p0b.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 19 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
 
 In a copy of the repository, each of the 59 tasks that a node of a small devnet starts was made to panic in turn, in the real program, with the legacy P2P or the new one. Each time it ended with 2 and named that panic, and the next start went on with the chain.
 

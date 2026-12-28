@@ -170,18 +170,17 @@ fn answer(args: Result<Vec<String>, String>, limit: Duration) -> u8 {
         Ok(Task::Rollback(request)) => run_rollback(*request).unwrap_or_else(|failed| failed),
         Err(answer) => answer,
     };
-    last(answer, &crash)
+    last(&answer, &crash, logs::flush_logging)
 }
 
-/// Says how it went, and returns the exit code.
-fn last(mut answer: Answer, crash: &Crash) -> u8 {
-    // Also if it came when the node had stopped already.
-    if let Some(last_words) = crash.last_words() {
-        (answer.code, answer.stderr) = (2, last_words);
-    }
+/// Says how it went, and returns the exit code. `flush` writes the last words after the log. A panic
+/// that ends the process counts more, also one that comes as late as in the flush.
+fn last(answer: &Answer, crash: &Crash, flush: impl FnOnce(&str)) -> u8 {
+    crash.end_if_panicked();
     // Whoever closed the output does not want it.
     let _ = io::stdout().write_all(answer.stdout.as_bytes());
-    logs::flush_logging(&answer.stderr);
+    flush(&answer.stderr);
+    crash.end_if_panicked();
     answer.code
 }
 
@@ -226,7 +225,7 @@ fn run_node(flags: &ParsedFlags, crash: &Crash) -> Result<(), Answer> {
             );
         }
         let node = Node::new(config).map_err(|err| failure("error", err))?;
-        crash.watch(&node);
+        let _watching = crash.watch_while(&node);
         run_until(&node, &shutdown).await
     })
 }
@@ -276,7 +275,9 @@ mod tests {
     use tokio::net::TcpStream;
     use zenon_chain::ChainError;
     use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::logs::{ChannelLogger, Level};
     use zenon_common::task::{Task, TaskGroup};
+    use zenon_common::time::RealClock;
     use zenon_common::types::Hash;
 
     use super::*;
@@ -710,7 +711,8 @@ mod tests {
             how => unreachable!("{how}"),
         };
         drop(node);
-        exit(last(ended.err().unwrap_or_default(), &crash).into())
+        let answer = ended.err().unwrap_or_default();
+        exit(last(&answer, &crash, logs::flush_logging).into())
     }
 
     /// The panic came when the stop was over.
@@ -761,6 +763,93 @@ mod tests {
                         "{how} takes as long as it may"
                     );
                 });
+            }
+        });
+    }
+
+    /// Runs a node that has no port to listen on, and ends like `znnd` with the exit code `code`.
+    /// Something panics while the last lines are written.
+    fn crash_in_the_last_flush(how: &str, code: u8) -> ! {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+                Ok(text.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("the log thread");
+            }
+        }
+
+        logs::init_logging("info");
+        let crash = Arc::new(Crash::default());
+        let told = Arc::new(Barrier::new(2));
+        if how == "a slow thread" {
+            let (crash, told) = (Arc::clone(&crash), Arc::clone(&told));
+            logs::log_panics(move |why, write| {
+                let write = |is_first: bool| {
+                    told.wait();
+                    // The flush ends before the thread does anything more.
+                    thread::sleep(Duration::from_millis(500));
+                    write(is_first);
+                };
+                crash.end_for(why, STOP_LIMIT, &write);
+            });
+        } else {
+            crash.end_process(STOP_LIMIT);
+        }
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port().to_string();
+        let args = ["--config", &std::env::var(CONFIG).unwrap(), "--port", &port];
+        let flags = parse_root_flags(args.map(String::from)).unwrap();
+        let mut answer = run_node(&flags, &crash).unwrap_err();
+        assert_eq!(answer.code, 1);
+        if code == 0 {
+            answer = Answer::default();
+        }
+        let flush = |text: &str| {
+            logs::flush_logging(text);
+            match how {
+                "the log thread" => {
+                    ChannelLogger::with_writer(Level::Info, Arc::new(RealClock), Broken).flush()
+                }
+                "another thread" => panic_elsewhere("another thread"),
+                "a slow thread" => {
+                    thread::spawn(|| panic!("a slow thread"));
+                    told.wait();
+                    return;
+                }
+                how => unreachable!("{how}"),
+            }
+            // Nobody is left to stop a node, so the thread that panics ends the process.
+            exit(NOT_AT_ONCE)
+        };
+        exit(last(&answer, &crash, flush).into())
+    }
+
+    /// The panic has not ended the process.
+    const NOT_AT_ONCE: i32 = 98;
+
+    /// `znnd` has stopped its node then, and knows its exit code.
+    #[test]
+    fn a_panic_in_the_last_flush_ends_the_process_with_2() {
+        let name = "a_panic_in_the_last_flush_ends_the_process_with_2";
+        if let Some(how) = crash_of_a_process() {
+            let (how, code) = how.split_once(", ").unwrap();
+            crash_in_the_last_flush(how, code.parse().unwrap());
+        }
+        thread::scope(|all| {
+            for how in ["the log thread", "another thread", "a slow thread"] {
+                for code in 0..=1 {
+                    all.spawn(move || {
+                        let what = format!("{how}, {code}");
+                        let (ended, stderr) = crashing(name, &what, "");
+                        assert_eq!(ended, Some(2), "{what}: {stderr}");
+                        assert_last_words(&what, &stderr, how);
+                        let failed = stderr.lines().any(|line| line.starts_with("error: "));
+                        assert_eq!(failed, code == 1, "{what}: {stderr}");
+                    });
+                }
             }
         });
     }

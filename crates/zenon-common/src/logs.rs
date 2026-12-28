@@ -1284,20 +1284,24 @@ mod tests {
     fn the_log_thread_may_panic() {
         const CHILD: &str = "ZENON_TEST_LOG_THREAD_PANICS";
         // The hook and the logger belong to the whole process, so this is another one.
-        if std::env::var_os(CHILD).is_none() {
+        let Some(when) = std::env::var_os(CHILD) else {
             let name = "logs::tests::the_log_thread_may_panic";
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            let out = child.args(["--exact", name]).env(CHILD, "1").output();
-            let out = out.unwrap();
-            let stderr = String::from_utf8(out.stderr).unwrap();
-            assert_eq!(out.status.code(), Some(2), "{stderr}");
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 3, "{stderr}");
-            assert!(lines[0].contains(" level=crit msg=panic thread=zenon-logger reason=broken "));
-            assert!(lines[1].contains(" level=crit msg=\"written nevertheless\""));
-            assert_eq!(lines[2], "last words");
+            let next: &[&str] = &[" level=crit msg=\"written nevertheless\""];
+            for (when, next) in [("while it runs", next), ("in the last flush", &[])] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                let out = child.args(["--exact", name]).env(CHILD, when).output();
+                let out = out.unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(2), "{when}: {stderr}");
+                let panic = " level=crit msg=panic thread=zenon-logger reason=broken ";
+                let all: Vec<&str> = [&[panic], next, &["last words"]].concat();
+                assert_eq!(stderr.lines().count(), all.len(), "{when}: {stderr}");
+                for (line, part) in stderr.lines().zip(all) {
+                    assert!(line.contains(part), "{when}: {stderr}");
+                }
+            }
             return;
-        }
+        };
         struct Broken;
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -1310,6 +1314,16 @@ mod tests {
         }
         let logger = ChannelLogger::with_writer(Level::INFO, Arc::new(RealClock), Broken);
         assert!(GLOBAL_LOGGER.set(logger).is_ok());
+        if when == "in the last flush" {
+            // The log thread ends the process itself, with all that is left to say.
+            log_panics(|_, write| {
+                write(true);
+                flush_logging("last words\n");
+                std::process::exit(2);
+            });
+            flush_logging("lost with the writer\n");
+            std::process::exit(1);
+        }
         let (tell, told) = mpsc::channel();
         log_panics(move |why, write| {
             write(true);

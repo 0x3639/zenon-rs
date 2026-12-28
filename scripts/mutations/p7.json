@@ -1054,8 +1054,8 @@
   {
     "name": "znnd_ends_without_its_last_log_lines",
     "file": "crates/zenon-app/src/cli.rs",
-    "find": "    logs::flush_logging(&answer.stderr);\n",
-    "replace": "    let _ = logs::Stderr.write_all(answer.stderr.as_bytes());\n",
+    "find": "    last(&answer, &crash, logs::flush_logging)\n",
+    "replace": "    last(&answer, &crash, |text| {\n        let _ = logs::Stderr.write_all(text.as_bytes());\n    })\n",
     "package": "zenon-app",
     "test_target": "cli_smoke",
     "test": "signals_end_a_node_like_go_v1"
@@ -1414,8 +1414,8 @@
   {
     "name": "znnd_answers_past_the_logger",
     "file": "crates/zenon-app/src/cli.rs",
-    "find": "    logs::flush_logging(&answer.stderr);\n",
-    "replace": "    logs::flush_logging(\"\");\n    let _ = io::stderr().write_all(answer.stderr.as_bytes());\n",
+    "find": "    last(&answer, &crash, logs::flush_logging)\n",
+    "replace": "    last(&answer, &crash, |text| {\n        logs::flush_logging(\"\");\n        let _ = io::stderr().write_all(text.as_bytes());\n    })\n",
     "package": "zenon-app",
     "test_target": "cli_smoke",
     "test": "a_stderr_that_nobody_reads_does_not_stop_the_node"
