@@ -2759,25 +2759,56 @@ What the node does otherwise. None of it can be seen from outside:
 
 ## 35. go-zenon-v1 Parity: Go And Rust Nodes In One Network (`test/mixed-devnet-v1`)
 
-`crates/zenon-node/examples/mixed_testnet_fuzzer/` ran against `go-zenon` `175f3056`. Its Go nodes are those of `go-zenon-v1` now (`tools/go-v1-mixed-testnet/build.sh`), and what it compared "well enough" it compares whole. No test of the workspace changed. What the suite checked before and how it does now:
+### 35.1 What The Suite Checked Before, And How It Does Now
+
+`crates/zenon-node/examples/mixed_testnet_fuzzer/` ran against `go-zenon` `175f3056`. Its Go nodes are those of `go-zenon-v1` now (`tools/go-v1-mixed-testnet/build.sh`), and what it compared "well enough" it compares whole. No test of the workspace changed.
 
 | Check before | Now |
 |------|--------|
-| `assert_embedded_state_parity`: ten RPC methods between nodes of the two kinds | `OBSOLETE (replaced by compare.rs)`: all 79 methods, for everything that the chain has seen and with odd parameters, between all nodes that run, byte for byte. A method that is never asked fails the run, and a question whose answers have to differ is asked each time |
+| `assert_embedded_state_parity`: twelve RPC methods between nodes of the two kinds | `OBSOLETE (replaced by compare.rs)`: all 82 methods, for everything that the chain has seen and with odd parameters, between all nodes that run, byte for byte. A method that is never asked fails the run, and a question whose answers have to differ is asked each time |
 | Nothing looked at the state of a node | `state.rs`: every entry of the state, whenever nodes are down |
 | Refusals: both nodes refuse | The same code and the same text |
 | Paging and the batch of 500 calls: a status, a count | The whole answers |
 | Subscriptions: two momentums that both streams had | `events.rs`: every text of all four kinds on all six nodes during phase 3 |
-| Phase 6: one session with several attacks, which mostly ended at the first; both nodes "survive" | `phases_wire.rs`: a session for each of 138 attacks with a node of each kind at the same time, and each message and the end of the session are compared |
+| Phase 6: one session with several attacks, which mostly ended at the first; both nodes "survive" | `phases_wire.rs`: 170 attacks, each in a session of its own with a node of each kind at the same time, and each message, the end of the session and the reason in the log of the node are what go-zenon-v1 does |
 | Phase 7C: production stops with fewer peers than `MinConnectedPeers` | `OBSOLETE (true for go-zenon)`: in `go-zenon-v1` that setting only says how many peers a node looks for. Two nodes go on, and the others catch up |
 | Phase 8: forks of a few momentums, without contract blocks | Forks of at least 12 and 16 momentums, each with contract receives of its own; one node changes chains while it runs, two when they start |
 | Phase 9: two new nodes, over libp2p | Phase 10: six pairs without other peers, over both P2P stacks and after a `znnd rollback` by 120 |
 
-New: phase 9 (the same chain made by six Go, six Rust and three and three pillars with the same keys, over the first `Update()` with rewards; in which slot a pillar begins to produce that is started in its own slot or behind the chain), `slots.rs` (the slots that a pillar of a whole net lost, over the whole run; it has five unit tests of its own, with a chain that lacks one slot, that lacks it during a fork, and that lacks none), 7D (`znnd rollback` on a node of each kind, and what it prints), and nodes that are down or restart while the network switches to libp2p (phase 2).
+New: phase 9 (the same chain made by six Go, six Rust and three and three pillars with the same keys, over the first `Update()` with rewards; in which slot a pillar begins to produce that is started in its own slot or behind the chain), `slots.rs` (the slots that a pillar of a whole net lost, over the whole run), 7D (`znnd rollback` on a node of each kind, and what it prints), and nodes that are down or restart while the network switches to libp2p (phase 2).
 
 What may differ, and how that is checked, is in `docs/MIXED_TESTNET_FUZZING.md`, section 5; the results are in section 7.
 
-`cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the unit tests of the suite. `test.yml` and `znn_builder.yml` do so, since they go through `zenon-node` target by target.
+The first version of these checks (`d2eec969`) could still let a difference pass:
+
+| Check in `d2eec969` | Now |
+|------|--------|
+| A batch that differs was split into its questions, and if none of them differed alone, nothing was said | A finding with both whole answers |
+| Every question that differed was asked up to five times | One try for all that depends on the chain alone (`answers.rs`). The exceptions are in section 5 of the document, and what is asked again is printed |
+| Phase 6 compared the two nodes with each other, not with what the attack is for: a peer to synchronise from never got its momentums asked for, and the momentums had several faults at once | `attacks.rs`: each attack names the messages, the end and the reason that go-zenon-v1 has for it, and a momentum has the fault that it is named for and no other, unless it is one of the five in 35.2 |
+| `stats.*`: values that have to differ (version, commit, free memory, goroutines) were cut out, and nobody looked at them or at the HTTP status | `stats.rs`: read into types, and every value has to be possible or to be that of the program |
+| Slots counted from the first comparison of a phase on, up to two slots before a stop and up to the last momentum | As soon as all six validators know each other and have the same chain, up to one slot before a stop, and also after the last momentum. A kind of pillar that made none is a finding |
+| `--compare-only`, `--compare-state-only` and `--hostile-peer-only` ended with 0 whatever they found | With an error, as a whole run does |
+| No connection to a node, or a dump of no node or without an entry, could count as the same | An error |
+
+`cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the 37 unit tests of the suite. They judge wrong answers, wrong sessions, chains with missing slots and wrong dumps. `test.yml` and `znn_builder.yml` run them, since they go through `zenon-node` target by target.
+
+### 35.2 A Kept Difference: Which Fault Of A Momentum Is Named First
+
+A momentum can have two faults at once: a changes hash that is not that of its blocks, and a producer that does not have the slot. Both nodes refuse it, but for another reason.
+
+- go-zenon-v1 executes the momentum and compares the changes hash (`internal/vm/supervisor/momentum_vm.go:251`), and only then asks who made it (`VerifyMomentumTransaction`, `internal/vm/verifier/momentum.go:592`, with `VerifySeal` in line 641). It says "momentum changes-hash is different than the one computed".
+- Our node looks at the hash, signature and producer before it executes any block (`check_before_execution`, `crates/zenon-protocol/src/chain_bridge.rs:853`). It says "momentum producer is invalid".
+
+Our order stays. A stranger who has no slot can't make our node execute blocks, and nothing of such a momentum gets into the cache of the embedded receives. The set of momentums that a node accepts is the same, since both faults are looked for in both nodes. What follows from the order:
+
+1. The log names another reason.
+2. go-zenon-v1 remembers the hash of such a momentum if it is empty (`shouldBlacklistMomentumHash`, `internal/protocol/reorg.go:362`), and refuses it unseen the next time. Our node looks at it again and refuses it for its producer again. A momentum whose **only** fault is the changes hash is remembered by both, if it is empty, and looked at again by both, if it has blocks.
+3. go-zenon-v1 executes the blocks of a momentum before it knows that nobody may make it, our node does not.
+
+The first momentum of a side chain is no case of this: there go-zenon-v1 asks for the producer before the rollback, too (`prevalidateSideChainLocked`, `internal/protocol/reorg.go:973`).
+
+The suite lets exactly this pair of texts pass, in this direction only, and only for the five attacks that are declared to have both faults (`Wanted::both_faults`): the momentum pushed, pushed after it was refused before, announced, offered as a longer chain, and as the second one of a side chain. Messages and the end of the session have to be the same for them as well. `our_node_may_name_the_other_fault_only_of_a_momentum_with_both` judges both texts in all attacks and in both directions. Each of the two faults alone has attacks of its own, for which both nodes have to give the same reason: another changes hash signed by the pillar that has the slot, empty and with a block, and a right momentum of a pillar that does not have it.
 
 ## 36. go-zenon-v1 Parity: P2P Follow-Ups (`fix/p2p-follow-ups`)
 

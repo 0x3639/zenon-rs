@@ -36,9 +36,11 @@ git clone https://github.com/0x3639/go-zenon-v1.git /tmp/go-zenon-v1
 (cd /tmp/go-zenon-v1 && git checkout 5bc3368fc87ada94394dfddb98320757bac3db65)
 tools/go-v1-mixed-testnet/build.sh /tmp/go-zenon-v1 /tmp/v1
 
-cargo build --release --locked -p zenon-app --bin znnd
+ZENON_GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p zenon-app --bin znnd
 cargo build --release --locked -p zenon-node --example mixed_testnet_fuzzer
 ```
+
+Without `ZENON_GIT_COMMIT` a Rust node has no commit to name in `stats.processInfo`, which is a finding.
 
 `build.sh` copies the checkout and changes nothing in it. It gives `bin/znnd`, `bin/statedump` (writes the state of a stopped node as text; the source is in [`tools/go-v1-mixed-testnet/`](../tools/go-v1-mixed-testnet/)) and `bin/v1-fuzzer`.
 
@@ -63,7 +65,7 @@ cargo build --release --locked -p zenon-node --example mixed_testnet_fuzzer
 | `--compare-state-only` | | Starts nothing: compares the state of the six nodes in `--work-dir`, which must not run |
 | `--hostile-peer-only <text>` | | Starts nothing: the attacks of phase 6 with this text in their name, `""` for all |
 
-A run takes about 80 minutes and needs a machine that does little else: slots are 10 s, and phase 9 runs 18 nodes. It ends with an exit code other than 0 if there is any finding above `INFO`.
+A run takes about 80 minutes and needs a machine that does little else: slots are 10 s, and phase 9 runs 18 nodes. It ends with an exit code other than 0 if there is any finding above `INFO`, and so do the three flags that start nothing.
 
 In the work directory are `report.json`, the log and data directory of every node, `hostile_peer.json` (what the nodes did in each attack), and for every difference a file with both sides: `DIFFERENT_*.json`, `SPLIT_*.json`, `state_*.txt`.
 
@@ -82,22 +84,26 @@ In the work directory are `report.json`, the log and data directory of every nod
 - the account chain, the unreceived and unconfirmed blocks, plasma and required plasma of every account that the chain has seen;
 - every account block and every momentum by its hash;
 - every read-only method of all twelve contracts, for every account, id, name, token and page that the chain gives rise to;
-- every one of the 79 methods with parameters that are missing, too many, of a wrong type or out of range. The suite fails if a method is never asked;
-- `stats.*`, field by field, because those have to differ in the places that name the node.
+- every one of the 82 methods with parameters that are missing, too many, of a wrong type or out of range. The suite fails if a method is never asked;
+- `stats.osInfo`, `stats.processInfo` and `stats.networkInfo` (`stats.rs`): the HTTP status, the names, order and types of all fields, and the values wherever they do not belong to one process.
 
 Each time a question whose answers must differ (`stats.processInfo`) goes the same way, to see that a difference would be noticed.
 
-**When nodes are down** (`state.rs`): height and hash of the last momentum, and every entry of the state behind it. That is what the RPC methods do not show: mailboxes, contract variables, the entries of every index.
+Most questions go out in batches of 48. If the answers to a batch differ, each of its questions is asked alone to find the one that is the reason. If none is, the batch itself is a finding, with both whole answers. What is asked again before it counts is in [section 5](#5-what-may-differ).
+
+**When nodes are down** (`state.rs`): height and hash of the last momentum, and every entry of the state behind it. That is what the RPC methods do not show: mailboxes, contract variables, the entries of every index. Fewer than two nodes, or a state without an entry, is an error.
 
 **Blocks that are refused**: the code and the whole text of both nodes.
 
-**WebSocket** (`events.rs`): the texts of all four kinds of subscriptions on all six nodes while phase 3 runs.
+**WebSocket** (`events.rs`): the texts of all four kinds of subscriptions on all six nodes while phase 3 runs, and the answers to the subscriptions.
 
-**A hostile peer** (`phases_wire.rs`): every message that a node sends in the session, to the byte, and whether it ends the session.
+**A hostile peer** (`phases_wire.rs`): both nodes doing the same is not enough, since they also do the same when an attack never gets to the code that it is made for. So each attack in `attacks.rs` says what `go-zenon-v1` does: every message of the node to the byte, its status with hash and difficulty of the chain, whether it ends the session, and the reason in its log for which it refuses a momentum. After that the peer asks for one more thing, to see whether the node still talks to it. An attack that did not get to its point is a finding. So is a momentum or block that a node tells the peer of and that is not on the chain afterwards.
+
+A wrong momentum has one fault. The suite looks up which pillar has the next slot, in a copy of the chain of `rs1`, and signs with the key of that pillar.
 
 **`znnd rollback`**: what both programs print, and the state that they leave.
 
-**Lost slots** (`slots.rs`): after the run, for every slot of the chain, whose it was and whether it has a momentum. Only the slots of a whole net count: from the time on at which all six validators were seen with the same chain, until one of them is stopped. It also checks that each momentum was made by the pillar whose slot it was. The suite prints how many slots the pillars of each kind made and lost.
+**Lost slots** (`slots.rs`): after the run, for every slot of the chain, whose it was and whether it has a momentum. Only the slots of a whole net count: from the time on at which all six validators know each other and have the same chain, until one of them is stopped. A slot that had begun before, or is not over when the node is stopped, does not count. The slots after the last momentum do, unless the chain was halted by the unknown spork. It also checks that each momentum was made by the pillar whose slot it was. The suite prints how many slots the pillars of each kind made and lost. In a run from phase 1 on, a kind that made none is a finding: then the count says nothing.
 
 ### The phases
 
@@ -108,7 +114,7 @@ Each time a question whose answers must differ (`stats.processInfo`) goes the sa
 | 3 | Every method of all twelve contracts, good calls and refused ones |
 | 4 | 27 blocks that break a rule, 240 broken contract calls, broken JSON, batches and pages at their limits, reads of 1,500 unknown addresses |
 | 5 | 15 times two spends of the same height, one to a node of each kind at the same moment; the same token twice; a burst of large blocks that moves the plasma price |
-| 6 | About 140 sessions of a hostile peer with `go1` and at the same time with `rs1`: wrong statuses, questions at the limits, payloads that are no payloads, wrong momentums pushed, announced and offered as a longer chain, a side chain, raw bytes on the TCP port |
+| 6 | 170 attacks of a hostile peer, each on `go1` and at the same time on `rs1`: wrong statuses, questions at the limits, payloads that are no payloads, wrong momentums pushed, announced and offered as a longer chain, a side chain, raw bytes on the TCP port |
 | 7 | `SIGKILL` of two nodes; a halt of all six and a staggered restart; only `go1` and `rs1` go on; `znnd rollback` by 20 on one node of each kind, which then take the chain again |
 | 8 | Two forks, one of the Go nodes and one of the Rust nodes, each with contract receives that the other does not have. The Rust nodes undo at least 12 momentums, then the Go nodes at least 16. One node changes to the longer chain while it runs, two when they start |
 | 9 | **The same chain three times:** a net of six Go nodes, one of six Rust nodes and one of three and three continue the chain with the same six producer keys and get the same user blocks. Nobody tells them what to make. All three chains have to be the same to the last byte: who produces when, which contract receives a pillar makes, when it calls `Update()`, which rewards are paid, the order of the blocks in a momentum. It goes over height 300, where the contracts are updated for the first time. Before that, two checks of when a pillar begins to produce: one that is started in its own slot makes the momentum of that slot, and pillars that start from genesis next to a node with the whole chain make their slots in the same tick |
@@ -119,16 +125,26 @@ Each time a question whose answers must differ (`stats.processInfo`) goes the sa
 
 | Where | Difference | Checked as |
 |---|---|---|
-| `stats.processInfo` | version and commit | both are there and name the right program |
-| `stats.osInfo` | free memory, goroutines | the fields are there and are numbers |
-| `stats.networkInfo` | the node itself and the order of its peers | the peers are compared as a set |
+| `stats.processInfo` | version and commit | they are those that `znnd version` of the program prints |
+| `stats.osInfo` | free memory, goroutines | numbers above 0, and not more memory is free than there is |
+| `stats.networkInfo` | the node itself and the order of its peers | the peers are compared as a set, in which nobody is twice, together with the node itself |
+| `ledger.subscribe` | each node invents its own ids | the form: `0x` and up to 32 hex digits without a leading zero. The id is the same in the answer and in all texts of the stream |
+| Answers that depend on the account pool: `ledger.getUnconfirmedBlocksByAddress`, `getFrontierAccountBlock`, `getAccountBlocksByHeight`, `getAccountBlocksByPage`, `getAccountInfoByAddress`, `getUnreceivedBlocksByAddress`, and `embedded.*` | gossip takes a moment to bring a block to all nodes | asked again at the next momentum only if the nodes did not all have the same waiting blocks, before and after the question. After five momentums it is a finding |
+| `stats.syncInfo` | a node learns the height of a peer with the next message of that peer | asked again at the next momentum, up to five times |
+| All other questions | | **one try.** Again only if a momentum came while they were asked, also for a raw request and for a block that both nodes refuse |
 | `znnd rollback` | the line `consensus:` can say `unchanged` instead of `pruned`: a Rust node removes the data of unfinished periods on every start | only these two words |
-| The last line of a node that halts at an unknown spork | a Rust node says "the chain enforces an unimplemented spork, can't continue: " in front of the reason (section 31.1 of the test ledger) | the exit code and the whole line, with and without these words |
+| The last line of a node that halts at an unknown spork | a Rust node says "the chain enforces an unimplemented spork, can't continue: " in front of the reason (`UNIMPLEMENTED_SPORK_MSG` in `zenon-protocol`) | the exit code and the whole line, with and without these words |
 | Which slots a net loses | a node on a busy machine can be too late | phase 9 starts again when one of its nets lost a slot that the others have, up to three times. It counts these slots for each kind |
 | Slots that a pillar lost although the net was whole | the same, in the chain of the validators and in phase 9 | **Expected: 0 for each kind.** One slot that a Rust pillar lost is a finding |
-| What a node does first in a session with a hostile peer | whether its question for a longer chain is out before it has refused the momentum | an attack runs again until each node has done what the other one did, up to six times |
+| A momentum with **two** faults: another changes hash, and a producer that does not have the slot | `go-zenon-v1` executes a momentum before it asks who made it, our node the other way round ([test ledger](TEST_MIGRATION_LEDGER.md), section 35.2). `go-zenon-v1` names the changes hash, or says that it has refused the momentum before; our node names the producer | only for the five attacks that are declared to have both faults, and only this pair of texts in this direction. The messages and the end of the session are the same. Each of the two faults alone has attacks of its own, with one reason for both nodes |
+| The question for a longer chain in a session with a hostile peer | a peer that pushes a momentum claims a longer chain with it. The node looks around for such peers every 250 ms. If that comes before the momentum is refused, it asks this peer | exactly this one question may be there or not, only in the attacks that name it (`Race::Question`) |
+| The status of a node that refuses the status of the peer | both are sent at the same time, and the end of the session can be first | the status may be missing only in the attacks that name it (`Race::Status`) |
+| What a node tells the hostile peer by itself | new momentums and account blocks of the live chain | left out of the comparison of the two nodes, but each of them has to be on the chain afterwards |
+| A log | the two kinds of nodes have other words for refusing a peer | the attacks compare the hash and the reason, which are the same word for word. For a momentum that was refused before our node says "side-chain momentum was already rejected" |
 
-The logs are not compared, only searched for panics.
+The attacks are made for the head of the chain. If a momentum comes while they run, they are made and run again whatever the nodes did. The suite prints how often that was, how often one of the two races went the other way, and which questions were asked again.
+
+Apart from that the logs are not compared, only searched for panics.
 
 ## 6. Changes of `go-zenon` That the Suite Repeats
 
@@ -148,7 +164,22 @@ The suite started as a test of the port of `go-zenon`. All 249 pull requests of 
 
 ### `go-zenon-v1` `5bc3368`, 2026-12-28
 
-Three seeds of the whole suite on one Mac (arm64), all eleven phases, **no finding**:
+The whole suite as it is described here, seed `1337`, `zenon-rs` `0995f310`, 81 minutes on one Mac (arm64): all eleven phases, **no finding**.
+
+- 106,855 questions in 20 comparisons: none answered differently, and none put again.
+- 13 comparisons of the whole state, the largest with 9,050 entries: all equal.
+- 241 texts on 11 WebSocket streams of six nodes: no stream differs.
+- 170 attacks of a hostile peer: both nodes do what `go-zenon-v1` does, and for the same reason. Only for the five momentums with two faults `zenon-rs` names the other one ([section 5](#5-what-may-differ)).
+- 27 of 27 blocks that break a rule are refused with the same text. Of 240 broken contract calls both kinds refuse 222 and accept 18. 15 of 15 races between two spends end with one winner on all six nodes.
+- `rs1` undid 12 momentums while it ran, and then `go1` 17.
+- Six Go, six Rust and three and three pillars make the same chain from height 292 to 314, with the first five `Update()` calls at 301.
+- Each kind takes the whole chain from only the other kind, over legacy devp2p, over libp2p, and after a rollback by 120.
+- Slots of the whole net: Go made 124 and lost none, Rust made 122 and lost none.
+- All six halt at height 315 with exit code 2, before the unknown spork at 316, also when they are started again.
+
+The run before it, with the same seed and node, went the same way, but had one finding: a slot that `rs3` had lost. It was an error of the count. The slot had begun 0.4 s before the net was whole, and `rs3` had made its momentum on the fork that it then gave up. Such a slot does not count any more (`e8d17bbe`).
+
+**With the suite of `d2eec969`,** which was less strict ([test ledger](TEST_MIGRATION_LEDGER.md), section 35.1), three seeds had run before, all eleven phases, **no finding**:
 
 | | Seed `1337` | Seed `7` | Seed `2026` |
 |---|---:|---:|---:|

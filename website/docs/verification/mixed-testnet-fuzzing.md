@@ -10,7 +10,7 @@ Three pillars of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) and thre
 
 ## What It Compares
 
-- **Every answer, byte for byte.** After every phase all six nodes get the same few thousand questions: every momentum, every account chain, everything that the read-only RPC methods say about all twelve contracts, and all 79 methods with odd parameters.
+- **Every answer, byte for byte.** After every phase all six nodes get the same few thousand questions: every momentum, every account chain, everything that the read-only RPC methods say about all twelve contracts, and all 82 methods with odd parameters.
 - **The whole state, entry by entry,** whenever nodes are down.
 - **Refusals** with their code and text, **subscriptions** over WebSocket with every message, and every byte that a node sends to a **hostile peer**.
 - **The same chain made three times:** six Go pillars, six Rust pillars, and three and three, with the same keys and the same user blocks. All three chains have to be the same to the last byte.
@@ -26,7 +26,7 @@ Three pillars of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) and thre
 | **3** | All twelve contracts, good calls and refused ones |
 | **4** | Blocks that break a rule, broken contract calls, broken RPC requests |
 | **5** | Two spends of the same height at once, a burst of large blocks |
-| **6** | A hostile peer: about 140 attacks on a node of each kind |
+| **6** | A hostile peer: 170 attacks on a node of each kind |
 | **7** | `SIGKILL`, a halt of all nodes, only two nodes left, `znnd rollback` |
 | **8** | A Go fork against a Rust fork, both with contract receives; each side has to give way once |
 | **9** | The same chain three times, over the first `Update()` with rewards |
@@ -40,7 +40,7 @@ git clone https://github.com/0x3639/go-zenon-v1.git /tmp/go-zenon-v1
 (cd /tmp/go-zenon-v1 && git checkout 5bc3368fc87ada94394dfddb98320757bac3db65)
 tools/go-v1-mixed-testnet/build.sh /tmp/go-zenon-v1 /tmp/v1
 
-cargo build --release --locked -p zenon-app --bin znnd
+ZENON_GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p zenon-app --bin znnd
 cargo build --release --locked -p zenon-node --example mixed_testnet_fuzzer
 
 ./target/release/examples/mixed_testnet_fuzzer \
@@ -53,13 +53,18 @@ A run takes about 80 minutes. It uses only `127.0.0.1`, a genesis of its own and
 
 ## Results
 
-Three seeds against `go-zenon-v1` `5bc3368` on 2026-12-28, all eleven phases, **no finding**. In each run:
+Against `go-zenon-v1` `5bc3368` on 2026-12-28, all eleven phases, **no finding**:
 
-- about 105,000 questions were asked in 20 comparisons, and none was answered differently;
-- the whole state was compared 13 times, up to 9,652 entries, and was always equal;
-- `rs1` and then `go1` undid 15 to 20 momentums while they ran, and all six had the same chain again;
+- 106,855 questions were asked in 20 comparisons, and none was answered differently;
+- the whole state was compared 13 times, up to 9,050 entries, and was always equal;
+- all 170 attacks of the hostile peer went as `go-zenon-v1` does it;
+- `rs1` undid 12 momentums while it ran, and then `go1` 17, and all six had the same chain again;
 - Go, Rust and mixed pillars made the same chain;
-- while the net was whole, no pillar lost a slot: Go made 318 in all three runs, Rust 302.
+- while the net was whole, no pillar lost a slot: Go made 124, Rust 122.
+
+Three seeds with an earlier, less strict version of the suite had no finding either.
+
+One difference is known and kept: of a momentum with two faults, a wrong changes hash and a producer that does not have the slot, `zenon-rs` names the producer in its log and `go-zenon-v1` the changes hash. Both refuse it.
 
 The suite found one difference before that, which is fixed: a Rust pillar left some of its own slots empty that a Go pillar makes. It happened when it was started in its own slot, when it started behind the chain, and when the clock of the machine was corrected. Blocks, state and answers were the same.
 
@@ -70,7 +75,7 @@ The suite of `go-zenon-v1` itself, with two nodes each of `go-zenon`, `go-zenon-
 Before 2026-12-28 the reference was `go-zenon` `175f305`, and the suite had ten phases and compared a choice of fields.
 
 :::note Recorded v1 Baseline & v2 Phase 8 Runs
-The table below summarizes the original 10-phase run of `zenon-rs` v1 (commit `64eb6a7`, `--seed 1337`) against `go-zenon` `175f305`. Phase 8 v2 results across both the in-tree `3 go-zenon/dev + 3 zenon-rs v2` harness and the 3-way `2 go-zenon/dev + 2 go-zenon-v1 + 2 zenon-rs v2` harness (`0` chain splits and `0` state divergences, plus the open Phase 10 transient RPC visibility note and Go-side liveness timeouts) are recorded in `docs/BASELINE_MANIFEST.md` §8.4 and `docs/MIXED_TESTNET_FUZZING.md` §6.
+The table below summarizes the original 10-phase run of `zenon-rs` v1 (commit `64eb6a7`, `--seed 1337`) against `go-zenon` `175f305`. Phase 8 v2 results across both the in-tree `3 go-zenon/dev + 3 zenon-rs v2` harness and the 3-way `2 go-zenon/dev + 2 go-zenon-v1 + 2 zenon-rs v2` harness (`0` chain splits and `0` state divergences, plus the open Phase 10 transient RPC visibility note and Go-side liveness timeouts) are recorded in `docs/BASELINE_MANIFEST.md` §8.4 and `docs/MIXED_TESTNET_FUZZING.md` §7.
 :::
 
 | Phase | Adversarial Scenario | Empirical Outcome (v1) |
