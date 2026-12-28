@@ -31,10 +31,10 @@ var (
 	nonce = []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 )
 
-// The vectors of the original go-zenon. go-zenon-v1 refuses the same bad keyfiles, with other texts.
+// The vectors of tools/go-oracle, whose refused keyfiles are opened here, too.
 //
 //go:embed wallet.json
-var goZenonVectors []byte
+var oracleVectors []byte
 
 type keyFileCase struct {
 	Name     string          `json:"name"`
@@ -220,16 +220,16 @@ func main() {
 		add("entropy length", password, kf)
 	}
 
-	var goZenon struct {
+	var oracle struct {
 		Cases []struct {
 			Name     string `json:"name"`
 			Password string `json:"password"`
 			KeyFile  string `json:"keyfile_json"`
 		} `json:"keyfile_negative_cases"`
 	}
-	must(json.Unmarshal(goZenonVectors, &goZenon))
-	for _, c := range goZenon.Cases {
-		addJSON("go-zenon "+c.Name, c.Password, []byte(c.KeyFile))
+	must(json.Unmarshal(oracleVectors, &oracle))
+	for _, c := range oracle.Cases {
+		addJSON("go-oracle "+c.Name, c.Password, []byte(c.KeyFile))
 	}
 
 	var indexes []indexCase

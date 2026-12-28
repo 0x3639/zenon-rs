@@ -27,6 +27,8 @@ tools/go-oracle/run.sh --check-sums
 
 A full run into `testdata/vectors` also writes `go-oracle.sha256`, the hashes of the generator and of its vectors. CI has no go-zenon-v1 and only does `--check-sums`. After any change in this directory, a comment included, make a full run and commit the list. A change of the Bend models in `test/bend/plasma` or `test/bend/rewards`, whose traces are in one of the files, does not show there.
 
+[`tools/go-v1-wallet`](../go-v1-wallet/run.sh) opens the keyfiles of `wallet.json`, too. When that file has changed, run it as well.
+
 go-zenon-v1 keeps its packages under `internal/`, so they can only be imported from inside its module. `run.sh` therefore
 
 1. exports the commit with `git archive` into a temporary directory,
