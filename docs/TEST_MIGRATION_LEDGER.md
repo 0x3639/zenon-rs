@@ -2905,7 +2905,7 @@ The stop after a panic has a limit of 30 s, since it may wait for something that
 
 `TaskGroup` hands a panic back instead of raising it again. Raised again, it ended the stop half way: the store was not closed.
 
-A stop writes what is staged, which a crash in go-zenon-v1 does not. These are whole momentums. A change that a panic has cut off leaves the lock of the staged state poisoned, and the store refuses every write then.
+A stop writes what is staged, which a crash in go-zenon-v1 does not. These are whole momentums. A change that a panic has cut off leaves the lock of the staged state poisoned, and the store refuses every write then. It counts as a failed write (`fatal_error`, also after a stop). So the next change of the chain halts it, whatever the panic cut off, a momentum, a batch of the consensus or the chain cache.
 
 The last words of `znnd` wait for the line of the panic, for 2 s at most: a node can stop faster than a backtrace is written. One thread says them, and any other one that would end the process waits for that.
 
@@ -2933,7 +2933,7 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-common` `task::tests::{task_group_preserves_async_panic_across_subsequent_spawns,task_group_preserves_os_thread_panic_across_subsequent_spawns}` | `cancel_and_join_all` and `cancel_and_join_all_blocking` return the panic. They raised it again |
 | `zenon-common` `task::tests::{task_group_cancels_and_joins_async_and_os_threads,held_async_handle_retains_panic_across_sibling_spawn_without_double_raise,held_os_thread_handle_retains_panic_across_sibling_spawn_without_double_raise}` | Look at that result as well |
 | `zenon-common` `time::tests::a_time_out_of_range_is_as_far_away_as_can_be` | New. With the limit of Windows, on every platform |
-| `zenon-store` `batch_committer::tests::a_change_that_panics_half_way_is_never_written` | New, failed before |
+| `zenon-store` `batch_committer::tests::a_change_that_panics_half_way_is_never_written` | New, failed before. Everybody who asks hears of it, before the next write, and after the second stop. That a chain is halted by what `fatal_error` says is in `a_failed_write_halts_the_chain_once_and_is_the_cause_from_then_on` (31.1) |
 | `zenon-vm` `supervisor::tests::only_a_panic_of_the_vm_is_recovered` | Was `all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert`. A panic of the VM is `VmRunPanic` at three boundaries. One before the VM, or at the other four, ends the process. Each runs under the hook, in a process of its own |
 | `zenon-protocol` `chain_bridge::tests::a_panic_of_a_momentum_goes_through_the_import` | New, failed before. At each question for a producer, on top of the chain and in a reorg |
 | `zenon-node` `protocol_mock_tests::test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic` | Was `..._and_panic_recovery`. The panic of the store in the check of a block goes through the import. It was `VmRunPanic` |
@@ -2953,7 +2953,9 @@ In a release build the arithmetic of integers wraps, as in Go. It panics only in
 | `zenon-app` `controller::tests::only_the_stop_after_a_failure_has_a_limit`, `libznn::tests::a_panic_stops_the_node_but_not_its_host` | New. The first panic of each node has a backtrace |
 | `zenon-app` `tests/cli_smoke.rs` `znnd_ends_with_2_when_it_panics` | New. The real program, also without a thread for the log |
 
-Mutations: `stop_on_panic.json` is new, with 58 entries. Three of them let a task of the real program panic. In `p0b.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 19 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
+Mutations: `stop_on_panic.json` is new, with 60 entries. Three of them let a task of the real program panic. In `failed_write.json`, `p0b.json`, `p1a.json`, `p4.json`, `p7.json`, `p8.json` and `pillar_slots.json` 21 entries have a new anchor. `slots_a_panic_leaves_no_line` is gone with its line, and `slots_a_panic_of_the_election_ends_the_scheduler` is in its place. In `p4.json` the entries `supervisor_boundary*` put `recover` back: at the four, and at 3, 4 and 7 before the VM. The application of a momentum has one of its own. What the entries of 3, 4 and 7 did before, a wrong error for the panic, `supervisor_vm_panic_is_*` do.
+
+No test outside `zenon-store` gets at the lock of the staged state. So in a copy of the repository `put_consensus_batch` was made to panic after half of a batch: the next momentum halts the chain, and the node is told once.
 
 In a copy of the repository, each of the 59 tasks that a node of a small devnet starts was made to panic in turn, in the real program, with the legacy P2P or the new one. Each time it ended with 2 and named that panic, and the next start went on with the chain.
 

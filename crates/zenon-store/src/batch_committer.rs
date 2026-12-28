@@ -2094,11 +2094,11 @@ impl VersionedStore {
     }
 
     /// Returns `true` if the store has latched a fatal Stage-5 or post-commit error and halted
-    /// further mutations (B1).
+    /// further mutations (B1), or if a panic has cut off a change of `B_staging`.
     #[inline]
     #[must_use]
     pub fn is_fatally_halted(&self) -> bool {
-        self.fatal_error.is_some()
+        self.fatal_error().is_some()
     }
 
     /// The failure that ended the store (see [`Self::is_fatally_halted`]), whatever else has failed
@@ -2106,18 +2106,16 @@ impl VersionedStore {
     #[inline]
     #[must_use]
     pub fn fatal_error(&self) -> Option<&str> {
-        self.fatal_error.as_deref()
+        // What is staged may be half a momentum, which must not get to disk when the node stops.
+        let is_half = self.staging.is_poisoned();
+        let half = is_half.then_some("panic while a change was staged");
+        self.fatal_error.as_deref().or(half)
     }
 
     #[inline]
     fn check_healthy(&self) -> Result<(), StoreError> {
-        if let Some(ref msg) = self.fatal_error {
+        if let Some(msg) = self.fatal_error() {
             return Err(StoreError::Corrupt(format!("store fatally halted: {msg}")));
-        }
-        if self.staging.is_poisoned() {
-            // What it holds may be half a momentum, which must not get to disk when the node stops.
-            let msg = "store fatally halted: panic while a change was staged";
-            return Err(StoreError::Corrupt(msg.into()));
         }
         if self.stopped {
             return Err(StoreError::Closed);
@@ -3032,6 +3030,8 @@ impl VersionedStore {
                 None => Ok(()),
             };
         }
+        // The lock that knows of a panic goes away below.
+        self.fatal_error = self.fatal_error().map(str::to_owned);
         // B1: NEVER hand off or drain B_staging once a fatal error has been latched!
         let drain_res = if let Some(ref msg) = self.fatal_error {
             Err(StoreError::Corrupt(format!("store fatally halted: {msg}")))
@@ -3807,13 +3807,22 @@ mod tests {
             panic!("before the rest of momentum 2");
         }));
         assert!(half.is_err());
+        // Also before anybody has tried to write.
+        assert!(store.is_fatally_halted());
+        let why = "panic while a change was staged";
+        assert_eq!(store.fatal_error(), Some(why));
         for refused in [
             store.drain(),
             store.flush_if_idle(),
             store.stage_momentum(momentum(2)),
+            store.put_consensus(b"k", b"v"),
+            store.stop(),
             store.stop(),
         ] {
-            assert!(refused.unwrap_err().is_fatal_io_or_corrupt());
+            let refused = refused.unwrap_err();
+            assert!(refused.is_fatal_io_or_corrupt());
+            assert!(refused.to_string().ends_with(why), "{refused}");
+            assert_eq!(store.fatal_error(), Some(why));
         }
         drop(store);
 

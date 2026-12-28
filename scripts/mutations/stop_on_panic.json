@@ -155,8 +155,26 @@
  {
   "name": "store_writes_half_a_change",
   "file": "crates/zenon-store/src/batch_committer.rs",
-  "find": "        if self.staging.is_poisoned() {",
-  "replace": "        if self.staging.is_poisoned() && self.stopped {",
+  "find": "let is_half = self.staging.is_poisoned();",
+  "replace": "let is_half = self.staging.is_poisoned() && self.stopped;",
+  "package": "zenon-store",
+  "lib": true,
+  "test": "batch_committer::tests::a_change_that_panics_half_way_is_never_written"
+ },
+ {
+  "name": "store_with_half_a_change_is_not_halted",
+  "file": "crates/zenon-store/src/batch_committer.rs",
+  "find": "self.fatal_error().is_some()",
+  "replace": "self.fatal_error.is_some()",
+  "package": "zenon-store",
+  "lib": true,
+  "test": "batch_committer::tests::a_change_that_panics_half_way_is_never_written"
+ },
+ {
+  "name": "store_forgets_half_a_change_when_it_stops",
+  "file": "crates/zenon-store/src/batch_committer.rs",
+  "find": "        self.fatal_error = self.fatal_error().map(str::to_owned);\n",
+  "replace": "",
   "package": "zenon-store",
   "lib": true,
   "test": "batch_committer::tests::a_change_that_panics_half_way_is_never_written"
