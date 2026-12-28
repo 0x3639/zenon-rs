@@ -167,20 +167,35 @@ The suite started as a test of the port of `go-zenon`. All 249 pull requests of 
 
 ### `go-zenon-v1` `5bc3368`, 2026-12-28
 
-The whole suite as it is described here, seed `1337`, `zenon-rs` `0995f310`, 81 minutes on one Mac (arm64): all eleven phases, **no finding**.
+The whole suite as it is described here, seed `4242`, `zenon-rs` `86563617`, 82 minutes on one Mac (arm64): all eleven phases, **no finding**.
 
-- 106,855 questions in 20 comparisons: none answered differently, and none put again.
-- 13 comparisons of the whole state, the largest with 9,050 entries: all equal.
+- 107,597 questions in 20 comparisons: none answered differently, and none put again.
+- 13 comparisons of the whole state, the largest with 9,756 entries: all equal.
 - 241 texts on 11 WebSocket streams of six nodes: no stream differs.
-- 170 attacks of a hostile peer: both nodes do what `go-zenon-v1` does, and for the same reason. Only for the five momentums with two faults `zenon-rs` names the other one ([section 5](#5-what-may-differ)).
-- 27 of 27 blocks that break a rule are refused with the same text. Of 240 broken contract calls both kinds refuse 222 and accept 18. 15 of 15 races between two spends end with one winner on all six nodes.
-- `rs1` undid 12 momentums while it ran, and then `go1` 17.
+- 171 attacks of a hostile peer: both nodes do what `go-zenon-v1` does, and for the same reason. Only for the momentum with a block and two faults `zenon-rs` names the other one ([section 5](#5-what-may-differ)).
+- 27 of 27 blocks that break a rule are refused with the same text. Of 240 broken contract calls both kinds refuse 220 and accept 20. 15 of 15 races between two spends end with one winner on all six nodes.
+- `rs1` undid 12 momentums while it ran, and then `go1` 20.
 - Six Go, six Rust and three and three pillars make the same chain from height 292 to 314, with the first five `Update()` calls at 301.
 - Each kind takes the whole chain from only the other kind, over legacy devp2p, over libp2p, and after a rollback by 120.
-- Slots of the whole net: Go made 124 and lost none, Rust made 122 and lost none.
-- All six halt at height 315 with exit code 2, before the unknown spork at 316, also when they are started again.
+- Slots of the whole net: Go made 121 and lost none, Rust made 122 and lost none.
+- All six halt at height 317 with exit code 2, before the unknown spork at 318, also when they are started again.
 
-The run before it, with the same seed and node, went the same way, but had one finding: a slot that `rs3` had lost. It was an error of the count. The slot had begun 0.4 s before the net was whole, and `rs3` had made its momentum on the fork that it then gave up. Such a slot does not count any more (`e8d17bbe`).
+The attacks alone (`--hostile-peer-only ""`) also ran on the chains of the seeds `7` and `2026`, with the same result: 171 attacks each, **no finding**.
+
+**With the suite of `240d4268`,** in which the empty momentums with two faults could still differ, two seeds had run before, all eleven phases, **no finding**:
+
+| | Seed `1337` | Seed `2718` |
+|---|---:|---:|
+| `zenon-rs` | `0995f310` | a merge of `0995f310` and `8a845159` |
+| Minutes | 81 | 78 |
+| Questions in 20 comparisons, answered differently | 106,855, 0 | 106,396, 0 |
+| Comparisons of the whole state, different | 13, 0 | 13, 0 |
+| Attacks of a hostile peer | 170 | 170 |
+| Momentums that `rs1` and then `go1` undid while they ran | 12, 17 | 15, 16 |
+| Slots of the whole net: Go made and lost | 124, 0 | 123, 0 |
+| Slots of the whole net: Rust made and lost | 122, 0 | 117, 0 |
+
+A run before these two, with seed `1337` as well, had one finding: a slot that `rs3` had lost. It was an error of the count. The slot had begun 0.4 s before the net was whole, and `rs3` had made its momentum on the fork that it then gave up. Such a slot does not count any more (`e8d17bbe`).
 
 **With the suite of `d2eec969`,** which was less strict ([test ledger](TEST_MIGRATION_LEDGER.md), section 35.1), three seeds had run before, all eleven phases, **no finding**:
 
@@ -205,7 +220,11 @@ The same in all three:
 - Each kind takes the whole chain from only the other kind, over legacy devp2p, over libp2p, and after a rollback by 120.
 - All six halt at the same height at the unknown spork with exit code 2, also when they are started again.
 
-**What the suite found.** The blocks, the state and the answers were never different. But a Rust pillar left some of its own slots empty where a Go pillar makes them. The old column is `1e18e8f3`, before the fix in section 38 of the [test ledger](TEST_MIGRATION_LEDGER.md):
+**What the suite found.** The blocks, the state and the answers were never different. Two other things were, and both are fixed.
+
+An empty momentum with two faults, another changes hash and a producer that does not have the slot, was refused for the changes hash by a Go node and for the producer by a Rust node. So a Rust node held it against another peer, did not remember it, and rolled its chain back again each time a side chain with it came (`6e08c2f0`, section 35.2 of the [test ledger](TEST_MIGRATION_LEDGER.md)).
+
+And a Rust pillar left some of its own slots empty where a Go pillar makes them. The old column is `1e18e8f3`, before the fix in section 38 of the [test ledger](TEST_MIGRATION_LEDGER.md):
 
 | | Go | Rust before | Rust now |
 |---|---|---|---|
