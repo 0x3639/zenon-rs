@@ -1699,5 +1699,14 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::simultaneous_dial::a_session_waits_for_the_one_that_it_replaces"
+  },
+  {
+    "name": "p8k_a_panic_leaves_the_session_open",
+    "file": "crates/zenon-p2p/src/modern/backend/peer.rs",
+    "find": "                    self.end(DiscReason::SUBPROTOCOL_ERROR, Ending::Local);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peer::tests::a_protocol_that_panics_ends_the_session"
   }
 ]

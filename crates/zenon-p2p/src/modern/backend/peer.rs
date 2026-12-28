@@ -14,7 +14,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
 use zenon_common::rlp;
-use zenon_common::zdebug;
+use zenon_common::{zdebug, zerror};
 
 use super::server::{FRAME_READ_TIMEOUT, SIMULTANEOUS_DIAL_WINDOW};
 use super::stream_rw::{StreamEnd, StreamRw, MAX_MESSAGE_SIZE};
@@ -442,12 +442,20 @@ impl ModernPeer {
             });
         }
 
-        tokio::select! {
-            biased;
-            () = self.ending_set.cancelled() => {}
-            Some(err) = werr_rx.recv() => {
-                zdebug!(target: targets::P2P, peer = %self, error = %err, "write error");
-                self.end(DiscReason::NETWORK_ERROR, Ending::Local);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.ending_set.cancelled() => break,
+                Some(err) = werr_rx.recv() => {
+                    zdebug!(target: targets::P2P, peer = %self, error = %err, "write error");
+                    self.end(DiscReason::NETWORK_ERROR, Ending::Local);
+                }
+                Some(ended) = tasks.join_next() => {
+                    // A task that does not panic says itself why it ends, if that ends the session.
+                    let Err(panic) = ended else { continue };
+                    zerror!(target: targets::P2P, peer = %self, error = %panic, "peer task panicked");
+                    self.end(DiscReason::SUBPROTOCOL_ERROR, Ending::Local);
+                }
             }
         }
         let reason = self.finish().await;
@@ -675,6 +683,7 @@ mod tests {
     use super::*;
     use crate::message::{send, MsgReader};
     use crate::modern::backend::stream_rw::StreamMeta;
+    use crate::protocol::ProtocolRunFn;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1159,6 +1168,32 @@ mod tests {
 
     impl ReadHarness {
         async fn new() -> Self {
+            let (take, take_rx) = mpsc::unbounded_channel::<oneshot::Sender<(u64, usize)>>();
+            let take_rx = Arc::new(Mutex::new(take_rx));
+            let run: ProtocolRunFn = Arc::new(move |_peer, rw| {
+                let take_rx = Arc::clone(&take_rx);
+                Box::pin(async move {
+                    let closed = rw.closed().expect("ProtoRw exposes its closed token");
+                    let mut take_rx = take_rx.lock().await;
+                    loop {
+                        tokio::select! {
+                            () = closed.cancelled() => return Ok(()),
+                            req = take_rx.recv() => {
+                                let Some(reply) = req else { return Ok(()) };
+                                let mut msg = rw.read_msg().await?;
+                                let _ = reply.send((msg.code, msg.read_all().len()));
+                            }
+                        }
+                    }
+                })
+            });
+            Self::with(take, run).await
+        }
+
+        async fn with(
+            take: mpsc::UnboundedSender<oneshot::Sender<(u64, usize)>>,
+            run: ProtocolRunFn,
+        ) -> Self {
             let (feed, rx) = mpsc::unbounded_channel();
             let consumed = Arc::new(AtomicU64::new(0));
             let written = Arc::new(zenon_common::sync::Mutex::new(Vec::new()));
@@ -1172,29 +1207,11 @@ mod tests {
                 Box::new(RecordingWriter(Arc::clone(&written))),
                 StreamMeta::default(),
             );
-            let (take, take_rx) = mpsc::unbounded_channel::<oneshot::Sender<(u64, usize)>>();
-            let take_rx = Arc::new(Mutex::new(take_rx));
             let proto = Protocol {
                 name: "eth".into(),
                 version: 61,
                 length: 8,
-                run: Arc::new(move |_peer, rw| {
-                    let take_rx = Arc::clone(&take_rx);
-                    Box::pin(async move {
-                        let closed = rw.closed().expect("ProtoRw exposes its closed token");
-                        let mut take_rx = take_rx.lock().await;
-                        loop {
-                            tokio::select! {
-                                () = closed.cancelled() => return Ok(()),
-                                req = take_rx.recv() => {
-                                    let Some(reply) = req else { return Ok(()) };
-                                    let mut msg = rw.read_msg().await?;
-                                    let _ = reply.send((msg.code, msg.read_all().len()));
-                                }
-                            }
-                        }
-                    })
-                }),
+                run,
             };
             let peer = ModernPeer::from_stream(
                 rw,
@@ -1454,6 +1471,21 @@ mod tests {
             let (reason, written) = h.ended().await;
             assert_eq!(reason, DiscReason(want), "payload {payload:02x?}");
             assert!(written.is_empty(), "payload {payload:02x?} was answered");
+        }
+    }
+
+    /// The remote side is told the same as when a protocol fails.
+    #[tokio::test]
+    async fn a_protocol_that_panics_ends_the_session() {
+        let runs: [ProtocolRunFn; 2] = [
+            Arc::new(|_, _| Box::pin(async { panic!("while it runs") })),
+            Arc::new(|_, _| panic!("before it runs")),
+        ];
+        for run in runs {
+            let h = ReadHarness::with(mpsc::unbounded_channel().0, run).await;
+            let reason = DiscReason::SUBPROTOCOL_ERROR;
+            let disc = vec![(DISC_MSG as u32, vec![0xc1, reason.0 as u8])];
+            assert_eq!(h.ended().await, (reason, disc));
         }
     }
 
