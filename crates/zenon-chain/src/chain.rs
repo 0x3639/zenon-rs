@@ -29,7 +29,7 @@ use crate::account_pool::{
 };
 use crate::admission_fence::{AdmissionTicket, AdmissionWaitPolicy, WaitBudget};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
-use crate::error::{ChainError, CANONICAL_STATE_UNCERTAIN};
+use crate::error::{ChainError, CANONICAL_STATE_UNCERTAIN, CHAIN_UNKNOWN};
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
 use crate::momentum::MomentumStore;
@@ -242,8 +242,15 @@ impl Chain {
 
     /// B3 drain barrier: flushes all staged momentums and consensus writes to Stage 5 durably
     /// before returning (for block production, snapshots, and explicit durability boundaries).
+    ///
+    /// Momentums get into the chain before they are on disk. If they can't be written the state of
+    /// the chain is uncertain, as after any other failed change of it, and it is halted. So it is
+    /// by whatever else finds that out first.
     pub fn drain_storage(&self) -> Result<(), ChainError> {
-        self.momentum_pool.drain()
+        self.check_not_halted()?;
+        self.momentum_pool
+            .drain()
+            .map_err(|err| self.halt_if_lost(err))
     }
 
     /// Returns the lock-free shared [`zenon_common::atomic_view::AtomicView`] of the durably
@@ -320,17 +327,26 @@ impl Chain {
 
     /// Durably writes `(key, value)` into `TableId::Consensus` (`L5`).
     pub fn put_consensus(&self, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
-        self.momentum_pool.put_consensus(key, value)
+        self.check_not_halted()?;
+        self.momentum_pool
+            .put_consensus(key, value)
+            .map_err(|err| self.halt_if_lost(err))
     }
 
     /// Durably deletes `key` from `TableId::Consensus` (`L5`).
     pub fn delete_consensus(&self, key: &[u8]) -> Result<(), ChainError> {
-        self.momentum_pool.delete_consensus(key)
+        self.check_not_halted()?;
+        self.momentum_pool
+            .delete_consensus(key)
+            .map_err(|err| self.halt_if_lost(err))
     }
 
     /// Atomically applies `ops` (`Put`/`Delete`) into `TableId::Consensus` (`L5`).
     pub fn put_consensus_batch(&self, ops: &[TableWrite]) -> Result<(), ChainError> {
-        self.momentum_pool.put_consensus_batch(ops)
+        self.check_not_halted()?;
+        self.momentum_pool
+            .put_consensus_batch(ops)
+            .map_err(|err| self.halt_if_lost(err))
     }
 
     pub fn add_momentum_transaction(
@@ -346,8 +362,7 @@ impl Chain {
         let res = self
             .momentum_pool
             .add_momentum_transaction(insert_guard, transaction);
-        self.halt_if_uncertain(&res);
-        res
+        res.map_err(|err| self.halt_if_lost(err))
     }
 
     pub fn capture_branch_above(
@@ -376,15 +391,33 @@ impl Chain {
         }
         self.account_pool.begin_reorg_window();
         let res = self.momentum_pool.rollback_to(insert_guard, identifier);
-        self.halt_if_uncertain(&res);
-        res
+        res.map_err(|err| self.halt_if_lost(err))
     }
 
-    fn halt_if_uncertain(&self, res: &Result<(), ChainError>) {
-        if let Err(err) = res {
-            if err.is_canonical_state_uncertain() {
-                self.account_pool.halt_admissions(err);
-            }
+    /// Sets who is told that the chain is halted, with a message and the cause (go-zenon-v1
+    /// `OnFatalError`). Whoever finds out first tells, and only once. It holds no lock but its
+    /// caller's, which can be the insert lock. A panic during a reorg halts the chain, too, so the
+    /// handler must not panic itself.
+    ///
+    /// The first handler stays. It hears nothing of a chain that is halted already, which
+    /// [`Self::check_not_halted`] tells.
+    pub fn on_halt(&self, handler: impl Fn(&str, ChainError) + Send + Sync + 'static) {
+        self.account_pool.on_halt(handler);
+    }
+
+    /// Halts the chain if `err` leaves it in an unknown state, or if the store has ended. That is
+    /// often the fault of an earlier momentum, whose write failed after it got into the chain.
+    ///
+    /// A spork that this node does not know stays what it is: it stops the node, too.
+    fn halt_if_lost(&self, err: ChainError) -> ChainError {
+        if !err.is_canonical_state_uncertain() && self.momentum_pool.storage_failure().is_none() {
+            return err;
+        }
+        let halted = self.halt_for(&err);
+        if err.is_unimplemented_spork() {
+            err
+        } else {
+            halted
         }
     }
 
@@ -393,16 +426,27 @@ impl Chain {
     /// unknown state. This is for whoever makes several changes that belong together, such as a
     /// reorg that can't put the old branch back.
     ///
-    /// Returns the error to log, to stop the node with and to give to the caller. Whatever `cause`
-    /// is, it says that the state is uncertain, with the text that everybody refused later sees
-    /// (`errors.Join(chain.ErrCanonicalStateUncertain, ..)`).
+    /// Tells the node ([`Self::on_halt`]), and returns the error for the caller. Whatever `cause`
+    /// is, that says that the state is uncertain, with the text that everybody refused later sees
+    /// (`errors.Join(chain.ErrCanonicalStateUncertain, ..)`). It names what halted the chain first,
+    /// and the failed write if the store has ended, since whatever fails after that is of no use
+    /// to anybody.
     pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &ChainError) -> ChainError {
-        let mut text = cause.to_string();
+        self.halt_for(cause)
+    }
+
+    fn halt_for(&self, cause: &ChainError) -> ChainError {
+        let (msg, mut text) = match self.momentum_pool.storage_failure() {
+            Some(failed_write) => (
+                "the chain could not be stored, can't continue",
+                failed_write,
+            ),
+            None => (CHAIN_UNKNOWN, cause.to_string()),
+        };
         if !text.starts_with(CANONICAL_STATE_UNCERTAIN) {
             text = format!("{CANONICAL_STATE_UNCERTAIN}\n{text}");
         }
-        self.account_pool.halt_admissions(&text);
-        ChainError::Halted(text)
+        ChainError::Halted(self.account_pool.halt_admissions(msg, text))
     }
 
     /// Fails once the chain is in an unknown state. Nothing is written on top of that, whoever
@@ -736,7 +780,8 @@ impl Chain {
     }
 
     /// Unregisters `AccountPool`, marks `ChainCache` stopped, stops `VersionedStore`
-    /// (`chain.Stop`), and ends every waiting admission.
+    /// (`chain.Stop`), and ends every waiting admission. The chain is halted if the last momentums
+    /// can't be written.
     pub fn stop(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "stopping ...");
         let listener: Arc<dyn MomentumEventListener> =
@@ -746,7 +791,7 @@ impl Chain {
         let mut errs = Vec::new();
         self.chain_cache.stop();
         if let Err(err) = self.momentum_pool.stop() {
-            errs.push(err);
+            errs.push(self.halt_if_lost(err));
         }
         self.account_pool.fence().stop();
 

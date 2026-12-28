@@ -20,7 +20,9 @@ use zenon_common::types::Address;
 use zenon_consensus::{Consensus, ConsensusImpl, ConsensusVerifier};
 use zenon_genesis::{check_genesis, decode_genesis_config_json, new_genesis_with_params};
 use zenon_nom::{decode_account_block, decode_detailed_momentum, encode_detailed_momentum};
-use zenon_protocol::{new_chain_bridge_with_clock, tokio_now, ChainManager, ProtocolError};
+use zenon_protocol::{
+    new_chain_bridge_with_clock, tokio_now, ChainManager, FatalHandler, ProtocolError,
+};
 use zenon_store::{StoreConfig, StoreError, VersionedStore};
 use zenon_vm::verifier::{
     new_verifier_with_params, CanonicalBasePlasmaFunc, Verifier, VerifierError,
@@ -205,14 +207,17 @@ impl Node {
         ));
         let fatal = Arc::new(Mutex::new(None));
         let stopped = Arc::clone(&fatal);
+        let stop: FatalHandler = Arc::new(move |what: &str, e: &ProtocolError| {
+            *stopped.lock().unwrap() = Some(format!("{what}: {e}"));
+        });
+        let halted = Arc::clone(&stop);
+        chain.on_halt(move |what, e| halted(what, &ProtocolError::from(e)));
         let bridge = Box::new(new_chain_bridge_with_clock(
             Arc::clone(&chain),
             Arc::clone(&consensus) as Arc<dyn ConsensusVerifier>,
             verifier,
             Arc::clone(&supervisor),
-            Arc::new(move |what: &str, e: &ProtocolError| {
-                *stopped.lock().unwrap() = Some(format!("{what}: {e}"));
-            }),
+            stop,
             tokio_now(),
         ));
         let node = Self {

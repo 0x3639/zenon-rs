@@ -2101,6 +2101,14 @@ impl VersionedStore {
         self.fatal_error.is_some()
     }
 
+    /// The failure that ended the store (see [`Self::is_fatally_halted`]), whatever else has failed
+    /// since.
+    #[inline]
+    #[must_use]
+    pub fn fatal_error(&self) -> Option<&str> {
+        self.fatal_error.as_deref()
+    }
+
     #[inline]
     fn check_healthy(&self) -> Result<(), StoreError> {
         if let Some(ref msg) = self.fatal_error {

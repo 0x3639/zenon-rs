@@ -155,8 +155,8 @@
   {
     "name": "p8a_idle_tick_synchronising_guard",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "if !self.downloader.synchronising() {\n                            self.drain_storage().await;",
-    "replace": "{\n                            self.drain_storage().await;",
+    "find": "if !self.downloader.synchronising() && !self.drain_storage().await {",
+    "replace": "if !self.drain_storage().await {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::syncer_idle_tick_skips_drain_while_synchronising"

@@ -224,6 +224,8 @@ pub struct ReadinessBridge {
     pub moved: AtomicBool,
     pub fail_insert: AtomicBool,
     pub drain_calls: AtomicU64,
+    /// Whether the chain is halted, and a drain finds that out.
+    pub halted: AtomicBool,
 }
 
 impl ReadinessBridge {
@@ -233,6 +235,7 @@ impl ReadinessBridge {
             moved: AtomicBool::new(false),
             fail_insert: AtomicBool::new(false),
             drain_calls: AtomicU64::new(0),
+            halted: AtomicBool::new(false),
         })
     }
 }
@@ -288,6 +291,9 @@ impl ChainManager for ReadinessBridge {
     }
     fn drain_storage(&self) -> Result<(), Error> {
         self.drain_calls.fetch_add(1, Ordering::SeqCst);
+        if self.halted.load(Ordering::SeqCst) {
+            return Err(ChainError::Halted("disk full".into()).into());
+        }
         Ok(())
     }
 }

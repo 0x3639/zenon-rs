@@ -447,12 +447,15 @@ mod integrated {
             if let Some(pool) = self.preverify_pool.lock().take() {
                 pool.shutdown();
             }
-            if let Err(err) = self.chainman.drain_storage() {
-                zwarn!(
+            match self.chainman.drain_storage() {
+                // The chain has told the node, which ends for that then.
+                Err(err) if err.is_canonical_state_uncertain() => {}
+                Err(err) => zwarn!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     "failed to drain storage on protocol handler stop"
-                );
+                ),
+                Ok(()) => {}
             }
             zinfo!(target: targets::PROTOCOL, "Protocol handler stopped");
         }

@@ -67,7 +67,7 @@ znnd [FLAGS] [SUBCOMMAND]
 |---|---|
 | `0` | The node was stopped, or a command was carried out |
 | `1` | A wrong command line or configuration, a failed start or stop, a second signal, or a rollback that was refused or did not finish |
-| `2` | The state of the chain is uncertain, or a spork is active that this version does not know |
+| `2` | The state of the chain is uncertain, or a spork is active that this version does not know. It is also uncertain when something could not be written to disk, such as a full one, even if that only shows while the node stops. The last line names the error of the disk. Once that is solved, the node goes on from what is on disk |
 | `3` | `help` with an unknown topic |
 
 ## `libznn` C-FFI Shared Library
