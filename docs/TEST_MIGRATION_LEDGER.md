@@ -2623,3 +2623,39 @@ The program ended in a panic (101) if nobody read what it printed, or if an argu
 |------|--------|
 | `zenon-app` `tests/cli_smoke.rs` `genesishash_needs_no_reader`, `genesishash_takes_a_path_that_is_not_utf8` | New, failed before |
 | `zenon-app` `src/bin/genesishash.rs` `tests::wrong_arg_count_returns_exit_2` | Gives the arguments without the name of the program, as the function takes them now |
+
+## 33. go-zenon-v1 Parity: Chain Follow-Ups (`fix/chain-follow-ups`)
+
+Small points that the reviews of #38, #39, #40, #44, #46 and #49 left over.
+
+### 33.1 A Panic While A Momentum Is Added
+
+In go-zenon-v1 every panic ends the process. Here it ends the task it is in. The importer and the fetcher tell the node of a task that panicked, and a panic in a reorg halts the chain (31.1). The pillar only waits for its slot to end. So a panic while the pillar added its own momentum left a chain that is half changed, and the node went on with it.
+
+`Chain::add_momentum_transaction` halts the chain now, whoever adds the momentum, from the first change on: the spork index, the store, the chain cache and the listeners. A panic before that changes nothing and halts nothing, since what a peer sends could be the reason for it.
+
+The other writes stay as they are. A rollback is in a reorg window already. A block of an account goes to the pool alone, and a row of the consensus is checked, or made again, when it is read.
+
+### 33.2 The Consensus On A Halted Chain
+
+The worker asked for the next election once a second and logged an error each time, until the node had stopped. It ends with the first one now. A rollback of the points went on after a deletion that failed. Each of the others failed as well, with a line of its own. If only one had failed, it could have stayed behind a gap, where the next start does not look. The rollback of the points ends with the first refusal now, and the next start deletes the rest.
+
+### 33.3 What The Library Says Of A Rollback That Failed
+
+A chain cache that goes back by 71 to 100 heights is made again, as one that goes back further is. If that failed, the result said "unchanged" for it, with height 0. It says "rebuilt" now, and how far it got. This is in the library only: `znnd rollback` prints the error, as before.
+
+### 33.4 Tests
+
+| Test | Change |
+|---|---|
+| `zenon-chain` `momentum_pool::tests::a_panic_halts_the_chain_once_a_momentum_has_begun_to_change_it` | New, failed before. A panic before the first change, in the store and in a listener |
+| `zenon-chain` `momentum_pool::tests::a_rollback_that_stops_half_way_ends_all_writes` | The batch of the consensus is not empty, and what was there before the halt can still be read |
+| `zenon-consensus` `consensus::tests::the_worker_ends_with_a_halted_chain` | New, failed before |
+| `zenon-consensus` `points::tests::the_start_deletes_the_points_of_what_is_not_over` | Also that the first refusal ends it, which failed before, and which epoch is the last one that is over |
+| `zenon-node` `tests/v1_execution/rollback.rs` `a_chain_cache_that_can_not_be_made_again_is_as_far_as_it_got` | "Rebuilt" and 49 for 100 heights, too. It asked for "unchanged" and 0 |
+| `zenon-node` `tests/v1_execution/old_points.rs` (both tests) | The other branch comes in the run that has deleted the points, no longer one start later. What the start alone leaves is checked on a copy. The node has no fatal error at the end |
+| `zenon-node` `tests/pillar_tests.rs` | A chain that is halted fails the test |
+| `zenon-app` `controller::tests::is_failed_write` | Asks the operating system for the error of a missing directory. Windows has another one than for a missing file |
+| `zenon-pillar` and `zenon-node` `tests/bend_selector_rpc.rs` | Three assertions have a message. `node_faults.py` knows them by it, no longer by the number of the line |
+
+Mutations: `chain_follow_ups.json` is new, with seven entries.

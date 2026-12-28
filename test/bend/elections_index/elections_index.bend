@@ -1187,7 +1187,7 @@ def PointsState.target_tick(+del_tick: Nat, +frontier_tick: Maybe<&2, Nat>) -> N
     case Some{ft}:
       NatUtil.min(ft, del_tick)
 
-# Production PointsImpl::delete_momentum (crates/zenon-consensus/src/points.rs:218-275):
+# Production PointsImpl::delete_momentum (crates/zenon-consensus/src/points.rs, `rewind`):
 # Go consensus/points.go DeleteMomentum is a no-op; v2 intentionally rewinds
 # last_completed_period/last_completed_epoch via fetch_min(target - 1) and
 # deletes existing stored keys in [target..=max(prev, deleted)] (RS-26) while
@@ -1210,7 +1210,7 @@ def PointsState.delete_momentum(+ps: PointsState, +del_tick: Nat, +frontier_tick
       }
 
 # 0-loop epoch delegation cache matching ElectionManager::epoch_proof_cache
-# (crates/zenon-consensus/src/election.rs:168-170, 498-580, 626-630):
+# (crates/zenon-consensus/src/election.rs, `epoch_delegations_at` and `delete_momentum`):
 # maps epoch -> (proof_hash, averaged_delegations), gated on is_finalized &
 # is_canonical on write, verified by proof_hash on read, cleared on rollback.
 type EpochVal is Data:
@@ -1416,7 +1416,7 @@ def Reorg.check_depth(+frontier: Nat, +target: Nat) -> ReorgOutcome:
       ErrTooDeep{},
       ReorgOk{}))
 
-# v2 FinalityWatermark-guarded reorg check (batch_committer.rs:1952-1968).
+# v2 reorg check guarded by the watermark (`FinalityWatermark::check_pop` in batch_committer.rs).
 def Reorg.check(+frontier: Nat, +target: Nat, +finalized: Nat) -> ReorgOutcome:
   Bool.pick(ReorgOutcome, Nat.is_lt(target, finalized),
     ErrFinalized{},
