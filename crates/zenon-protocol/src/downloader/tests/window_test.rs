@@ -75,9 +75,12 @@ async fn request_needed_soon_is_late_sooner() {
     let f = Fixture::new(far + 10, &["origin", "b"]);
     let slow = answer_once(&f, 100);
     f.dispatch("b", &Vec::from_iter(far..far + 10));
+    f.clock.advance(slow);
+    expire(&f);
+    assert_eq!(offered(&f), [] as [usize; 0]);
+
     f.dispatch("b", &[20, 21]);
     f.dispatch("b", &[10, 11]);
-
     f.clock.advance(slow - MS);
     expire(&f);
     assert_eq!(offered(&f), [] as [usize; 0]);
@@ -85,13 +88,17 @@ async fn request_needed_soon_is_late_sooner() {
     expire(&f);
     assert_eq!(offered(&f), [10, 11]);
 
-    f.clock.advance(BLOCK_SOFT_TTL - slow - MS);
+    f.clock.advance(BLOCK_SOFT_TTL - 2 * slow - MS);
     expire(&f);
     assert_eq!(offered(&f), [10, 11]);
     f.clock.advance(MS);
     expire(&f);
-    let all: Vec<usize> = [10, 11, 20, 21].into_iter().chain(far..far + 10).collect();
-    assert_eq!(offered(&f), all);
+    let mut late: Vec<usize> = [10, 11].into_iter().chain(far..far + 10).collect();
+    assert_eq!(offered(&f), late);
+    f.clock.advance(slow);
+    expire(&f);
+    late.splice(2..2, [20, 21]);
+    assert_eq!(offered(&f), late);
 }
 
 /// Peers that take seconds for a reply are waited for longer than [`BLOCK_SOFT_TTL`].
