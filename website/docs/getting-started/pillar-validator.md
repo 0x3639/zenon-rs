@@ -6,7 +6,7 @@ sidebar_position: 3
 
 # Pillar Validator Setup
 
-`zenon-rs` supports full Pillar momentum production, dynamic content selection (`content_selector`), and hot-synced consensus schedules alongside `go-zenon` Pillars.
+`zenon-rs` supports full Pillar momentum production, dynamic content selection (`content_selector`), and hot-synced consensus schedules alongside `go-zenon-v1` Pillars.
 
 :::warning Early Beta Validator Advisory
 Before pointing a mainnet Pillar producer key at an early beta build, test extensively on a local devnet or testnet and keep verified offline backups of your keyfiles. Never run two nodes simultaneously with the same Pillar producer key.
@@ -14,7 +14,7 @@ Before pointing a mainnet Pillar producer key at an early beta build, test exten
 
 ## 1. Place the Producer Keyfile
 
-Place your encrypted Argon2id + AES-256-GCM producer keyfile (compatible 1:1 with `go-zenon` and Syrius) inside your node's wallet directory (default: `<DataPath>/wallet/`).
+Place your encrypted Argon2id + AES-256-GCM producer keyfile (compatible 1:1 with `go-zenon-v1` and Syrius) inside your node's wallet directory (default: `<DataPath>/wallet/`).
 
 ## 2. Configure `config.json`
 

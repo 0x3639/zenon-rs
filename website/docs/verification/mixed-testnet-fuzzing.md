@@ -55,14 +55,14 @@ A run takes about 80 minutes. It uses only `127.0.0.1`, a genesis of its own and
 
 Against `go-zenon-v1` `5bc3368` on 2026-12-28, all eleven phases, **no finding**:
 
-- 107,597 questions were asked in 20 comparisons, and none was answered differently;
-- the whole state was compared 13 times, up to 9,756 entries, and was always equal;
+- 106,484 questions were asked in 20 comparisons, and none was answered differently;
+- the whole state was compared 13 times, up to 9,246 entries, and was always equal;
 - all 171 attacks of the hostile peer went as `go-zenon-v1` does it;
-- `rs1` undid 12 momentums while it ran, and then `go1` 20, and all six had the same chain again;
+- `rs1` undid 12 momentums while it ran, and then `go1` 18, and all six had the same chain again;
 - Go, Rust and mixed pillars made the same chain;
-- while the net was whole, no pillar lost a slot: Go made 121, Rust 122.
+- while the net was whole, no pillar lost a slot: Go made 123, Rust 121.
 
-Five seeds with earlier, less strict versions of the suite had no finding either.
+That was seed 1618, on the code that came into `dev`. The seeds 31415 and 4242 had no finding either, nor had five runs with earlier, less strict versions of the suite.
 
 The suite found two differences, which are fixed.
 

@@ -6,7 +6,7 @@ sidebar_position: 1
 
 # 16-Crate Acyclic Workspace DAG
 
-Every one of the **56 Go package directories** in `go-zenon/dev` maps deterministically into **16 workspace crates** under `crates/`: 15 production crates plus the dev-only `zenon-testkit`. Each crate has a layer rank, and `scripts/check_dag.py` enforces `rank(dependency) < rank(crate)` for every internal edge, across `[dependencies]` **and** `[dev-dependencies]`.
+Every one of the **56 Go package directories** in the `go-zenon/dev` of the first port maps deterministically into **16 workspace crates** under `crates/`: 15 production crates plus the dev-only `zenon-testkit`. Each crate has a layer rank, and `scripts/check_dag.py` enforces `rank(dependency) < rank(crate)` for every internal edge, across `[dependencies]` **and** `[dev-dependencies]`.
 
 ## Layer Topology
 

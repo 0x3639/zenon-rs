@@ -136,7 +136,7 @@ impl ZenonImpl {
     /// wiring a per-instance [`SubscribeServer`] configured with `cfg.max_subscriptions`
     /// (eliminating Go's global subscribe singleton, `PORTING.md` §5.3).
     ///
-    /// Rejects go-zenon LevelDB and zenon-rs v1 `fjall` data directories before any store file
+    /// Rejects the data directories of Go nodes and of zenon-rs v1 before any store file
     /// is created, then opens the unified `zenon-store` under `<DataDir>/nom` and commits or
     /// verifies the genesis.
     pub fn new(cfg: ZenonConfig) -> Result<Arc<Self>, ZenonError> {
@@ -151,7 +151,7 @@ impl ZenonImpl {
         cfg: ZenonConfig,
         subscribe_factory: Option<SubscribeFactory<'_>>,
     ) -> Result<Arc<Self>, ZenonError> {
-        // Fail closed on go-zenon LevelDB / v1 fjall stores BEFORE any store file is created.
+        // Fail closed on the stores of Go nodes and of zenon-rs v1 BEFORE any store file is created.
         crate::zenon::legacy_db::check_data_dir(&cfg.data_dir)?;
 
         let store_dir = cfg.store_dir();
