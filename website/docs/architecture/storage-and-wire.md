@@ -6,7 +6,7 @@ sidebar_position: 2
 
 # Storage & Wire Parity
 
-Consensus compatibility with `go-zenon` requires exact byte-level parity across state hashing, Protobuf, RLP, ABI, JSON, and cryptography. The v2 re-architecture changed how state is stored and executed, not what is hashed: key prefixes, value encodings, wire formats, and `ChangesHash` bytes are identical to `go-zenon`.
+Consensus compatibility with `go-zenon-v1` requires exact byte-level parity across state hashing, Protobuf, RLP, ABI, JSON, and cryptography. The v2 re-architecture changed how state is stored and executed, not what is hashed: key prefixes, value encodings, wire formats, and `ChangesHash` bytes are identical to `go-zenon-v1`.
 
 ## Pure-Rust Storage (`zenon-store`)
 
@@ -16,7 +16,7 @@ Consensus compatibility with `go-zenon` requires exact byte-level parity across 
 |---|---|---|
 | **`RedbEngine`** | One `redb` 5 copy-on-write B+tree at `<DataDir>/nom/state.db` with five tables: `NomState`, `NomMeta`, `ChainCache`, `ChainCacheRb`, `Consensus` | Every batch commits all tables in one transaction with `Durability::Immediate`, and bumps a monotonic `commit_tx_id` kept in `NomMeta` |
 | **`HeightLog`** | Height-indexed history: forward patches (`0x66`), rollback patches (`0x77`), and serialized momentums (`0x02`) under `nom/history/` | Append-only CRC-32C segments with a fixed-stride `heights.idx`; on open it truncates any tail the B+tree never committed |
-| **`WriteOnceStore`** | Write-once random-hash `NomState` prefixes under `nom/write_once/` | Immutable sorted runs with 14-bit-per-key Bloom filters and bounded compaction (at most 12 runs) |
+| **`WriteOnceStore`** | Write-once random-hash `NomState` prefixes under `nom/write_once/` | Immutable sorted runs with 14-bit-per-key Bloom filters. Small ones are merged by the commit, large ones by the thread `zenon-store-merger`. Merging begins above 12 runs at the latest, and a commit that would make more than 32 waits |
 | **`AtomicSnapFile`** | P2P `nodeDB` / `peerDB` snapshots | SHA3-256-checked envelope written via temp file, `fsync`, and rename |
 | **`FlatOverlay`** | In-memory per-block / per-momentum execution overlay | Lock-free single-owner overlay (replacing v1 `MemDb` / `MergedDb` decorators) that emits the exact `goleveldb.Batch.Dump()` patch used for `ChangesHash` |
 | **`HotStateCache`** | Recently committed state | 256 shards, each tagged with the `commit_tx_id` it reflects; only the Stage-5 flusher applies commits and only a post-drain `pop()` applies rollbacks, and a reader hits only when its snapshot's `commit_tx_id` matches |
@@ -24,7 +24,7 @@ Consensus compatibility with `go-zenon` requires exact byte-level parity across 
 
 - **Exact `PatchHash` / `ChangesHash` parity:** Every state transition encodes its KV mutation batch in the exact `goleveldb.Batch.Dump()` byte format before hashing, so `changesHash` values match on every momentum and account block. `ChangesHash` is computed from the in-memory overlay before anything reaches disk.
 - **Exact KV key prefixes:** All logical key layouts are preserved, including little-endian epoch keys for `RewardDepositHistory` and `PillarEpochHistory`.
-- **Legacy data directories:** v2 cannot read go-zenon LevelDB or zenon-rs v1 `fjall` stores. `legacy_db::check_data_dir` (in `zenon-node`) inspects `nom/`, `cache/`, `consensus/` and `network/` before any store file is created and refuses to start when it finds either layout without a v2 store.
+- **Legacy data directories:** v2 cannot read the stores of go-zenon-v1 (Pebble), go-zenon (LevelDB) or zenon-rs v1 (`fjall`). `legacy_db::check_data_dir` (in `zenon-node`) inspects `nom/`, `cache/`, `consensus/` and `network/` before any store file is created and refuses to start when it finds one of them without a v2 store.
 - **Crash safety:** `crates/zenon-store/tests/sigkill_chaos.rs` kills writer processes with `SIGKILL` mid-commit and checks that the reopened store has no corrupt superblocks or `HeightLog` CRC errors and matches the committed state byte for byte.
 
 ## Stack-Safe Wire Decoders

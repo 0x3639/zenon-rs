@@ -203,10 +203,14 @@ async fn run_nets(
         }
         let frontier = match same_frontier(&rpcs).await {
             Some(m) if m.height > last => m,
-            _ => {
-                // Does a net have another chain, or is it only not there yet?
+            same => {
+                // Does a net have another chain, or is it only not there yet? Up to `last` all have
+                // the same one.
                 for net in [1usize, 2] {
-                    if let Ok(Some(split)) = find_split(cluster, from, &rpcs, net).await {
+                    if same.is_some() {
+                        break;
+                    }
+                    if let Ok(Some(split)) = find_split(cluster, last, &rpcs, net).await {
                         match split {
                             Split::LostSlot(kind, text) => {
                                 println!("    One net lost a slot that the others have: {text}.");
@@ -500,24 +504,28 @@ async fn who_made_what(cluster: &MixedCluster, rpc: &RpcClient, from: u64, to: u
             .pack_method(UPDATE_METHOD_NAME, &[])
             .map_err(|e| anyhow!("pack Update: {e}"))?,
     );
-    let page: Value = rpc
-        .call(
-            "ledger.getDetailedMomentumsByHeight",
-            json!([from, to - from + 1]),
-        )
-        .await?;
+    // An answer ends at 10 MB, also if there is more.
+    let mut items = Vec::new();
+    while from + (items.len() as u64) <= to {
+        let next = from + items.len() as u64;
+        let mut page: Value = rpc
+            .call(
+                "ledger.getDetailedMomentumsByHeight",
+                json!([next, (to - next + 1).min(20)]),
+            )
+            .await?;
+        match page["list"].take() {
+            Value::Array(list) if !list.is_empty() => items.extend(list),
+            _ => bail!("{PHASE}: {} does not give momentum {next}", rpc.name),
+        }
+    }
     let mut table: Vec<(String, [usize; 3])> = cluster
         .nodes
         .iter()
         .map(|n| (n.producer_addr.to_string(), [0; 3]))
         .collect();
     let mut updates = Vec::new();
-    for item in page
-        .get("list")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for item in &items {
         let producer = item
             .pointer("/momentum/producer")
             .and_then(Value::as_str)

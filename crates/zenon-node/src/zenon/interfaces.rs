@@ -36,7 +36,7 @@ define_error! {
         #[from]
         Pillar(err: PillarError) => "{err}",
         Subscribe(msg: String) => "subscribe server error: {msg}",
-        /// The data directory holds a go-zenon LevelDB or a zenon-rs v1 `fjall` database that
+        /// The data directory holds the database of a Go node or of zenon-rs v1 that
         /// the v2 `zenon-store` cannot read (see [`crate::zenon::legacy_db`]).
         LegacyDataDir(msg: String) => "{msg}",
         Other(msg: String) => "{msg}",

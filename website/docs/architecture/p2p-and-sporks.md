@@ -38,7 +38,7 @@ Because nobody answers for a relayed momentum, its hash, signature and producer 
 
 ## Implemented Sporks (8 / 8)
 
-All eight implemented protocol sporks match `go-zenon/dev` activation heights, delay windows, and consensus rules identically:
+All eight implemented protocol sporks match `go-zenon-v1` activation heights, delay windows, and consensus rules identically:
 
 | # | Spork | Key Protocol Behavior |
 |---:|---|---|
@@ -53,4 +53,4 @@ All eight implemented protocol sporks match `go-zenon/dev` activation heights, d
 
 ### Emergency Unknown-Spork Halt
 
-If `SporkAddress` activates a spork ID not implemented in the binary, `add_momentum_transaction` rolls back momentum `enforcementHeight` before committing (leaving the canonical frontier at `enforcementHeight - 1`), halting momentum progression identically across `go-zenon` and `zenon-rs` until operators upgrade.
+If `SporkAddress` activates a spork ID not implemented in the binary, `add_momentum_transaction` rolls back momentum `enforcementHeight` before committing (leaving the canonical frontier at `enforcementHeight - 1`), halting momentum progression identically across `go-zenon-v1` and `zenon-rs` until operators upgrade.

@@ -62,7 +62,7 @@ Against `go-zenon-v1` `0839de28` (`dev` with pull request #239) on 2026-12-29, a
 - Go, Rust and mixed pillars made the same chain;
 - while the net was whole, no pillar lost a slot: Go made 145, Rust 134.
 
-Six seeds with earlier versions of the suite, against `5bc3368`, had no finding either.
+That was seed 2390. The seeds 1618, 31415 and 4242, against `5bc3368` and with 171 attacks, had no finding either, nor had five runs with earlier, less strict versions of the suite.
 
 The suite found two differences, which are fixed.
 

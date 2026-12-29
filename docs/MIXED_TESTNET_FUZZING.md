@@ -182,18 +182,34 @@ The whole suite as it is described here, seed `2390`, `zenon-rs` `2673ed99`, 87 
 
 ### `go-zenon-v1` `5bc3368`, 2026-12-28
 
-The whole suite before pull request #239, with 171 attacks, seed `4242`, `zenon-rs` `86563617`, 82 minutes on one Mac (arm64): all eleven phases, **no finding**.
+The whole suite before pull request #239, with 171 attacks, seed `1618`, `zenon-rs` `b9824c34`, 81 minutes on one Mac (arm64): all eleven phases, **no finding**. The node of `b9824c34` is the one that came into `dev` with PR #57: the later commits of that PR changed only the suite.
 
-- 107,597 questions in 20 comparisons: none answered differently, and none put again.
-- 13 comparisons of the whole state, the largest with 9,756 entries: all equal.
-- 241 texts on 11 WebSocket streams of six nodes: no stream differs.
+- 106,484 questions in 20 comparisons: none answered differently, and none put again.
+- 13 comparisons of the whole state, the largest with 9,246 entries: all equal.
+- 243 texts on 11 WebSocket streams of six nodes: no stream differs.
 - 171 attacks of a hostile peer: both nodes do what `go-zenon-v1` does, and for the same reason. Only for the momentum with a block and two faults `zenon-rs` names the other one ([section 5](#5-what-may-differ)).
-- 27 of 27 blocks that break a rule are refused with the same text. Of 240 broken contract calls both kinds refuse 220 and accept 20. 15 of 15 races between two spends end with one winner on all six nodes.
-- `rs1` undid 12 momentums while it ran, and then `go1` 20.
+- 27 of 27 blocks that break a rule are refused with the same text. Of 240 broken contract calls both kinds refuse 222 and accept 18. 15 of 15 races between two spends end with one winner on all six nodes.
+- `rs1` undid 12 momentums while it ran, and then `go1` 18.
 - Six Go, six Rust and three and three pillars make the same chain from height 292 to 314, with the first five `Update()` calls at 301.
 - Each kind takes the whole chain from only the other kind, over legacy devp2p, over libp2p, and after a rollback by 120.
-- Slots of the whole net: Go made 121 and lost none, Rust made 122 and lost none.
-- All six halt at height 317 with exit code 2, before the unknown spork at 318, also when they are started again.
+- Slots of the whole net: Go made 123 and lost none, Rust made 121 and lost none.
+- All six halt at height 315 with exit code 2, before the unknown spork at 316, also when they are started again.
+
+Two seeds had run before with the same attacks and comparisons, all eleven phases, **no finding**. After them only waiting times and small checks of the suite changed. Seed `31415` ran with the same node. That of seed `4242` was an older one, without PR #55 (a panic stops the node) and PR #56 (faster sync, less memory).
+
+| | Seed `31415` | Seed `4242` |
+|---|---:|---:|
+| `zenon-rs` | `b9824c34` | `86563617` |
+| Minutes | 79 | 82 |
+| Questions in 20 comparisons, answered differently | 107,168, 0 | 107,597, 0 |
+| Comparisons of the whole state, different | 13, 0 | 13, 0 |
+| Entries in the largest state | 9,815 | 9,756 |
+| WebSocket texts, streams that differ | 241, 0 | 241, 0 |
+| Attacks of a hostile peer | 171 | 171 |
+| Broken contract calls: both refuse, both accept | 221, 19 | 220, 20 |
+| Momentums that `rs1` and then `go1` undid while they ran | 12, 18 | 12, 20 |
+| Slots of the whole net: Go made and lost | 124, 0 | 121, 0 |
+| Slots of the whole net: Rust made and lost | 116, 0 | 122, 0 |
 
 The attacks alone (`--hostile-peer-only ""`) also ran on the chains of the seeds `7` and `2026`, with the same result: 171 attacks each, **no finding**.
 

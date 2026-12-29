@@ -6,7 +6,7 @@ sidebar_position: 3
 
 # Concurrency & Ownership Model
 
-`zenon-rs` translates `go-zenon`'s goroutines and `sync.Mutex` fields into explicit Rust ownership, a strict ascending lock hierarchy, and zero mutable process-globals. The per-struct mapping (Go concurrency model, Rust owner, lock types, ranks and invariants) is specified in `OWNERSHIP.tsv`.
+`zenon-rs` translates the Go node's goroutines and `sync.Mutex` fields into explicit Rust ownership, a strict ascending lock hierarchy, and zero mutable process-globals. The per-struct mapping (Go concurrency model, Rust owner, lock types, ranks and invariants) is specified in `OWNERSHIP.tsv`.
 
 ## Lock Primitives and Rank Checking
 
@@ -55,15 +55,15 @@ Key invariants:
 
 ```text
 Node::new    <DataDir>/.lock (DirLock)
-             -> ZenonImpl::new: refuse go-zenon LevelDB / zenon-rs v1 fjall data dirs,
+             -> ZenonImpl::new: refuse the data dirs of Go nodes and of zenon-rs v1,
                 then open zenon-store under <DataDir>/nom, commit or check the genesis,
                 and build Chain and the rest of the core
              -> wallet directory, producer keyfile
-             -> SwitcherServer + Libp2pSpork activation listener
+             -> SwitcherServer, which asks the chain itself whether Libp2pSpork is active
 
 Node::start  Zenon::init  (chain -> consensus -> event printer -> subscribe -> pillar)
              -> Zenon::start (chain -> consensus -> event printer -> subscribe
-                              -> spork listener -> protocol)
+                              -> protocol)
              -> HTTP / WebSocket RPC
              -> pillar producer
              -> P2P SwitcherServer LAST
@@ -72,12 +72,20 @@ Node::stop   pillar producer
              -> HTTP / WebSocket RPC (end the calls, stop accepting, force-close connections
                 after 1 s, wait until no call runs)
              -> P2P SwitcherServer
-             -> Zenon::stop (subscribe -> protocol -> spork listener -> event printer
+             -> Zenon::stop (subscribe -> protocol -> event printer
                              -> task group -> consensus
                              -> Chain::stop: Stage-5 drain + store close)
              -> wallet manager
              -> release DirLock
 ```
+
+**Large merges have a thread of their own:** a commit merges only small runs of the `WriteOnceStore`; `zenon-store-merger` merges large ones beside it, and the next commit puts the result in their place. A stop ends a merge that is under way. A rollback lets it go on, and puts what it deletes in front of it.
+
+## A Panic Stops the Node
+
+As in `go-zenon-v1`, a panic in any task ends the process: `znnd` logs it, stops, and exits with code `2`. Only code that runs inside of `zenon_common::panics::recover` is an exception, and that is where `go-zenon-v1` recovers too, for example around a JSON-RPC handler or the run of the VM on an account-block.
+
+## Stopping
 
 `Node::stop` is idempotent, runs every step even when an earlier one fails, and joins the errors. RPC stops before any storage closes, so no in-flight handler reads a closed store.
 

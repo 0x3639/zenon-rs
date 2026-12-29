@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering Rules for `zenon-rs`
 
-`zenon-rs` `dev` must behave byte-for-byte like [`0x3639/go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) `dev` (currently commit `5bc3368fc87ada94394dfddb98320757bac3db65`): wire, logical storage keys, `ChangesHash`, consensus, JSON-RPC, config and genesis.
+`zenon-rs` `dev` must behave byte-for-byte like [`0x3639/go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) `dev` (currently commit `5bc3368fc87ada94394dfddb98320757bac3db65`): wire, logical storage keys, `ChangesHash`, consensus, JSON-RPC, config and genesis. Pull request #239 of `go-zenon-v1` (`0839de28`, momentums that are passed on) is already followed here, although it is not in its `dev` yet.
 
 **`go-zenon-v1` is the only behaviour reference.** This workspace started as a port of `zenon-network/go-zenon` (`175f3056`), and `PORTING.md`, comments and tests still cite it. That repository is history, not an authority or a tiebreaker: where the two Go nodes differ, follow `go-zenon-v1`, on both sides of every spork gate. "Matches go-zenon" is never a reason to keep a difference. Accepted differences are limited to what comes from another storage engine or language runtime: the physical on-disk layout (`zenon-store` instead of Pebble), Pebble-only tuning, and Go runtime facilities such as `pprof`, goroutine counts and garbage-collector statistics. None of them may change consensus, wire bytes, `ChangesHash`, or the shape and meaning of an RPC reply.
 
@@ -68,7 +68,7 @@ All rules in Sections 1–5 remain strictly binding. The phase schedule and the 
 
 - **Governing Spec & Commit-0 Ledgers:** [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md) governs the v2 bottom-up re-architecture (`Phases 0–8`) while preserving 100% byte-for-byte consensus, wire, storage-key, `ChangesHash`, crypto, spork, and Bend 2.0.40 parity with [`PORTING.md`](PORTING.md). Consult the committed Commit-0 ledgers before editing their domains:
   - [`docs/NUMERIC_BOUNDS.md`](docs/NUMERIC_BOUNDS.md) — proved bit-widths, `Div` vs `Quo` sites, and `Uint<N>`/`Int<N>`/`WireInt` rules.
-  - [`docs/DEAL_WITH_ERR_LEDGER.md`](docs/DEAL_WITH_ERR_LEDGER.md) — all 252 Go `DealWithErr` sites mapped to 3-way `ExecError` (`Revert` / `VmRunPanic` / `FatalStore`) and the 7 retained `Supervisor` `catch_unwind` boundaries (Phase 4 gate).
+  - [`docs/DEAL_WITH_ERR_LEDGER.md`](docs/DEAL_WITH_ERR_LEDGER.md) — all 252 Go `DealWithErr` sites mapped to 3-way `ExecError` (`Revert` / `VmRunPanic` / `FatalStore`) (Phase 4 gate). Of the 7 `catch_unwind` boundaries of `Supervisor` that it lists, only the run of the VM on an account-block still recovers; a panic anywhere else stops the node.
   - [`docs/BUG_CATALOG.md`](docs/BUG_CATALOG.md) — subject-anchored + full-history `go-zenon` & `zenon-rs` bug catalog with explicit `INCLUDE`/`EXCLUDE` verdicts.
   - [`docs/TEST_MIGRATION_LEDGER.md`](docs/TEST_MIGRATION_LEDGER.md) — complete test inventory across all workspace crates.
   - [`docs/BASELINE_MANIFEST.md`](docs/BASELINE_MANIFEST.md) — pre-Phase-0 Go & v1 benchmark baselines, deterministic archives, and falsifiable pass-line floors.
@@ -80,6 +80,6 @@ All rules in Sections 1–5 remain strictly binding. The phase schedule and the 
   - During **Phases 0–6**, validate the migrated crate prefix `L0..Lk` with `cargo check/clippy/test --locked -p <crate>... --all-targets`, `cargo fmt --all -- --check` (using frozen `rustfmt.toml`), `python3 scripts/check_dag.py --phase <pre0|0..8>`, `python3 scripts/mutate_check.py --self-test` (or `--spec <spec>`), `python3 scripts/loc_audit.py`, and `NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh` (plus layer-local Bend trace runners). Unmigrated upper crates (`Lk+1..L9.5`) may be temporarily broken until their phase lands.
   - Starting in **Phase 7**, restore full Section 4 `--workspace` checks across all crates; **Phase 8** enforces all 5 release gates in `docs/ARCHITECTURE_UPGRADE_PLAN.md` §8.3.
 - **Test Migration Ledger & Non-Gameable LOC Discipline:**
-  - **NEVER** delete, weaken, or skip any test without updating its row in [`docs/TEST_MIGRATION_LEDGER.md`](docs/TEST_MIGRATION_LEDGER.md) (`PORTED -> <target>` or `OBSOLETE (<reason + behavioral replacement>)`) and receiving Fable 5.2 review sign-off.
+  - **NEVER** delete, weaken, or skip any test without updating its row in [`docs/TEST_MIGRATION_LEDGER.md`](docs/TEST_MIGRATION_LEDGER.md) (`PORTED -> <target>` or `OBSOLETE (<reason + behavioral replacement>)`) and a review that approves it (Section 5; Fable 5.2 on the v2 branch).
   - Non-test code-only LOC (`scripts/loc_audit.py` under frozen `rustfmt.toml`) is a reported target (`-50%` aspirational); it **NEVER** justifies dropping a test, Bend law, mutant, validation check, or parity guard.
 - **Mandatory Adversarial Review Gate:** Every commit / phase PR on `refactor/v2-architecture` requires **Fable 5.2 xHigh adversarial review sign-off** before advancing to the next phase.
