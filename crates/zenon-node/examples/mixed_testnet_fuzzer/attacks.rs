@@ -1276,6 +1276,15 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
     all.push(served(name.to_owned(), &forged, IN_THE_FUTURE)?);
     let wanted = refuses(asked_for(hash), refused(hash, IN_THE_FUTURE));
     all.push(claims(name, &forged, wanted));
+    // No clock will ever show this time, and it lies between two slots, which are nobody's.
+    let distant = head.timestamp_unix + (1 << 63) / 10 * 10 + 1;
+    let distant = signed(child(head, &material.variables, distant), &material.elected);
+    let hash = distant.momentum.hash;
+    let name = "one of the distant future";
+    all.push(pushed(name.to_owned(), &distant, IN_THE_FUTURE)?);
+    all.push(served(name.to_owned(), &distant, IN_THE_FUTURE)?);
+    let wanted = refuses(asked_for(hash), refused(hash, IN_THE_FUTURE));
+    all.push(claims(name, &distant, wanted));
 
     // What does not lie on the head is no error. The node asks for what lies between. The peer has the
     // parent of what it passed on, but not surely the momentum itself. The first one is not even
@@ -1808,10 +1817,10 @@ mod tests {
                 names.push(attack.name.clone());
             }
         }
-        // The good momentum with a wrong seal, on three ways, the first one of three side chains, and
-        // the one that is early, by two pillars on three ways.
-        assert_eq!(found.len(), 3, "{names:?}");
-        assert_eq!(names.len(), (13 + 4 + 4) + 3 + 2 * 3, "{names:?}");
+        // The good momentum with a wrong seal, on three ways, the first one of three side chains, the
+        // one that is early, by two pillars on three ways, and the one of the distant future.
+        assert_eq!(found.len(), 4, "{names:?}");
+        assert_eq!(names.len(), (13 + 4 + 4) + 3 + 2 * 3 + 3, "{names:?}");
     }
 
     #[test]
