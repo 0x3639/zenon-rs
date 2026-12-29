@@ -581,7 +581,7 @@ pub async fn same_frontier(rpcs: &[RpcClient]) -> Option<RpcMomentum> {
 }
 
 /// The slot of a time in milliseconds, and how far into it that is.
-fn slot_of(ms: i64) -> (i64, i64) {
+pub fn slot_of(ms: i64) -> (i64, i64) {
     (ms.div_euclid(10_000), ms.rem_euclid(10_000))
 }
 

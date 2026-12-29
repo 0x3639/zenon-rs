@@ -19,7 +19,7 @@ use zenon_common::encoding::base64::encode_base64_std;
 use zenon_common::types::PILLAR_CONTRACT;
 
 use crate::cluster::{MixedCluster, NodeImpl};
-use crate::compare::{first_difference, now_ms, quiet_frontier, same_frontier};
+use crate::compare::{first_difference, now_ms, quiet_frontier, same_frontier, slot_of};
 use crate::nets::{copy_chain, rollback_line, stop_nodes, SideNode};
 use crate::rpc_client::RpcClient;
 use crate::shim::{join_all, Result, StdRng};
@@ -143,21 +143,34 @@ async fn find_split(
     Ok(None)
 }
 
+/// Whether a block that is sent at `now` is with every node before the next momentum, when they were
+/// asked for their frontiers at `asked` (in milliseconds). Not in another slot, and not when less
+/// than 4 s of it are left.
+fn in_time_for_all(asked: i64, now: i64) -> bool {
+    let (slot, into) = slot_of(now);
+    slot == slot_of(asked).0 && (300..=6_000).contains(&into)
+}
+
 /// Waits for a moment at which a block reaches every node before the next momentum: all have the
 /// same frontier, and more than a third of the slot is left. A block that comes when a slot begins
 /// would be in the momentum of one net and not in that of another. `false`: the nodes have no common
 /// frontier for 25 s, so the nets are no longer the same.
 async fn wait_until_a_block_reaches_all(rpcs: &[RpcClient]) -> bool {
     let until = Instant::now() + Duration::from_secs(25);
-    while !(300..=6_000).contains(&now_ms().rem_euclid(10_000))
-        || same_frontier(rpcs).await.is_none()
-    {
+    loop {
+        let asked = now_ms();
+        // Their answers can take a while, so the time counts before and after them.
+        if in_time_for_all(asked, asked)
+            && same_frontier(rpcs).await.is_some()
+            && in_time_for_all(asked, now_ms())
+        {
+            return true;
+        }
         if Instant::now() > until {
             return false;
         }
         sleep(Duration::from_millis(50)).await;
     }
-    true
 }
 
 /// Runs the three nets up to `until`, with the same user blocks for all. `Ok(false)`: a net lost a
@@ -267,6 +280,30 @@ async fn until_into_a_slot(ms: i64) -> i64 {
     slot / 1000
 }
 
+/// Whether the chain of a node has the momentum of `slot` (in seconds). It is asked until it has, or
+/// until 9 s of the slot are over: a node that has just started may not answer at once.
+async fn made_slot(rpc: &RpcClient, slot: i64) -> Result<bool> {
+    loop {
+        let in_time = now_ms() < slot * 1000 + 9_000;
+        match rpc.frontier_momentum().await {
+            Ok(mut m) => {
+                // An answer that took long can be of a later slot.
+                while m.timestamp > slot {
+                    m = rpc.momentum_at(m.height - 1).await?;
+                }
+                if m.timestamp == slot || !in_time {
+                    return Ok(m.timestamp == slot);
+                }
+            }
+            Err(e) if !in_time => {
+                bail!("{PHASE}: {} does not answer in its slot: {e}", rpc.name)
+            }
+            Err(_) => {}
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Starts a pillar in its own slot. go-zenon-v1 looks every 250 ms whose slot it is, so the pillar
 /// makes the momentum of the slot that it is started in, when 3 s of it are not over.
 ///
@@ -318,9 +355,9 @@ async fn own_slot(cluster: &mut MixedCluster) -> Result<()> {
         for n in &mut nodes {
             n.start()?;
         }
-        sleep(Duration::from_millis((5_000 - ms) as u64)).await;
-        for (n, made) in nodes.iter().zip(&mut made) {
-            made.push(n.rpc.frontier_momentum().await?.timestamp as i64 == slot);
+        let there = join_all(nodes.iter().map(|n| made_slot(&n.rpc, slot)).collect()).await;
+        for (there, made) in there.into_iter().zip(&mut made) {
+            made.push(there?);
         }
         stop_nodes(&mut nodes);
     }
@@ -627,4 +664,21 @@ pub async fn run_phase_9(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
         format!("{ATTEMPTS} attempts"),
     );
     bail!("{PHASE}: no attempt gave three nets with the same slots");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_is_not_sent_when_the_answers_took_too_long() {
+        let slot = 1_798_479_480_000;
+        assert!(in_time_for_all(slot + 300, slot + 300));
+        assert!(in_time_for_all(slot + 300, slot + 6_000));
+        // The next momentum is near.
+        assert!(!in_time_for_all(slot + 5_900, slot + 6_001));
+        // The frontiers are those of an earlier slot.
+        assert!(!in_time_for_all(slot + 5_900, slot + 10_500));
+        assert!(!in_time_for_all(slot, slot + 299));
+    }
 }

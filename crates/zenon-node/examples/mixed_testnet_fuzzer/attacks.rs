@@ -203,9 +203,10 @@ fn as_many_as_fit(asked: &[Hash], payload: &[u8]) -> std::result::Result<(), Str
     });
     let [all, last] = sizes;
     let full = all > SOFT_LIMIT && all - last <= SOFT_LIMIT;
+    let most = asked.len().min(MAX_BLOCKS);
     let ends_right = match got.len() {
-        n if n == asked.len() || n == MAX_BLOCKS => all - last <= SOFT_LIMIT,
-        n => n < MAX_BLOCKS && full,
+        n if n == most => all - last <= SOFT_LIMIT,
+        n => n < most && full,
     };
     if ends_right {
         Ok(())
@@ -1906,6 +1907,7 @@ mod tests {
         assert!(as_many_as_fit(&hashes, &raw(128)).is_ok());
         assert!(as_many_as_fit(&hashes, &raw(127)).is_err());
         assert!(as_many_as_fit(&hashes, &raw(129)).is_err());
+        assert!(as_many_as_fit(&hashes, &raw(200)).is_err());
         assert!(as_many_as_fit(&hashes, &raw(0)).is_err());
         assert!(as_many_as_fit(&hashes[..60], &raw(60)).is_ok());
         assert!(as_many_as_fit(&hashes[..60], &raw(1)).is_err());

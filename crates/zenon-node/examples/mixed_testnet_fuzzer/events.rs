@@ -1,22 +1,25 @@
 //! Whole-text comparison of what the nodes push over WebSocket.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::timeout_at;
 use zenon_common::types::Address;
 use zenon_node::rpc::transport::ws::{self, Message};
 
 use crate::cluster::MixedCluster;
-use crate::compare::{first_difference, quiet_frontier};
+use crate::compare::{first_difference, quiet_frontier, same_frontier};
 use crate::rpc_client::RpcClient;
 use crate::shim::Result;
 
 /// Largest WebSocket message that the recorder takes.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// How long a node may take for the answer to one subscription.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 /// The texts of one stream, in the order in which they came.
 type Texts = BTreeMap<String, Vec<String>>;
@@ -31,13 +34,14 @@ pub struct Recorder {
     tasks: Vec<JoinHandle<Result<Texts>>>,
 }
 
-/// Subscribes to `streams` at `url` and records until `stop` says so. It answers the pings of the
-/// node, which ends the connection of a client that it does not hear. Each node invents its own
+/// Subscribes to `streams` at `url` and records until `stop` says so. Each subscription has to be
+/// answered `within` this time, whatever else the node sends. It answers the pings of the node, which ends the connection of a client that it does not hear. Each node invents its own
 /// subscription ids, so the texts of a stream hold its name instead. The answers to the subscriptions
 /// are kept too, with the form of the id ([`form_of`]).
 async fn record(
     url: String,
     streams: Vec<Vec<String>>,
+    within: Duration,
     mut stop: watch::Receiver<bool>,
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> Result<Texts> {
@@ -52,8 +56,9 @@ async fn record(
         conn.send(Message::Text(request.to_string().into_bytes()))
             .await?;
         let label = params.join(" ");
+        let until = tokio::time::Instant::now() + within;
         let id = loop {
-            match timeout(Duration::from_secs(10), conn.recv()).await {
+            match timeout_at(until, conn.recv()).await {
                 Ok(Some(Ok(Message::Text(t)))) => {
                     let text = String::from_utf8_lossy(&t).into_owned();
                     let v: Value = serde_json::from_str(&text)?;
@@ -140,7 +145,25 @@ impl Recorder {
                 a.to_string(),
             ]);
         }
-        quiet_frontier(&rpcs, Duration::from_secs(60)).await?;
+        let until = Instant::now() + Duration::from_secs(120);
+        loop {
+            let before = quiet_frontier(&rpcs, Duration::from_secs(60)).await?;
+            let recorder = Self::subscribe(rpcs.clone(), &streams).await;
+            // A momentum that comes while they subscribe is pushed by some of them only.
+            if same_frontier(&rpcs)
+                .await
+                .is_some_and(|m| m.hash == before.hash)
+            {
+                return Ok(recorder);
+            }
+            if Instant::now() > until {
+                bail!("a momentum came each time while the nodes were subscribed to");
+            }
+        }
+    }
+
+    /// Returns when all `rpcs` have answered the subscriptions to all `streams`.
+    async fn subscribe(rpcs: Vec<RpcClient>, streams: &[Vec<String>]) -> Self {
         let (stop, stopped) = watch::channel(false);
         let mut tasks = Vec::new();
         let mut waits = Vec::new();
@@ -149,7 +172,8 @@ impl Recorder {
             waits.push(rx);
             tasks.push(tokio::spawn(record(
                 r.ws_url.clone(),
-                streams.clone(),
+                streams.to_vec(),
+                ANSWER_WITHIN,
                 stopped.clone(),
                 tx,
             )));
@@ -157,7 +181,7 @@ impl Recorder {
         for w in waits {
             let _ = w.await; // a recorder that failed says so in `finish`
         }
-        Ok(Self { rpcs, stop, tasks })
+        Self { rpcs, stop, tasks }
     }
 }
 
@@ -223,7 +247,54 @@ impl MixedCluster {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    /// Takes one WebSocket connection, sends a ping every 20 ms and answers nothing.
+    async fn only_pings(listener: TcpListener) {
+        let (mut tcp, _) = listener.accept().await.expect("a connection");
+        let mut request = String::new();
+        let mut buf = [0u8; 4096];
+        while !request.ends_with("\r\n\r\n") {
+            let n = tcp.read(&mut buf).await.expect("a request");
+            request.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        let key = request
+            .lines()
+            .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+            .expect("a key");
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            ws::accept_key(key.as_bytes())
+        );
+        tcp.write_all(head.as_bytes()).await.expect("sent");
+        let ping = ws::encode_frame(9, b"", None);
+        while tcp.write_all(&ping).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pings_do_not_give_a_node_more_time_for_its_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let url = format!("ws://{}", listener.local_addr().expect("an address"));
+        let node = tokio::spawn(only_pings(listener));
+        let (_stop, stopped) = watch::channel(false);
+        let (ready, _) = tokio::sync::oneshot::channel();
+        let streams = vec![vec!["momentums".to_owned()]];
+        let within = Duration::from_millis(300);
+        let recording = record(url.clone(), streams, within, stopped, ready);
+        let e = tokio::time::timeout(Duration::from_secs(20), recording)
+            .await
+            .expect("it gives up")
+            .expect_err("no answer")
+            .to_string();
+        let wanted = format!("{url} does not answer the subscription momentums: ");
+        assert!(e.starts_with(&wanted), "{e}");
+        node.abort();
+    }
 
     #[test]
     fn only_an_id_with_the_form_of_go_zenon_v1_is_like_another() {

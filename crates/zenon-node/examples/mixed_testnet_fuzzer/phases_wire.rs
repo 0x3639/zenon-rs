@@ -350,9 +350,13 @@ fn next_elected(cluster: &MixedCluster, head: &RpcMomentum) -> Result<Option<usi
 /// A block of an account that is not used otherwise in phase 6, which waits for its momentum in both
 /// nodes. It has what a pillar adds to a block when it executes it.
 ///
-/// `None`: one of an earlier attack still waits. Only the first one of an account can be the next in
-/// a momentum.
-async fn waiting_block(cluster: &MixedCluster, rpcs: &[RpcClient]) -> Result<Option<AccountBlock>> {
+/// `None`: one of an earlier attack still waits, and only the first one of an account can be the next
+/// in a momentum. Or `head` is no longer the frontier, so a momentum may have the block already.
+async fn waiting_block(
+    cluster: &MixedCluster,
+    rpcs: &[RpcClient],
+    head: &RpcMomentum,
+) -> Result<Option<AccountBlock>> {
     let user = &cluster.users[USER + 1];
     for rpc in rpcs {
         if !rpc.unconfirmed_blocks(user.address).await?.is_empty() {
@@ -381,6 +385,9 @@ async fn waiting_block(cluster: &MixedCluster, rpcs: &[RpcClient]) -> Result<Opt
             let waiting = rpc.unconfirmed_blocks(user.address).await?;
             if let Some(b) = waiting.into_iter().find(|b| b["hash"] == text.as_str()) {
                 break b;
+            }
+            if rpc.frontier_momentum().await?.hash != head.hash {
+                return Ok(None);
             }
             if Instant::now() > until {
                 bail!("{} does not get the block {text}", rpc.name);
@@ -455,7 +462,7 @@ async fn between_momentums(
             )
             .await?;
         let waiting = match with_block {
-            true => waiting_block(cluster, rpcs).await?,
+            true => waiting_block(cluster, rpcs, &head).await?,
             false => Some(good_block.clone()),
         };
         let Some(waiting) = waiting else {
