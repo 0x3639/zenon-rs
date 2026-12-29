@@ -32,9 +32,9 @@ A peer that serves an invalid momentum when it is asked for it, after an announc
 Two cases are held against nobody:
 
 - **A momentum that a peer passed on without being asked.** `go-zenon` up to v0.0.10 forwards a momentum before it looks at more than the parent, so the sender is usually an honest relay. The message only shows that the peer holds the parent. If the node does not import the momentum, it may ask the peer for its chain once it has caught up with that parent, and takes an empty answer for "I don't have it either".
-- **A momentum that is ahead of the local clock**, if the producer elected for its slot signed it. It is valid moments later.
+- **A momentum that is ahead of the local clock**, if the producer elected for its slot signed it. Its time may be right moments later, and the node then checks it like any other.
 
-Because nobody answers for a relayed momentum, its hash, signature and producer are checked before any work on its account blocks, and at most 16 of a peer wait in the queue.
+Because nobody answers for a relayed momentum, its hash, signature, list of account blocks and producer are checked before the blocks themselves are verified or executed, and at most 16 of a peer wait in the queue.
 
 ## Implemented Sporks (8 / 8)
 

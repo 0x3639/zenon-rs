@@ -105,11 +105,12 @@ async fn requested_momentum_is_queued_behind_a_gossiped_copy() {
             *e.imported.lock().unwrap() == [h, hash(2)]
         })
         .await;
+        // A momentum leaves the queue only after `on_imported`.
+        e.f.stop().await;
         let failed = e.relay_failures.lock().unwrap().clone();
         assert_eq!(failed.is_empty(), good_copy);
         assert!(e.failures.lock().unwrap().is_empty());
         assert!(e.f.inner.state.lock().queued_by_hash.is_empty());
-        e.f.stop().await;
     }
 }
 

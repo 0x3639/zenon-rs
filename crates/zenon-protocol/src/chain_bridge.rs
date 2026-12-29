@@ -417,8 +417,8 @@ impl ChainBridgeImpl {
     /// Checks a momentum that a peer merely relayed, if it extends the frontier of `store`, and
     /// reports whether it does (`checkRelayed`).
     ///
-    /// Nobody answers for a relayed momentum, so this comes before any work on its account-blocks:
-    /// otherwise anyone could have this node verify the blocks of worthless momentums for free.
+    /// Nobody answers for a relayed momentum, so this comes before its account-blocks are verified
+    /// or executed: otherwise anyone could have this node do that for worthless momentums for free.
     fn check_relayed(
         &self,
         store: &MomentumStore<impl KvRead>,

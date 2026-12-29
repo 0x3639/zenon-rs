@@ -3287,7 +3287,7 @@ Follows go-zenon-v1 PR #239 (`0839de28`). `go-zenon` up to v0.0.10 forwards a mo
 
 - A momentum that a peer passed on is held against nobody. If it is wrong, its hash is remembered as before, provided that the hash decides it. A peer that was asked for the momentum answers for it as before.
 - Such a message raises the known head of the peer to the parent of the momentum. `SyncInfo` and the pillar count known heads only.
-- Hash, signature, prices outside the hash, the list of account blocks, the time of the parent and the elected producer are checked before any work on the account blocks. More than a minute ahead of the clock, not even the producer is looked up.
+- Hash, signature, prices outside the hash, the list of account blocks, the time of the parent and the elected producer are checked before the blocks themselves are verified or executed. More than a minute ahead of the clock, not even the producer is looked up.
 - At most 16 of a peer wait in the queue. A copy that was passed on neither ends the request for an announced momentum with the same hash nor keeps its answer out of the queue.
 - If the node was left without the momentum, a session may ask the peer for it, once the node has what the peer is known to hold. "I have nothing there" is no offence then. The peer is asked twice at most, with a pause of a second and ten times the time that its answer took.
 - A momentum ahead of the clock that the elected producer signed is held against nobody, however it came. In a session, its server is passed over for 30 s.
