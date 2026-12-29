@@ -144,6 +144,10 @@ async fn find_split(
     Ok(None)
 }
 
+/// Nets without a new common momentum for so long make none any more. A slot can stay empty: a pillar
+/// that phase 3 registers has some, and nobody runs it.
+const STANDS_STILL: Duration = Duration::from_secs(300);
+
 /// Milliseconds into a slot at which a block that is sent reaches every node before the next momentum.
 const IN_TIME: RangeInclusive<i64> = 300..=6_000;
 
@@ -188,7 +192,7 @@ async fn run_nets(
     let rpcs: Vec<RpcClient> = nodes.iter().map(|n| n.rpc.clone()).collect();
     let mut rng = StdRng::seed_from_u64(seed ^ 0x5A3E);
     let accounts = cluster.users[0..16].to_vec();
-    let started = Instant::now();
+    let mut moved = Instant::now();
     let mut last = from;
     let mut sent = 0;
     loop {
@@ -221,7 +225,7 @@ async fn run_nets(
                         }
                     }
                 }
-                if started.elapsed() > Duration::from_secs(900) {
+                if moved.elapsed() > STANDS_STILL {
                     bail!("{PHASE}: the nets stand still after h={last}");
                 }
                 sleep(Duration::from_millis(250)).await;
@@ -264,6 +268,7 @@ async fn run_nets(
             }
             sent += 1;
         }
+        moved = Instant::now();
     }
 }
 
