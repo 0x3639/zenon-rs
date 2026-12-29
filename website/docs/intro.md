@@ -6,7 +6,7 @@ sidebar_position: 1
 
 # zenon-rs
 
-**zenon-rs** is a pure-Rust full-node and Pillar validator implementation of the **Zenon Network of Momentum (NoM)**, matched byte for byte to the behaviour of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) (`dev` commit `5bc3368`). It was first ported from [`zenon-network/go-zenon`](https://github.com/zenon-network/go-zenon) (`175f305`).
+**zenon-rs** is a pure-Rust full-node and Pillar validator implementation of the **Zenon Network of Momentum (NoM)**, matched byte for byte to the behaviour of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) (`dev` commit `5bc3368`, and its pull request 239). It was first ported from [`zenon-network/go-zenon`](https://github.com/zenon-network/go-zenon) (`175f305`).
 
 :::warning Early Beta Status
 `zenon-rs` is an **early beta release** intended for testing, auditing, and mixed-network validation. Do not deploy production Pillar keys without independent review and cold backups.

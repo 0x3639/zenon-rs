@@ -271,7 +271,7 @@ jobs:
           cat > release-notes.md <<EOF
           > **Early Beta Testing Release**
           >
-          > \`zenon-rs\` (\`${VERSION}\`, commit \`${GIT_SHA}\`) is an **early beta** pure-Rust full-node and Pillar validator implementation of the Zenon Network of Momentum that matches the behaviour of \`go-zenon-v1\` \`5bc3368\`.
+          > \`zenon-rs\` (\`${VERSION}\`, commit \`${GIT_SHA}\`) is an **early beta** pure-Rust full-node and Pillar validator implementation of the Zenon Network of Momentum that matches the behaviour of \`go-zenon-v1\` \`5bc3368\` and of its pull request 239.
           >
           > These binaries are published for **testing, syncing, and verification**. Do not run production Pillar keys without independent review and verified cold backups.
           >
