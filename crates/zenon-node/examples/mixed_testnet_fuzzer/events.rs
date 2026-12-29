@@ -35,9 +35,10 @@ pub struct Recorder {
 }
 
 /// Subscribes to `streams` at `url` and records until `stop` says so. Each subscription has to be
-/// answered `within` this time, whatever else the node sends. It answers the pings of the node, which ends the connection of a client that it does not hear. Each node invents its own
-/// subscription ids, so the texts of a stream hold its name instead. The answers to the subscriptions
-/// are kept too, with the form of the id ([`form_of`]).
+/// answered `within` this time, whatever else the node sends. It answers the pings of the node, which
+/// ends the connection of a client that it does not hear. Each node invents its own subscription ids,
+/// so the texts of a stream hold its name instead. The answers to the subscriptions are kept too, with
+/// the form of the id ([`form_of`]).
 async fn record(
     url: String,
     streams: Vec<Vec<String>>,
@@ -148,7 +149,7 @@ impl Recorder {
         let until = Instant::now() + Duration::from_secs(120);
         loop {
             let before = quiet_frontier(&rpcs, Duration::from_secs(60)).await?;
-            let recorder = Self::subscribe(rpcs.clone(), &streams).await;
+            let recorder = Self::subscribe(rpcs.clone(), &streams).await?;
             // A momentum that comes while they subscribe is pushed by some of them only.
             if same_frontier(&rpcs)
                 .await
@@ -163,7 +164,7 @@ impl Recorder {
     }
 
     /// Returns when all `rpcs` have answered the subscriptions to all `streams`.
-    async fn subscribe(rpcs: Vec<RpcClient>, streams: &[Vec<String>]) -> Self {
+    async fn subscribe(rpcs: Vec<RpcClient>, streams: &[Vec<String>]) -> Result<Self> {
         let (stop, stopped) = watch::channel(false);
         let mut tasks = Vec::new();
         let mut waits = Vec::new();
@@ -178,10 +179,13 @@ impl Recorder {
                 tx,
             )));
         }
-        for w in waits {
-            let _ = w.await; // a recorder that failed says so in `finish`
+        for (r, (wait, task)) in rpcs.iter().zip(waits.into_iter().zip(&mut tasks)) {
+            if wait.await.is_err() {
+                task.await??; // says why it ended
+                bail!("{} was not recorded", r.name);
+            }
         }
-        Self { rpcs, stop, tasks }
+        Ok(Self { rpcs, stop, tasks })
     }
 }
 
@@ -292,8 +296,26 @@ mod tests {
             .expect_err("no answer")
             .to_string();
         let wanted = format!("{url} does not answer the subscription momentums: ");
-        assert!(e.starts_with(&wanted), "{e}");
+        assert!(e.starts_with(&wanted) && e.contains("Elapsed"), "{e}");
         node.abort();
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_be_recorded_is_an_error_at_once() {
+        // Nobody listens on the port of a client, and nobody else can take it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let there = listener.local_addr().expect("an address");
+        let client = tokio::net::TcpStream::connect(there)
+            .await
+            .expect("a client");
+        let port = client.local_addr().expect("an address").port();
+        let away = RpcClient::new("away", port, port);
+        let streams = [vec!["momentums".to_owned()]];
+        let Err(e) = Recorder::subscribe(vec![away], &streams).await else {
+            panic!("nobody listens there");
+        };
+        let wanted = format!("connect to ws://127.0.0.1:{port}: ");
+        assert!(e.to_string().starts_with(&wanted), "{e}");
     }
 
     #[test]

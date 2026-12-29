@@ -2803,7 +2803,7 @@ The second version (`37fb76c3`) still let some pass:
 | A frontier was kept for the next questions also into another slot | Not longer than its slot, and not in the first second of one |
 | The time limit of a comparison was only looked at when the nodes had no common frontier | It is looked at first |
 
-`cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the 46 unit tests of the suite. They judge wrong answers, wrong sessions, chains with missing slots and wrong dumps. `test.yml` and `znn_builder.yml` run them, since they go through `zenon-node` target by target.
+`cargo test -p zenon-node --example mixed_testnet_fuzzer` runs the 47 unit tests of the suite. They judge wrong answers, wrong sessions, chains with missing slots and wrong dumps. `test.yml` and `znn_builder.yml` run them, since they go through `zenon-node` target by target.
 
 ### 35.2 Momentums With Two Faults
 

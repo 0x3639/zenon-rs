@@ -84,6 +84,19 @@ async fn wait_contract_settle(go: &RpcClient, rs: &RpcClient, send: Hash) -> Res
     Ok(())
 }
 
+/// Waits until the chain of a node has a momentum from after `time` (in seconds), so what expires then
+/// has expired.
+async fn wait_for_chain_time(rpc: &RpcClient, time: i64) -> Result<()> {
+    let start = std::time::Instant::now();
+    while rpc.frontier_momentum().await?.timestamp <= time {
+        if start.elapsed() >= 2 * CONFIRM_TIMEOUT {
+            bail!("{}: the chain does not get past {time}", rpc.name);
+        }
+        sleep(Duration::from_secs(3)).await;
+    }
+    Ok(())
+}
+
 fn pack(abi: &zenon_abi::abi::AbiContract, method: &str, args: &[AbiValue]) -> Result<Vec<u8>> {
     abi.pack_method(method, args)
         .map_err(|e| anyhow!("ABI pack {method}: {e}"))
@@ -1571,11 +1584,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         )
         .await?;
     // Wait until chain timestamp passes expirationTime, then Reclaim!
-    let mut cur_ts = fm2.timestamp;
-    while cur_ts <= fm2.timestamp + 25 {
-        sleep(Duration::from_secs(3)).await;
-        cur_ts = go1.frontier_momentum().await?.timestamp;
-    }
+    wait_for_chain_time(&go1, fm2.timestamp + 25).await?;
     let (_, _) = u2
         .send_and_confirm_both(
             &go1,
@@ -1810,11 +1819,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     };
     let reclaim_msg = get_ptlc_reclaim_message(CHAIN_ID, POINT_TYPE_ED25519, &ptlc_entry);
     let reclaim_sig = u4.keypair.sign(&reclaim_msg).to_vec();
-    let mut ts4 = fm4.timestamp;
-    while ts4 <= exp_reclaim {
-        sleep(Duration::from_secs(3)).await;
-        ts4 = rs1.frontier_momentum().await?.timestamp;
-    }
+    wait_for_chain_time(&rs1, exp_reclaim).await?;
     // Standard Reclaim without signature fails when reclaim lock is set; ReclaimWithSignature succeeds!
     let (_, _) = u2
         .send_and_confirm_both(

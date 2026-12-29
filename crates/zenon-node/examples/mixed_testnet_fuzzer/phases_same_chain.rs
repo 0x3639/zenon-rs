@@ -10,6 +10,7 @@
 //! The nets start below height 300, where the contracts are updated for the first time, and after
 //! epoch 0 has ended, so the updates pay the rewards of a real epoch.
 
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -19,7 +20,7 @@ use zenon_common::encoding::base64::encode_base64_std;
 use zenon_common::types::PILLAR_CONTRACT;
 
 use crate::cluster::{MixedCluster, NodeImpl};
-use crate::compare::{first_difference, now_ms, quiet_frontier, same_frontier, slot_of};
+use crate::compare::{both_in_slot, first_difference, now_ms, quiet_frontier, same_frontier};
 use crate::nets::{copy_chain, rollback_line, stop_nodes, SideNode};
 use crate::rpc_client::RpcClient;
 use crate::shim::{join_all, Result, StdRng};
@@ -143,13 +144,8 @@ async fn find_split(
     Ok(None)
 }
 
-/// Whether a block that is sent at `now` is with every node before the next momentum, when they were
-/// asked for their frontiers at `asked` (in milliseconds). Not in another slot, and not when less
-/// than 4 s of it are left.
-fn in_time_for_all(asked: i64, now: i64) -> bool {
-    let (slot, into) = slot_of(now);
-    slot == slot_of(asked).0 && (300..=6_000).contains(&into)
-}
+/// Milliseconds into a slot at which a block that is sent reaches every node before the next momentum.
+const IN_TIME: RangeInclusive<i64> = 300..=6_000;
 
 /// Waits for a moment at which a block reaches every node before the next momentum: all have the
 /// same frontier, and more than a third of the slot is left. A block that comes when a slot begins
@@ -159,10 +155,9 @@ async fn wait_until_a_block_reaches_all(rpcs: &[RpcClient]) -> bool {
     let until = Instant::now() + Duration::from_secs(25);
     loop {
         let asked = now_ms();
-        // Their answers can take a while, so the time counts before and after them.
-        if in_time_for_all(asked, asked)
+        if both_in_slot(asked, asked, IN_TIME)
             && same_frontier(rpcs).await.is_some()
-            && in_time_for_all(asked, now_ms())
+            && both_in_slot(asked, now_ms(), IN_TIME)
         {
             return true;
         }
@@ -280,22 +275,22 @@ async fn until_into_a_slot(ms: i64) -> i64 {
     slot / 1000
 }
 
-/// Whether the chain of a node has the momentum of `slot` (in seconds). It is asked until it has, or
-/// until 9 s of the slot are over: a node that has just started may not answer at once.
+/// Whether the chain of a node has the momentum of `slot` (in seconds) when 5 s of the slot are over.
+/// A node that has just started may not answer by then, and has until 9 s are over for that.
 async fn made_slot(rpc: &RpcClient, slot: i64) -> Result<bool> {
     loop {
-        let in_time = now_ms() < slot * 1000 + 9_000;
+        let into = now_ms() - slot * 1000;
         match rpc.frontier_momentum().await {
             Ok(mut m) => {
                 // An answer that took long can be of a later slot.
                 while m.timestamp > slot {
                     m = rpc.momentum_at(m.height - 1).await?;
                 }
-                if m.timestamp == slot || !in_time {
+                if m.timestamp == slot || into >= 5_000 {
                     return Ok(m.timestamp == slot);
                 }
             }
-            Err(e) if !in_time => {
+            Err(e) if into >= 9_000 => {
                 bail!("{PHASE}: {} does not answer in its slot: {e}", rpc.name)
             }
             Err(_) => {}
@@ -664,21 +659,4 @@ pub async fn run_phase_9(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
         format!("{ATTEMPTS} attempts"),
     );
     bail!("{PHASE}: no attempt gave three nets with the same slots");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_block_is_not_sent_when_the_answers_took_too_long() {
-        let slot = 1_798_479_480_000;
-        assert!(in_time_for_all(slot + 300, slot + 300));
-        assert!(in_time_for_all(slot + 300, slot + 6_000));
-        // The next momentum is near.
-        assert!(!in_time_for_all(slot + 5_900, slot + 6_001));
-        // The frontiers are those of an earlier slot.
-        assert!(!in_time_for_all(slot + 5_900, slot + 10_500));
-        assert!(!in_time_for_all(slot, slot + 299));
-    }
 }

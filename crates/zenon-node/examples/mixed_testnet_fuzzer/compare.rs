@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -581,8 +582,15 @@ pub async fn same_frontier(rpcs: &[RpcClient]) -> Option<RpcMomentum> {
 }
 
 /// The slot of a time in milliseconds, and how far into it that is.
-pub fn slot_of(ms: i64) -> (i64, i64) {
+fn slot_of(ms: i64) -> (i64, i64) {
     (ms.div_euclid(10_000), ms.rem_euclid(10_000))
+}
+
+/// Whether `asked` and `now` (in milliseconds) are in the same slot and both `into` it so far. What
+/// nodes said when they were asked at `asked` is of that slot then, however long they took for it.
+pub fn both_in_slot(asked: i64, now: i64, into: RangeInclusive<i64>) -> bool {
+    let ((slot, from), (same, to)) = (slot_of(asked), slot_of(now));
+    slot == same && into.contains(&from) && into.contains(&to)
 }
 
 /// Milliseconds into a slot from which on its momentum is with all nodes.
@@ -601,10 +609,11 @@ pub async fn quiet_frontier(rpcs: &[RpcClient], within: Duration) -> Result<RpcM
     let deadline = Instant::now() + within;
     // Before anything else: nodes that always agree would never come to an end.
     while Instant::now() < deadline {
+        let asked = now_ms();
         if let Some(m) = same_frontier(rpcs).await {
             let now = now_ms();
             let halted = now - m.timestamp * 1000 > 60_000;
-            if halted || (MOMENTUM_THERE..=7_500).contains(&slot_of(now).1) {
+            if halted || both_in_slot(asked, now, MOMENTUM_THERE..=7_500) {
                 return Ok(m);
             }
         }
@@ -911,6 +920,19 @@ mod tests {
         assert!(!still_quiet(slot + 2_000, slot + 22_000));
         // That of this slot is still on its way.
         assert!(!still_quiet(slot, slot + 999));
+    }
+
+    #[test]
+    fn a_frontier_counts_only_in_the_slot_in_which_the_nodes_were_asked() {
+        let slot = 1_798_479_480_000;
+        let quiet = |asked: i64, now: i64| both_in_slot(slot + asked, slot + now, 300..=6_000);
+        assert!(quiet(300, 300));
+        assert!(quiet(300, 6_000));
+        // The next momentum is near.
+        assert!(!quiet(5_900, 6_001));
+        // They were asked before the momentum of the slot was there, or in an earlier slot.
+        assert!(!quiet(299, 2_000));
+        assert!(!quiet(5_900, 12_000));
     }
 
     /// A node with a chain that stands still, which is always quiet.
