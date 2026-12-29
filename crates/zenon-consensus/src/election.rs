@@ -17,6 +17,7 @@ use zenon_common::lru::LruMap;
 use zenon_common::params::ConsensusConfig;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{Ticker, TickerError};
+use zenon_common::time::{system_time_to_unix_secs, unix_secs_to_system_time};
 use zenon_common::types::{
     sort_pdd_by_weight, Address, Hash, HashHeight, PillarDelegation, PillarDelegationDetail,
 };
@@ -278,6 +279,82 @@ impl ElectionManager {
         }))
     }
 
+    /// The pillar elected for the slot that starts exactly at `timestamp_unix`, as seen from
+    /// `momentum_store` (`LegacyDposV1.VerifyMomentumProducer`, `election.VerifySlotProducer`).
+    ///
+    /// Whoever sends a momentum chooses its timestamp, so this counts in seconds that saturate: it
+    /// answers for any time from genesis on, also for one that no [`SystemTime`] can say.
+    pub fn slot_producer_at(
+        &self,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
+        timestamp_unix: u64,
+    ) -> Result<Address, ConsensusError> {
+        let genesis_unix = system_time_to_unix_secs(self.context.genesis_time) as u64;
+        let Some(since_genesis) = timestamp_unix.checked_sub(genesis_unix) else {
+            return Err(ConsensusError::ElectionBeforeGenesis);
+        };
+        let tick_secs = self.context.ticker.interval().as_secs();
+        let tick = since_genesis / tick_secs;
+        let Some(momentum_store) = momentum_store else {
+            return Err(ConsensusError::MissingElectionMomentumStore(tick));
+        };
+
+        let proof_offset = if tick < 2 { 1 } else { (tick - 1) * tick_secs };
+        let proof_unix = genesis_unix.saturating_add(proof_offset);
+        let proof_time = unix_secs_to_system_time(i64::try_from(proof_unix).unwrap_or(i64::MAX));
+        let data = self.election_data(momentum_store, tick, proof_time)?;
+
+        let tick_end =
+            genesis_unix.saturating_add(tick.saturating_add(1).saturating_mul(tick_secs));
+        let in_tick = since_genesis % tick_secs;
+        let slot_secs = self.context.consensus.block_time as u64;
+        if timestamp_unix >= tick_end || !in_tick.is_multiple_of(slot_secs) {
+            return Err(ConsensusError::ProducerNotFoundForTimestamp);
+        }
+        let slot = usize::try_from(in_tick / slot_secs).ok();
+        slot.and_then(|slot| data.producers.get(slot).copied())
+            .ok_or(ConsensusError::ProducerNotFoundForTimestamp)
+    }
+
+    /// Who was elected for `tick`, whose election looks at the last momentum before `proof_time`.
+    fn election_data(
+        &self,
+        momentum_store: &dyn ConsensusMomentumStore,
+        tick: u64,
+        proof_time: SystemTime,
+    ) -> Result<Arc<ElectionData>, ConsensusError> {
+        let proof_block = match get_momentum_before_time(momentum_store, proof_time) {
+            Ok(b) => b,
+            Err(err) => {
+                zerror!(
+                    target: targets::CONSENSUS,
+                    submodule = "election-manager",
+                    reason = %err,
+                    "GetMomentumBeforeTime failed"
+                );
+                return Err(err);
+            }
+        };
+
+        zdebug!(
+            target: targets::CONSENSUS,
+            submodule = "election-manager",
+            tick = tick,
+            hash = %proof_block.hash,
+            "election"
+        );
+
+        self.generate_producers(momentum_store, &proof_block)
+            .inspect_err(|err| {
+                zerror!(
+                    target: targets::CONSENSUS,
+                    submodule = "election-manager",
+                    reason = %err,
+                    "generateProducers failed"
+                );
+            })
+    }
+
     /// The delegations at `proof_id`, if that takes no read of the store:
     /// 1. In-RAM `delegation_details_cache` (O(1), keyed by cryptographic `proof_id.hash`).
     /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
@@ -488,41 +565,7 @@ impl ElectionReader for ElectionManager {
             return Err(ConsensusError::ElectionTickOverflow(tick));
         }
 
-        let proof_time = self.gen_proof_time(tick)?;
-        let proof_block = match get_momentum_before_time(momentum_store, proof_time) {
-            Ok(b) => b,
-            Err(err) => {
-                zerror!(
-                    target: targets::CONSENSUS,
-                    submodule = "election-manager",
-                    reason = %err,
-                    "GetMomentumBeforeTime failed"
-                );
-                return Err(err);
-            }
-        };
-
-        zdebug!(
-            target: targets::CONSENSUS,
-            submodule = "election-manager",
-            tick = tick,
-            hash = %proof_block.hash,
-            "election"
-        );
-
-        let data = match self.generate_producers(momentum_store, &proof_block) {
-            Ok(d) => d,
-            Err(err) => {
-                zerror!(
-                    target: targets::CONSENSUS,
-                    submodule = "election-manager",
-                    reason = %err,
-                    "generateProducers failed"
-                );
-                return Err(err);
-            }
-        };
-
+        let data = self.election_data(momentum_store, tick, self.gen_proof_time(tick)?)?;
         let mut result = gen_election_result(&self.context, tick, &data)?;
 
         // Set name on plan members

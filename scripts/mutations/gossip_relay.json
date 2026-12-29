@@ -466,5 +466,59 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "downloader::tests::relay_test::a_rejected_relay_does_not_end_the_session_quietly"
+  },
+  {
+    "name": "relay_producer_is_looked_up_by_the_clock",
+    "file": "crates/zenon-consensus/src/seal_verifier.rs",
+    "find": "        let elected = self\n            .election_manager\n            .slot_producer_at(store, momentum.timestamp_unix);\n",
+    "replace": "        use crate::election::ElectionReader as _;\n        let time = momentum.timestamp_time();\n        let elected = self\n            .election_manager\n            .election_by_time_at(store, time)\n            .and_then(|election| producer_at(&election, time));\n",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::relayed_momentum::no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger"
+  },
+  {
+    "name": "relay_distant_election_looks_before_genesis",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "i64::try_from(proof_unix).unwrap_or(i64::MAX)",
+    "replace": "proof_unix as i64",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::relayed_momentum::no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger"
+  },
+  {
+    "name": "relay_last_second_is_in_a_slot",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "timestamp_unix >= tick_end || ",
+    "replace": "",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "a_slot_has_its_producer_however_far_ahead_it_is"
+  },
+  {
+    "name": "relay_time_between_slots_is_in_one",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "if timestamp_unix >= tick_end || !in_tick.is_multiple_of(slot_secs) {",
+    "replace": "if timestamp_unix >= tick_end {",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "a_slot_has_its_producer_however_far_ahead_it_is"
+  },
+  {
+    "name": "relay_election_of_the_second_tick_looks_before_genesis",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "if tick < 2 { 1 }",
+    "replace": "if tick < 1 { 1 }",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_producer_of_a_slot_is_the_one_of_the_schedule"
+  },
+  {
+    "name": "relay_election_looks_at_the_last_tick",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "(tick - 1) * tick_secs",
+    "replace": "tick * tick_secs",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "the_producer_of_a_slot_is_the_one_of_the_schedule"
   }
 ]

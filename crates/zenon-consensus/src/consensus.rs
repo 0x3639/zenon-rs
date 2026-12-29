@@ -143,10 +143,7 @@ impl ConsensusImpl {
             Arc::clone(&chain),
             Arc::clone(&db),
         );
-        let seal_verifier = SealVerifier::new(
-            Arc::clone(&chain),
-            Arc::clone(&election_manager) as Arc<dyn ElectionReader>,
-        );
+        let seal_verifier = SealVerifier::new(Arc::clone(&chain), Arc::clone(&election_manager));
 
         Arc::new(Self {
             chain,

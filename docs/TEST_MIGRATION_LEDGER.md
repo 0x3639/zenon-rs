@@ -3282,6 +3282,7 @@ Follows go-zenon-v1 PR #239 (`0839de28`). `go-zenon` up to v0.0.10 forwards a mo
 - At most 16 of a peer wait in the queue. A copy that was passed on neither ends the request for an announced momentum with the same hash nor keeps its answer out of the queue.
 - If the node was left without the momentum, a session may ask the peer for it, once the node has what the peer is known to hold. "I have nothing there" is no offence then. The peer is asked twice at most, with a pause of a second and ten times the time that its answer took.
 - A momentum ahead of the clock that the elected producer signed is held against nobody, however it came. In a session, its server is passed over for 30 s.
+- For this, the producer is looked up at whatever time a momentum claims, also at one that `SystemTime` can't say. `ElectionManager::slot_producer_at` counts in seconds of 64 bits that saturate, as `election.Ticker` does. Through `SystemTime` the lookup would fail from about the year 292 billion on. A failure is held against nobody, so any peer could then keep a node in a sync that never ends.
 - A copy of a momentum that the node has by the time of the import does not count as imported (`ErrBatchAlreadyCanonical`). Nobody looks at such a copy, and we passed it on to our peers, even if its signature had been altered. go-zenon-v1 did not do that before PR #239 either.
 
 The head can move between the check and the insert lock. If it moves to the parent of the momentum, that is checked under the lock. If it moves away from the parent, the import finds out that the momentum does not fit. That also holds if the parent is gone when the producer is looked up, which reads the chain anew.
@@ -3304,7 +3305,7 @@ Four new laws of `sync_reorg`, with 14 mutants. No law was changed.
 | Test in `zenon-protocol` | Change |
 |---|---|
 | `chain_bridge::tests::relay_network::*` (10) | New. `internal/protocol/gossip_relay_test.go`, the part with a network: a node with a real chain between peers, in the time of the runtime. `an_early_momentum_does_not_hide_one_on_another_fork` and `only_a_relayed_momentum_has_its_producer_checked_first` are our own |
-| `chain_bridge::tests::relayed_momentum::*` (10) | New. The same file, the part about the import; `a_side_chain_with_an_early_tail_keeps_what_is_due` and `an_extension_keeps_what_came_before_the_failure` are what PR #239 changed in `reorg_a4_c34_test.go`. `a_copy_of_a_momentum_that_is_there_is_not_imported` and `the_parent_of_a_relayed_momentum_may_go_while_it_is_checked` are our own. The crate has the feature `test-hooks` of `zenon-chain` for its tests now |
+| `chain_bridge::tests::relayed_momentum::*` (11) | New. The same file, the part about the import; `a_side_chain_with_an_early_tail_keeps_what_is_due` and `an_extension_keeps_what_came_before_the_failure` are what PR #239 changed in `reorg_a4_c34_test.go`. `a_copy_of_a_momentum_that_is_there_is_not_imported`, `the_parent_of_a_relayed_momentum_may_go_while_it_is_checked` and `no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger`, which has the real elections, are our own. The crate has the feature `test-hooks` of `zenon-chain` for its tests now |
 | `downloader::tests::relay_test::*` (8) | New. The part about sessions; `a_rejected_relay_does_not_end_the_session_quietly` is our own |
 | `fetcher::relay_tests::*` (3) | New. The part about the queue |
 | `peer::tests::passing_on_a_momentum_moves_the_head_to_its_parent` | New. `TestProtocolPeerSetRelayed` |
@@ -3315,7 +3316,13 @@ Four new laws of `sync_reorg`, with 14 mutants. No law was changed.
 | `fetcher::tests::{queue_is_bounded,momentum_being_imported_is_not_queued_again}`, 6 of `fetcher::notify_tests`, 3 of `fetcher::retry_tests`, `fetcher::send_tests::announces_expire_between_import_batches`, `fetcher::stop_tests::stop_waits_for_an_import_that_fails` | The momentums come as the answer to a request. As passed on ones they would have the limit per peer and not end the fetch. Assertions unchanged |
 | `tests/bend_sync_reorg.rs` `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets` | One case more |
 
-Mutations: `gossip_relay.json` is new, with 52 entries, seven of them against the comparison with the model. One of `gossip.json` has a new anchor.
+| Test in `zenon-consensus` `tests/consensus_integration.rs` | Change |
+|---|---|
+| `a_slot_has_its_producer_however_far_ahead_it_is` | New. The elected producer, a stranger and the seconds between two slots, up to the last second of 64 bits |
+| `the_producer_of_a_slot_is_the_one_of_the_schedule` | New. Each slot of eight ticks, against `election_by_tick_at` |
+| `extreme_ticks_and_untrusted_timestamps_do_not_panic` | Was `…_return_error_without_panicking`. The two momentums lie between slots, so nobody is elected for them, as in go-zenon-v1. The test wanted an error of the lookup |
+
+Mutations: `gossip_relay.json` is new, with 58 entries, seven of them against the comparison with the model. One of `gossip.json` and one of `p3.json` have a new anchor.
 
 ### 42.4 The Hostile Peer Of The Mixed Network
 
@@ -3328,4 +3335,4 @@ The Go side of `mixed_testnet_fuzzer` is built from `0839de28` now. Phase 6 has 
 
 ### 42.5 The Execution Comparison
 
-`tools/go-oracle/execdiff` compares with `0839de28` now. With the older reference, 31 of the 578 chains came to a batch with an early momentum of the elected producer, for which it still blames a peer. Now both nodes refuse it and blame nobody. In the five files of `testdata/execution_chains/` only the reference has changed. `selftest.py` has two new expectations: `batch-from-the-future` is refused by Go and not held against a peer, and `batch-refused-otherwise` alters the third refused batch, because the first two are early ones now. The vectors of `tools/go-oracle` are still those of `5bc3368`. Made with `0839de28`, all 14 files are the same but for the name of the commit.
+`tools/go-oracle/execdiff` compares with `0839de28` now. With the older reference, 31 of the 578 chains came to a batch with an early momentum of the elected producer, for which it still blames a peer. Now both nodes refuse it and blame nobody. In the five files of `testdata/execution_chains/` only the reference has changed. `selftest.py` has two new expectations: `batch-from-the-future` is refused by Go and not held against a peer, and `batch-refused-otherwise` alters the third refused batch, because the first two are early ones now. Each run of `-mode sync` ends with momentums whose timestamp no clock will ever show, by every pillar. Both nodes excuse the elected one and blame the server of any other, and a change to the Go code (`distant-slot-has-no-producer`) is found by it. The vectors of `tools/go-oracle` are still those of `5bc3368`. Made with `0839de28`, all 14 files are the same but for the name of the commit.

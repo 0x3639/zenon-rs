@@ -25,7 +25,9 @@ use zenon_consensus::{
     Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, PillarReader,
     ProducerEvent,
 };
-use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
+use zenon_genesis::mock::{
+    embedded_genesis, MockKeyPair, PILLAR1, PILLAR2, PILLAR3, USER1, USER2, USER3,
+};
 use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction,

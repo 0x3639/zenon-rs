@@ -710,11 +710,12 @@ fn isolated_protocol_params_instances_run_independently() {
     );
 }
 
-/// Regression test for #189 Finding 2: large ticks (e.g. `1 << 55`) and untrusted network
-/// momentums with extreme timestamps near `i64::MAX` must return `Err` instead of panicking on
-/// `SystemTime + Duration` overflow in `generate_producer_events` / `gen_proof_time`.
+/// Regression test for #189 Finding 2: large ticks (e.g. `1 << 55`) and times near `i64::MAX` must
+/// return `Err` instead of panicking on `SystemTime + Duration` overflow in
+/// `generate_producer_events` / `gen_proof_time`. For the timestamp of a momentum, which anybody
+/// may choose, there is an answer.
 #[test]
-fn extreme_ticks_and_untrusted_timestamps_return_error_without_panicking() {
+fn extreme_ticks_and_untrusted_timestamps_do_not_panic() {
     let genesis_unix = 1_700_000_000u64;
     let key_a = make_pubkey(0x71);
     let genesis = make_momentum(1, genesis_unix, Hash::ZERO, &key_a, 7);
@@ -744,28 +745,113 @@ fn extreme_ticks_and_untrusted_timestamps_return_error_without_panicking() {
         ConsensusError::ElectionTickOverflow(t) if t == (1u64 << 55)
     ));
 
-    // Untrusted momentum with timestamp_unix near i64::MAX (within 5s of ceiling)
-    let near_max_unix = (i64::MAX - 5) as u64;
-    let bad_m = make_momentum(2, near_max_unix, genesis.hash, &key_a, 7);
+    // Untrusted momentum with timestamp_unix near i64::MAX (within 5s of ceiling), or at u64::MAX
+    // (signed i64 = -1 < genesis). Neither is on the grid of the slots.
+    for ts_unix in [(i64::MAX - 5) as u64, u64::MAX] {
+        let bad_m = make_momentum(2, ts_unix, genesis.hash, &key_a, 7);
+        assert!(!cs.verify_momentum_producer(&bad_m).unwrap());
+        let pinned = cs.verify_momentum_producer_at(genesis.identifier(), &bad_m);
+        assert!(!pinned.unwrap());
+    }
     assert!(matches!(
-        cs.verify_momentum_producer(&bad_m),
+        cs.get_momentum_producer(unix_secs_to_system_time(i64::MAX - 5)),
         Err(ConsensusError::ElectionTickOverflow(_))
     ));
-    assert!(matches!(
-        cs.verify_momentum_producer_at(genesis.identifier(), &bad_m),
-        Err(ConsensusError::ElectionTickOverflow(_))
-    ));
-    assert!(matches!(
-        cs.get_momentum_producer(bad_m.timestamp_time()),
-        Err(ConsensusError::ElectionTickOverflow(_))
-    ));
+}
 
-    // Untrusted momentum with timestamp_unix == u64::MAX (signed i64 = -1 < genesis)
-    let wrap_m = make_momentum(3, u64::MAX, genesis.hash, &key_a, 7);
-    assert!(matches!(
-        cs.verify_momentum_producer(&wrap_m),
-        Err(ConsensusError::ElectionBeforeGenesis)
-    ));
+/// Whoever sends a momentum chooses its timestamp, and it has a slot like any other one, also if no
+/// clock can say it (`TestVerifySlotProducerOnGridVsOffGrid`, `election.Ticker`). The last second
+/// of all is in none: the tick it would be in has no end.
+#[test]
+fn a_slot_has_its_producer_however_far_ahead_it_is() {
+    // `u64::MAX` is on the grid of this genesis.
+    const GENESIS: u64 = 1_700_000_005;
+    const CEILING: u64 = i64::MAX as u64;
+    let (elected, stranger) = (make_pubkey(0x51), make_pubkey(0x52));
+    let genesis = make_momentum(1, GENESIS, Hash::ZERO, &elected, 0);
+    let store = InMemoryMomentumStore::new(
+        vec![genesis.clone()],
+        vec![make_delegation("pillar", &elected, 100)],
+    );
+    let chain = MockChain::new(genesis.clone(), Some(store.clone()));
+    chain.put_store(genesis.identifier(), store);
+    let params = Arc::new(ProtocolParams::alphanet());
+    let consensus = new_consensus_with_params(mem_backend(), chain, params);
+    let is_elected = |ts_unix: u64, key: &[u8]| {
+        let momentum = make_momentum(2, ts_unix, genesis.hash, key, 0);
+        let live = consensus.verify_momentum_producer(&momentum).unwrap();
+        let pinned = consensus.verify_momentum_producer_at(genesis.identifier(), &momentum);
+        assert_eq!(live, pinned.unwrap(), "{ts_unix}");
+        live
+    };
+    for start in [
+        GENESIS + 10,
+        GENESIS + 1_000_000_000,
+        CEILING - 12,
+        CEILING - 2,
+        CEILING + 8,
+        u64::MAX - 10,
+    ] {
+        assert!(is_elected(start, &elected), "{start}");
+        assert!(!is_elected(start, &stranger), "{start}");
+        for between in start + 1..start + 10 {
+            assert!(!is_elected(between, &elected), "{between}");
+        }
+    }
+    assert!(!is_elected(u64::MAX, &elected));
+}
+
+/// The producer of a slot is the one of the schedule of its tick, which changes with the momentum
+/// that the election looks at.
+#[test]
+fn the_producer_of_a_slot_is_the_one_of_the_schedule() {
+    const GENESIS: u64 = 1_700_000_000;
+    let keys: Vec<Vec<u8>> = (0x61..0x66).map(make_pubkey).collect();
+    let delegations: Vec<PillarDelegationDetail> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| make_delegation(&format!("pillar-{i}"), key, 100 + i as i64))
+        .collect();
+    let mut momentums = vec![make_momentum(1, GENESIS, Hash::ZERO, &keys[0], 0)];
+    for height in 2..=30 {
+        let previous = momentums.last().unwrap().hash;
+        let ts_unix = GENESIS + 2 * (height - 1);
+        momentums.push(make_momentum(height, ts_unix, previous, &keys[0], 0));
+    }
+    let chain = MockChain::new(momentums[0].clone(), None);
+    let store = InMemoryMomentumStore::new(momentums.clone(), delegations);
+    for momentum in &momentums {
+        chain.put_store(
+            momentum.identifier(),
+            Arc::clone(&store) as Arc<dyn ConsensusMomentumStore>,
+        );
+    }
+    let config = ConsensusConfig {
+        block_time: 2,
+        node_count: 5,
+        rand_count: 2,
+        counting_zts: ZNN_TOKEN_STANDARD,
+    };
+    let db = new_in_memory_consensus_db(16, 16);
+    let elections = ElectionManager::new_with_config(chain, db, config);
+
+    let mut schedules = Vec::new();
+    for tick in 0..8 {
+        let schedule = elections.election_by_tick_at(Some(&*store), tick).unwrap();
+        let producers: Vec<Address> = (0..5)
+            .map(|slot| {
+                let start = GENESIS + 10 * tick + 2 * slot;
+                elections.slot_producer_at(Some(&*store), start).unwrap()
+            })
+            .collect();
+        let expected: Vec<Address> = schedule.producers.iter().map(|p| p.producer).collect();
+        assert_eq!(producers, expected, "tick {tick}");
+        schedules.push(producers);
+    }
+    // Ticks 0 and 1 look at the genesis momentum, and each later one at another momentum.
+    assert_eq!(schedules[0], schedules[1]);
+    schedules.dedup();
+    assert_eq!(schedules.len(), 7);
 }
 
 /// Regression test for #189 Finding 1: racing `start()` and `stop()` across threads must never

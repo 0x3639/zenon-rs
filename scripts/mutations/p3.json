@@ -110,8 +110,8 @@
   {
     "name": "seal_verifier_skips_producer_mismatch_check",
     "file": "crates/zenon-consensus/src/seal_verifier.rs",
-    "find": "        let election = self\n            .election_reader\n            .election_by_time(momentum.timestamp_time())?;\n        let expected = producer_at(&election, momentum.timestamp_time())?;\n        let got = momentum.producer();\n        if got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
-    "replace": "        let election = self\n            .election_reader\n            .election_by_time(momentum.timestamp_time())?;\n        let expected = producer_at(&election, momentum.timestamp_time())?;\n        let got = momentum.producer();\n        if false && got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
+    "find": "        let expected = self\n            .election_manager\n            .slot_producer_at(store, momentum.timestamp_unix)?;\n        let got = momentum.producer();\n        if got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
+    "replace": "        let expected = self\n            .election_manager\n            .slot_producer_at(store, momentum.timestamp_unix)?;\n        let got = momentum.producer();\n        if false && got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
     "package": "zenon-consensus",
     "test_target": "consensus_integration",
     "test": "seal_verifier_legacy_dpos_v1_valid_invalid_and_pr350_lengths"

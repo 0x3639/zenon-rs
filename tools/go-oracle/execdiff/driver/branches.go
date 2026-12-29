@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"slices"
 	"strings"
@@ -641,12 +642,48 @@ func (b *branches) syncMode(n, rounds int) error {
 			return err
 		}
 		if rounds--; rounds < 0 {
-			return nil
+			return b.distant()
 		}
 		if err := b.round(); err != nil {
 			return fmt.Errorf("%w, with %d rounds to go", err, rounds)
 		}
 	}
+}
+
+// distant offers momentums with a timestamp that no clock will ever show, on the frontier and beside it.
+// Whoever sends one chooses its timestamp. Only the pillar that is elected for this slot is excused, and
+// both nodes have to know which one that is.
+func (b *branches) distant() error {
+	head := b.last
+	parents := []types.HashHeight{head.Identifier()}
+	if head.Height > 1 {
+		parents = append(parents, head.Previous())
+	}
+	for _, parent := range parents {
+		for _, time := range []uint64{math.MaxInt64, 1 << 63, math.MaxUint64 - 1} {
+			slot := time - (time-uint64(genesisTs))%10
+			for _, by := range b.k.producers() {
+				m := &nom.Momentum{
+					Version: head.Version, ChainIdentifier: head.ChainIdentifier, PreviousHash: parent.Hash, Height: parent.Height + 1,
+					TimestampUnix: slot, PublicKey: by.Public[:],
+				}
+				b.seal(m, by)
+				next := *m
+				next.PreviousHash, next.Height, next.TimestampUnix = m.Hash, m.Height+1, slot+1
+				b.seal(&next, by)
+				var batch [][]byte
+				for _, m := range []*nom.Momentum{m, &next} {
+					raw, err := (&nom.DetailedMomentum{Momentum: m}).EncodeRLP()
+					must(err)
+					batch = append(batch, raw)
+				}
+				if err := b.offer("distant", batch, next.TimestampUnix-head.TimestampUnix); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Stats) batches() int {

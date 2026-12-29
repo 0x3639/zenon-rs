@@ -114,6 +114,55 @@ fn only_a_genuine_momentum_may_be_ahead_of_the_clock() {
     }
 }
 
+/// Whoever serves a momentum chooses its timestamp. However far ahead that is, it excuses the pillar
+/// that is elected for this slot, and nobody else.
+#[test]
+fn no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger() {
+    const CEILING: u64 = i64::MAX as u64;
+    for height in [1, 2] {
+        let mut f = BridgeFixture::new();
+        f.insert_momentums_to(height, 10);
+        let elections = elections_of(&f);
+        f.bridge.consensus = Arc::clone(&elections) as Arc<dyn ConsensusVerifier>;
+        let genesis = f.momentum_at(1);
+        let soon = f.clock.now_unix() as u64 + 60;
+        for time in [soon, CEILING, CEILING + 1, u64::MAX] {
+            // The start of the slot that it is in, counted from genesis.
+            let slot = (time - genesis.timestamp_unix) / 10 * 10;
+            let mut excused = Vec::new();
+            for (step, signer) in [
+                (slot, &*PILLAR1),
+                (slot, &*PILLAR2),
+                (slot, &*PILLAR3),
+                (slot, &*USER1),
+                (slot + 1, &*PILLAR1),
+                (slot + 1, &*PILLAR2),
+                (slot + 1, &*PILLAR3),
+            ] {
+                let first = child(&genesis, step, signer);
+                let next = child(&first.momentum, 1, signer);
+                let (err, quarantined) = served(&f, &[Arc::clone(&first), next]);
+                assert_eq!(quarantined, !err.is_momentum_early(), "{step}: {err}");
+                if quarantined {
+                    let verdict = Some(&VerifierError::MTimestampInTheFuture);
+                    assert_eq!(err.verifier_error(), verdict, "{step}: {err}");
+                } else {
+                    excused.push((step, first.momentum.producer()));
+                }
+            }
+            let elected = |signer: &&MockKeyPair| {
+                let momentum = &child(&genesis, slot, signer).momentum;
+                let elected = elections.verify_momentum_producer_at(genesis.identifier(), momentum);
+                elected.unwrap()
+            };
+            let pillars = [&*PILLAR1, &*PILLAR2, &*PILLAR3];
+            let elected = pillars.into_iter().find(elected).expect("somebody");
+            assert_eq!(excused, [(slot, elected.address)], "{height}, {slot}");
+        }
+        assert_eq!(f.bridge.current_block().unwrap().height, height);
+    }
+}
+
 /// Imports `batch`, each momentum as an answer of a peer of its own. Returns whether the chain
 /// grew, the failure, and who is quarantined for it by the place in the batch.
 fn served_by_many(

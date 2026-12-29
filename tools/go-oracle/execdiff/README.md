@@ -54,7 +54,7 @@ time. To look at such a chain again, use the archived one (`-mode replay`).
 ./batch.py                             # the standard set, about 10 minutes with 4 jobs
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
-./mutate.py                            # changes the Go code in 35 places: 33 must be noticed, 2 change nothing here;
+./mutate.py                            # changes the Go code in 36 places: 34 must be noticed, 2 change nothing here;
                                        # and pool and sync of zenon-rs in 15 ways, which must all be noticed
 ```
 
@@ -193,7 +193,9 @@ sync of each node calls with what it has downloaded: `ApplyAttributedBatchPrever
 - with known momentums before the new ones, without the first ones, with one missing, or with known ones only;
 - up to 30 seconds too early;
 - with a forged momentum in the first, a middle or the last place, and those behind it sealed again;
-- one that was rejected before, with something before it or without its end.
+- one that was rejected before, with something before it or without its end;
+- at the end of a run, two momentums with a timestamp that no clock will ever show, up to the last one of 64
+  bits, on the frontier and beside it, by each pillar. Only the one that has the slot is excused.
 
 A branch leaves the chain up to 32 momentums below its end, and is shorter, as long or longer. Both nodes
 replace no more than 30 momentums (`LegacyMaxReorgDepth`), and only for a longer branch that comes in one batch.
