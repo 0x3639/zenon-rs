@@ -605,12 +605,12 @@ A new, empty node joined the public network over the legacy P2P stack with the d
 
 | | `go-zenon-v1` `5bc3368` | `zenon-rs` `0369187d` | `zenon-rs` `8a005e9d` |
 |---|---:|---:|---:|
-| Tip | `14,915,976` | `14,916,324` | `14,916,987` |
+| Tip | `14,915,967` | `14,916,324` | `14,916,987` |
 | Time to the tip | `63 min 33 s` | `26 min 9 s` | `29 min 59 s` |
 | Momentums per second | `3,911` | `9,507` | `8,291` |
 | Largest resident memory | `1.12 GiB` | `1.46 GiB` | `1.19 GiB` |
 | CPU time | `88 min` | `34 min` | not measured |
-| Disk | `13.7 GiB` | `26.9 GiB` | `26.9 GiB` |
+| Disk | `13.7 GiB` | `27.0 GiB` | `26.9 GiB` |
 | Stop, start and other load | none | none | stopped and started at height `9,000,000`; test networks of 6 nodes ran beside it |
 
 - **JSON-RPC at the tip:** `go-zenon-v1` and `zenon-rs` `0369187d`, each on the chain that it had synced, got the same `279,839` questions of 51 methods: `190,000` random momentums and account-blocks, `1,300` addresses, all pillars. All answers were equal, byte for byte.
@@ -625,7 +625,7 @@ The second pair of runs, one after the other. `zenon-rs` had the machine for its
 | | `go-zenon-v1` `5bc3368` | `zenon-rs` `ed816eac` |
 |---|---:|---:|
 | Tip | `14,918,711` | `14,918,437` |
-| Time to the tip | `60 min 51 s` | `33 min 17 s` |
+| Time to the tip | `60 min 51 s` | `33 min 18 s` |
 | Momentums per second | `4,086` | `7,468` |
 | Largest resident memory | `1.26 GiB` | `1.24 GiB` |
 | CPU time | `81 min` | `32 min` |

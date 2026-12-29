@@ -130,7 +130,8 @@ export default function Home(): ReactNode {
                   </span>
                   {'\n'}
                   <span className={styles.termPrompt}>$ </span>
-                  curl -s localhost:35997 -d &apos;
+                  curl -s localhost:35997 -H &apos;Content-Type:
+                  application/json&apos; -d &apos;
                   {`{"jsonrpc":"2.0","id":1,"method":"ledger.getFrontierMomentum","params":[]}`}
                   &apos;
                 </code>
@@ -148,8 +149,8 @@ export default function Home(): ReactNode {
             </span>
           </div>
           <div className={styles.stat}>
-            <span className={styles.statLabel}>Mainnet Verified (v1)</span>
-            <span className={styles.statValue}>10.83M+</span>
+            <span className={styles.statLabel}>Mainnet Synced</span>
+            <span className={styles.statValue}>14.9M</span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Formal Laws</span>
@@ -243,10 +244,11 @@ export default function Home(): ReactNode {
               <tr>
                 <td>6-Node Mixed Adversarial Fuzzing</td>
                 <td>
-                  3 Go + 3 Rust Pillars across 10 phases: live sporks, ABI fuzz,
-                  SIGKILL, 3v3 competing reorgs
+                  3 <code>go-zenon-v1</code> + 3 Rust Pillars across 11 phases:
+                  live sporks, ABI fuzz, hostile peer, SIGKILL, 3v3 competing
+                  reorgs, sync from the other kind
                 </td>
-                <td className={styles.mono}>420 momentums · 0 chain splits</td>
+                <td className={styles.mono}>107,168 answers · 171 attacks · 0 diffs</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>

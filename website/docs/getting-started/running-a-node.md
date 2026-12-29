@@ -24,7 +24,7 @@ sidebar_position: 2
 |---|---|
 | Data directory (Linux / Unix) | `$HOME/.znn` |
 | Data directory (macOS) | `$HOME/Library/znn` |
-| Data directory (Windows) | `%HOME%\AppData\Roaming\znn` (if non-empty or `%LOCALAPPDATA%` is unset), otherwise `%LOCALAPPDATA%\znn` |
+| Data directory (Windows) | `%LOCALAPPDATA%\znn` (`%USERPROFILE%\AppData\Local\znn` if `%LOCALAPPDATA%` is not set) |
 | P2P listen address | `0.0.0.0:35995` |
 | HTTP JSON-RPC | `127.0.0.1:35997` |
 | WebSocket JSON-RPC | `127.0.0.1:35998` |

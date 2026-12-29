@@ -95,7 +95,7 @@ Built artifacts are placed in `target/release/`:
 | `target/release/devnet-keygen` | Makes the devnet of `go-zenon-v1`: wallet, genesis and the configuration of six nodes |
 | `target/release/plasma-setvars` | Shows or sets the Dynamic Plasma variables of a chain through the RPC of a node |
 | `target/release/genesishash` | Utility to compute the genesis momentum hash for a `genesis.json` |
-| `target/release/libzenon_app.{dylib,so,dll}` | C-FFI shared library (`libznn` parity) |
+| `target/release/libzenon_app.{dylib,so}`, `zenon_app.dll` on Windows | C-FFI shared library (`libznn` parity) |
 
 ### Run a Mainnet Full Node
 
@@ -109,12 +109,12 @@ By default, `znnd` uses these platform data directories and ports:
 |---|---|
 | Data directory (Linux / Unix) | `$HOME/.znn` |
 | Data directory (macOS) | `$HOME/Library/znn` |
-| Data directory (Windows) | `%APPDATA%\znn` (or `%LOCALAPPDATA%\znn`) |
+| Data directory (Windows) | `%LOCALAPPDATA%\znn` (`%USERPROFILE%\AppData\Local\znn` if `%LOCALAPPDATA%` is not set) |
 | P2P listen address | `0.0.0.0:35995` |
 | HTTP JSON-RPC | `127.0.0.1:35997` |
 | WebSocket JSON-RPC | `127.0.0.1:35998` |
 
-> **Note on storage format:** `zenon-rs` v2 keeps the whole ledger in `zenon-store` under `<DataDir>/nom` (`state.db` + `history/` + `write_once/`) rather than `goleveldb`. It cannot read the data directory of `go-zenon-v1` (Pebble), `go-zenon` (LevelDB) or zenon-rs v1 (`fjall`): before creating any store file, `znnd` checks `nom/`, `cache/`, `consensus/` and `network/` and refuses to start when it finds one of these without a v2 store. Use a fresh `--data` path (e.g., `./target/release/znnd --data ~/.znn-rs`).
+> **Note on storage format:** `zenon-rs` v2 keeps the whole ledger in `zenon-store` under `<DataDir>/nom` (`state.db` + `history/` + `write_once/`), in a format of its own. It cannot read the data directory of `go-zenon-v1` (Pebble), `go-zenon` (LevelDB) or zenon-rs v1 (`fjall`): before creating any store file, `znnd` checks `nom/`, `cache/`, `consensus/` and `network/` and refuses to start when it finds one of these without a v2 store. Use a fresh `--data` path (e.g., `./target/release/znnd --data ~/.znn-rs`).
 
 ### Configuration (`config.json`)
 
@@ -162,7 +162,7 @@ By default, `znnd` uses these platform data directories and ports:
 znnd [FLAGS] [SUBCOMMAND]
 ```
 
-Subcommands: `version`, `license`, `help`.
+Subcommands: `version`, `license`, `help`, `rollback`.
 
 Common flags:
 
