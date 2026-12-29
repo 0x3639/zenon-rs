@@ -849,7 +849,9 @@ impl ChainBridgeImpl {
     /// Checks the next momentum before any of its account-blocks is executed, so one refused here
     /// costs no execution and leaves no trace in the embedded-receive cache.
     ///
-    /// go-zenon-v1 looks at the hash, signature and producer last, after the execution.
+    /// go-zenon-v1 looks at the hash, signature and producer last, after the changes hash. The VM
+    /// does so too and decides on an empty momentum: a wrong changes hash of one is remembered and
+    /// held against the peer that listed it, whatever else is wrong.
     fn check_before_execution(
         &self,
         supplied: &DetailedMomentum,
@@ -860,6 +862,9 @@ impl ChainBridgeImpl {
         self.supervisor
             .verify_momentum(supplied)
             .map_err(|err| validation_failure(ProtocolError::from(err)))?;
+        if candidate.content.0.is_empty() {
+            return Ok(());
+        }
         verify_account_block_commitments(
             &supplied.account_blocks,
             self.supervisor

@@ -1793,6 +1793,289 @@ fn test_insert_chain_invalid_header_is_the_verdict_whatever_else_is_wrong() {
     z.stop_panic();
 }
 
+/// What can be wrong with a momentum apart from its header fields and its account-blocks.
+#[derive(Clone, Copy, Default)]
+struct Faults {
+    changes: bool,
+    hash: bool,
+    signature: bool,
+    producer: bool,
+}
+
+/// `honest` with `faults`, signed by the elected pillar unless the producer is one of them.
+fn with_faults(
+    z: &Arc<MockZenonImpl>,
+    honest: &Arc<DetailedMomentum>,
+    faults: Faults,
+) -> Arc<DetailedMomentum> {
+    clone_detailed_with(honest, |d| {
+        let mut m = d.momentum.clone();
+        if faults.changes {
+            m.changes_hash = Hash::new(b"not the state this momentum produces");
+        }
+        let key = if faults.producer {
+            g::USER1.clone()
+        } else {
+            elected_key(z, m.timestamp_time())
+        };
+        d.momentum = signed_by(m, &key);
+        if faults.signature {
+            d.momentum.signature[0] ^= 1;
+        }
+        if faults.hash {
+            d.momentum.hash = Hash::new(b"a hash no momentum has");
+        }
+    })
+}
+
+/// The momentums above `base` of a chain on which nothing happens.
+fn empty_fork(z: &Arc<MockZenonImpl>, base: u64, top: u64) -> Vec<Arc<DetailedMomentum>> {
+    let other = new_mock_zenon();
+    other.insert_momentums_to(top);
+    assert_eq!(
+        momentum_at(&other.chain(), base).hash,
+        momentum_at(&z.chain(), base).hash
+    );
+    let fork = prefetch_above(&other, base, top);
+    assert!(fork.iter().all(|d| d.momentum.content.0.is_empty()));
+    other.stop_panic();
+    fork
+}
+
+/// go-zenon-v1 `ApplyMomentum`, `VerifyMomentumTransaction`, `BatchAttribution.culprit` and
+/// `shouldBlacklistMomentumHash`: the changes hash of an empty momentum is a verdict on its hash,
+/// which the peer that listed it answers for, and is looked at before the hash, the signature and
+/// the producer. With account-blocks nothing of this is remembered and the deliverer answers for
+/// it. Our node names the signature or the producer of those first, as it doesn't execute them.
+#[test]
+fn test_insert_chain_changes_hash_of_an_empty_momentum_is_the_verdict_before_its_seal() {
+    let none = Faults::default();
+    let changes = Faults {
+        changes: true,
+        ..none
+    };
+    let hash = VerifierError::MHashInvalid;
+    let signature = VerifierError::MSignatureInvalid;
+    let producer = VerifierError::MProducerInvalid;
+    let state = VerifierError::MChangesHashInvalid;
+    // The faults, the verdict on an empty momentum, who answers for it, whether its hash is
+    // remembered, and the verdict on one with a block.
+    let cases = [
+        (Faults { hash: true, ..none }, &hash, "0", false, &hash),
+        (
+            Faults {
+                signature: true,
+                ..none
+            },
+            &signature,
+            "0",
+            false,
+            &signature,
+        ),
+        (
+            Faults {
+                producer: true,
+                ..none
+            },
+            &producer,
+            "0",
+            false,
+            &producer,
+        ),
+        (changes, &state, "session", true, &state),
+        // Whoever delivered it forged it.
+        (
+            Faults {
+                hash: true,
+                ..changes
+            },
+            &state,
+            "0",
+            false,
+            &hash,
+        ),
+        (
+            Faults {
+                signature: true,
+                ..changes
+            },
+            &state,
+            "session",
+            true,
+            &signature,
+        ),
+        (
+            Faults {
+                producer: true,
+                ..changes
+            },
+            &state,
+            "session",
+            true,
+            &producer,
+        ),
+    ];
+
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let empty = empty_fork(&z, 6, 7).remove(0);
+    let full = build_fork(&z, 6, 7, 1).remove(0);
+    assert_eq!(full.account_blocks.len(), 1);
+    let before = snapshot_chain(&z.chain());
+    for (at, (faults, of_empty, culprit, remembered, of_full)) in cases.into_iter().enumerate() {
+        for (honest, verdict, culprit, remembered) in [
+            (&empty, of_empty, culprit, remembered),
+            (&full, of_full, "0", false),
+        ] {
+            let blocks = honest.account_blocks.len();
+            let (counting, _v, bridge) = new_side_chain_bridge(&z);
+            let batch = [with_faults(&z, honest, faults)];
+            for delivery in 1..=2 {
+                let what = format!("case {at}, {blocks} blocks, delivery {delivery}");
+                let (index, err) = bridge.insert_chain(&batch);
+                let err = err.unwrap_or_else(|| panic!("{what}: imported"));
+                let known = remembered && delivery == 2;
+                assert_eq!(err.is_side_chain_known_invalid(), known, "{what}: {err:?}");
+                if !known {
+                    assert_eq!(err.verifier_error(), Some(verdict), "{what}");
+                }
+                assert!(err.quarantines_peer(), "{what}: {err:?}");
+                assert_eq!(blamed_for(&batch, index, &err), culprit, "{what}: {err:?}");
+                let rejected = bridge.rejected_candidates();
+                assert_eq!(rejected.len(), usize::from(remembered), "{what}");
+                assert_eq!(rejected.has(batch[0].momentum.hash), remembered, "{what}");
+            }
+            assert_eq!(counting.rollbacks(), 0);
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+
+    // What the faults were put into is fine without them.
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let honest = with_faults(&z, &empty, none);
+    assert!(bridge
+        .insert_chain(std::slice::from_ref(&honest))
+        .1
+        .is_none());
+    expect_frontier_at(&z.chain(), &honest.momentum);
+    z.stop_panic();
+}
+
+/// go-zenon-v1 refuses a batch with a remembered hash before anything else (`applyBatchInternal`),
+/// so a branch whose later momentum has a wrong changes hash and a wrong producer costs one
+/// rollback, not one for each delivery.
+#[test]
+fn test_insert_chain_side_chain_with_both_faults_behind_its_head_is_rolled_back_to_once() {
+    // The branch leaves after 5. It is longer than ours from the second momentum on.
+    for bad in [1, 2] {
+        let z = new_mock_zenon();
+        z.insert_momentums_to(5);
+        let mut branch = empty_fork(&z, 5, 7);
+        branch.truncate(bad);
+        z.insert_send_block(
+            AccountBlock {
+                address: g::USER1.address,
+                to_address: g::USER2.address,
+                token_standard: ZNN_TOKEN_STANDARD,
+                amount: WireInt::from(1_i64),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        );
+        z.insert_momentums_to(6);
+        let ours = snapshot_chain(&z.chain());
+        let (counting, _v, bridge) = new_side_chain_bridge(&z);
+        let faulty = attacker_momentum(&branch[bad - 1].momentum, 6 + bad as u64);
+        branch.extend(detailed_of(std::slice::from_ref(&faulty)));
+
+        for delivery in 1..=2 {
+            let what = format!("momentum {bad}, delivery {delivery}");
+            let (index, err) = bridge.insert_chain(&branch);
+            let err = err.unwrap_or_else(|| panic!("{what}: imported"));
+            assert_eq!(index, bad, "{what}");
+            assert_eq!(err.is_side_chain_known_invalid(), delivery == 2, "{what}");
+            if delivery == 1 {
+                let verdict = Some(&VerifierError::MChangesHashInvalid);
+                assert_eq!(err.verifier_error(), verdict, "{what}");
+            }
+            assert!(err.quarantines_peer(), "{what}: {err:?}");
+            assert_eq!(blamed_for(&branch, index, &err), "session", "{what}");
+            assert!(bridge.rejected_candidates().has(faulty.hash), "{what}");
+            // Going back to ours is a rollback, too. What outgrew it stays.
+            let rollbacks = if bad == 1 { 2 } else { 1 };
+            assert_eq!(counting.rollbacks(), rollbacks, "{what}");
+            if bad == 1 {
+                expect_chain_equals(&z.chain(), &ours);
+            } else {
+                expect_frontier_at(&z.chain(), &branch[1].momentum);
+            }
+        }
+        z.stop_panic();
+    }
+}
+
+/// A contract receive that can't be generated here says nothing about the peer that delivered it
+/// (go-zenon-v1 `AutoReceiveFailedGenerationMismatchError`). Our node only gets to it in a
+/// momentum that the elected pillar signed. go-zenon-v1 executes first and quarantines nobody in
+/// the second case either.
+#[test]
+fn test_insert_chain_receive_that_fails_here_is_only_reached_behind_a_valid_seal() {
+    let z = new_mock_zenon();
+    z.hold_inserts_for(Some(PILLAR_CONTRACT));
+    let send = z
+        .insert_send_block(
+            AccountBlock {
+                address: g::USER1.address,
+                to_address: PILLAR_CONTRACT,
+                data: ABI_PILLARS
+                    .pack_method(COLLECT_REWARD_METHOD_NAME, &[])
+                    .unwrap(),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    z.insert_new_momentum();
+    let execution = z.supervisor().generate_auto_receive(&send).unwrap();
+    assert!(execution.returned_error.is_some());
+    let genuine = build_signed_extension_momentum(&z, vec![execution.transaction]);
+    let before = snapshot_chain(&z.chain());
+
+    let forged = clone_detailed_with(&genuine, |d| {
+        let block = &mut d.account_blocks[0];
+        block.changes_hash = Hash::new(b"not what the receive changes");
+        block.hash = block.compute_hash();
+        d.momentum.content = MomentumContent(vec![block.header()]);
+    });
+    for (producer, culprit) in [(false, "nobody"), (true, "0")] {
+        let (_c, _v, bridge) = new_side_chain_bridge(&z);
+        let faults = Faults {
+            producer,
+            ..Faults::default()
+        };
+        let batch = [with_faults(&z, &forged, faults)];
+        for _ in 0..2 {
+            let (index, err) = bridge.insert_chain(&batch);
+            let err = err.expect("a forged receive");
+            assert_eq!(
+                err.verifier_error() == Some(&VerifierError::MProducerInvalid),
+                producer,
+                "{err:?}"
+            );
+            assert_eq!(blamed_for(&batch, index, &err), culprit, "{err:?}");
+            assert_eq!(err.quarantines_peer(), producer, "{err:?}");
+            assert!(bridge.rejected_candidates().is_empty());
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    assert!(bridge.insert_chain(&[genuine]).1.is_none());
+    z.stop_panic();
+}
+
 /// The prices of a momentum follow from its account-blocks, so go-zenon-v1 looks at them only once
 /// these are the ones it lists (`verifyMomentumContent`). None listed is no exception.
 #[test]
@@ -2269,11 +2552,15 @@ async fn test_insert_chain_verdict_on_the_producer_is_not_remembered() {
     z.insert_momentums_to(6);
     let (counting, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
-    let extension = attacker_momentum(&momentum_at(&z.chain(), 6), 7);
+    let producer = Faults {
+        producer: true,
+        ..Faults::default()
+    };
+    let extension = with_faults(&z, &empty_fork(&z, 6, 7)[0], producer);
     let head = attacker_momentum(&momentum_at(&z.chain(), 5), 6);
     let side = [head.clone(), attacker_momentum(&head, 7)];
 
-    for batch in [detailed_of(&[extension]), detailed_of(&side)] {
+    for batch in [vec![extension], detailed_of(&side)] {
         for _ in 0..2 {
             let (index, err) = bridge.insert_chain(&batch);
             let err = err.expect("not the elected producer");
@@ -4393,18 +4680,18 @@ async fn test_insert_chain_momentum_between_two_slots_is_held_against_the_peer()
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let before = snapshot_chain(&z.chain());
-    let between_slots = |previous: &Momentum, height| {
-        let on_slot = unsigned_momentum(previous, height);
+    let between_slots = |on_slot: Momentum| {
         let producer = elected_key(&z, on_slot.timestamp_time());
         let early = Momentum {
             timestamp_unix: on_slot.timestamp_unix - 5,
+            timestamp: None,
             ..on_slot
         };
         signed_by(early, &producer)
     };
 
-    let extension = vec![between_slots(&momentum_at(&z.chain(), 6), 7)];
-    let head = between_slots(&momentum_at(&z.chain(), 5), 6);
+    let extension = vec![between_slots(empty_fork(&z, 6, 7)[0].momentum.clone())];
+    let head = between_slots(unsigned_momentum(&momentum_at(&z.chain(), 5), 6));
     let tail = attacker_momentum(&head, 7);
     for batch in [extension, vec![head, tail]] {
         let (counting, _v, bridge) = new_side_chain_bridge(&z);

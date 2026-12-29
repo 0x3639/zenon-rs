@@ -28,8 +28,8 @@ use zenon_consensus::{
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
 use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_nom::{
-    AccountBlock, DetailedMomentum, Momentum, MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE,
-    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
+    AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction,
+    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
 };
 use zenon_p2p::{msg_pipe, send_raw, DiscReason, Msg, MsgReader, MsgWriter};
 use zenon_store::{
@@ -409,50 +409,60 @@ impl BridgeFixture {
     /// height reaches `target_height`, advancing the timestamp by `step_secs`
     /// per momentum.
     fn insert_momentums_to(&self, target_height: u64, step_secs: u64) {
+        let store = || self.chain.get_frontier_momentum_store().unwrap();
+        while store().identifier().unwrap().height < target_height {
+            self.insert_momentum(step_secs, Vec::new());
+        }
+    }
+
+    /// Generates and commits the next momentum, `step_secs` after the frontier, with `blocks`, which
+    /// go through the pool.
+    fn insert_momentum(&self, step_secs: u64, blocks: Vec<AccountBlock>) -> DetailedMomentum {
         let sign_fn: Box<SignFunc> = Box::new(|msg: &[u8]| {
             let sig = USER1.sign(msg);
             Ok((sig.to_vec(), USER1.address, USER1.public.to_vec()))
         });
-        loop {
-            let frontier = self
-                .chain
-                .get_frontier_momentum_store()
-                .unwrap()
-                .get_frontier_momentum()
-                .unwrap()
-                .unwrap();
-            if frontier.height >= target_height {
-                break;
-            }
-            let next_ts = frontier.timestamp_unix + step_secs;
-            let now_unix = self.clock.now_unix() as u64;
-            if next_ts > now_unix {
-                self.clock.set_unix(next_ts as i64);
-            }
-            let mut m = Momentum {
-                version: 1,
-                chain_identifier: self.chain.chain_identifier(),
-                previous_hash: frontier.hash,
-                height: frontier.height + 1,
-                timestamp_unix: next_ts,
-                ..Momentum::default()
-            };
-            m.ensure_cache();
-            let mut detailed = DetailedMomentum::new(m, Vec::new());
-            let insert = self.chain.acquire_insert("test generate momentum");
-            let tx = self
-                .supervisor
-                .generate_momentum(&mut detailed, Some(sign_fn.as_ref()))
-                .expect("generate_momentum");
-            let changes_for_cache = tx.changes.clone();
-            self.chain
-                .add_momentum_transaction(&insert, tx)
-                .expect("add_momentum_transaction");
-            self.chain
-                .update_cache(&insert, &detailed, changes_for_cache.as_ref())
-                .expect("update_cache");
-            drop(insert);
+        let frontier = self
+            .chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap();
+        let next_ts = frontier.timestamp_unix + step_secs;
+        let now_unix = self.clock.now_unix() as u64;
+        if next_ts > now_unix {
+            self.clock.set_unix(next_ts as i64);
         }
+        let pooled = self
+            .bridge
+            .add_account_blocks(&blocks, &CancellationToken::new());
+        assert_eq!(pooled.admitted.len(), blocks.len());
+        let mut m = Momentum {
+            version: 1,
+            chain_identifier: self.chain.chain_identifier(),
+            previous_hash: frontier.hash,
+            height: frontier.height + 1,
+            timestamp_unix: next_ts,
+            content: MomentumContent::new(&blocks),
+            ..Momentum::default()
+        };
+        m.ensure_cache();
+        let mut detailed = DetailedMomentum::new(m, blocks);
+        let insert = self.chain.acquire_insert("test generate momentum");
+        let tx = self
+            .supervisor
+            .generate_momentum(&mut detailed, Some(sign_fn.as_ref()))
+            .expect("generate_momentum");
+        let changes_for_cache = tx.changes.clone();
+        self.chain
+            .add_momentum_transaction(&insert, tx)
+            .expect("add_momentum_transaction");
+        self.chain
+            .update_cache(&insert, &detailed, changes_for_cache.as_ref())
+            .expect("update_cache");
+        drop(insert);
+        detailed
     }
 
     /// A signed, plasma-paid ZNN send of `amount` from `from`, generated on the
@@ -2052,31 +2062,38 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
 /// through the import and ends the node. Until it has, nobody may go on with a chain of which a
 /// branch is missing (`ReorgManager.applyLocked`).
 ///
-/// Each momentum asks for its producer twice, in the check before anything is executed and in its
-/// application. A side chain asks once before, when the own branch is still there.
+/// Each momentum asks for its producer in its application, one with blocks also in the check before
+/// they are executed. A side chain asks once before, when the own branch is still there.
 #[test]
 fn a_panic_of_a_momentum_goes_through_the_import() {
     let uncertain = "chain: canonical state uncertain after failed rollback: \
                      panic inside momentum reorg window";
     for (base, asked_before) in [(5, 0), (3, 1)] {
+        let made = BridgeFixture::new();
+        made.insert_momentums_to(base, 10);
+        let batch = [false, true, false].map(|with_a_block| {
+            let send = with_a_block.then(|| made.user_send(&USER1, 1));
+            Arc::new(made.insert_momentum(13, Vec::from_iter(send)))
+        });
+        // The last question of each of them.
+        let answered = [1, 3, 4].map(|n| asked_before + n);
         let import = |question| {
             let f = BridgeFixture::new();
             f.insert_momentums_to(5, 10);
             let mut chain = f.snapshot_hashes();
-            let batch = build_fork_branch(base, base + 3, 10, 13);
-            let last = batch.last().unwrap().momentum.timestamp_unix;
+            let last = batch[2].momentum.timestamp_unix;
             f.clock.set_unix((last + 100) as i64);
             f.consensus.panic_at(question);
             let imported = catch_unwind(AssertUnwindSafe(|| f.bridge.insert_chain_moved(&batch)));
             if question > asked_before {
                 chain.truncate(base as usize);
-                let applied = (question - asked_before - 1) / 2;
+                let applied = answered.iter().filter(|last| **last < question).count();
                 chain.extend(batch[..applied].iter().map(|d| d.momentum.identifier()));
             }
             assert_eq!(f.snapshot_hashes(), chain, "{base}: {question}");
             (f, imported)
         };
-        let questions = asked_before + 6;
+        let questions = answered[2];
         for question in 1..=questions {
             let (f, imported) = import(question);
             let panic = imported.expect_err("a panic").downcast::<String>().unwrap();

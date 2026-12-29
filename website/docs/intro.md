@@ -37,4 +37,4 @@ sidebar_position: 1
 - **[Running a Node](./getting-started/running-a-node)** — Sync Zenon mainnet into a fresh data directory.
 - **[16-Crate Workspace DAG](./architecture/workspace-dag)** — Understand the acyclic crate architecture and Go package mapping.
 - **[Bend 2.0.40 Formal Verification](./verification/bend-formal-verification)** — Inspect the 303 machine-checked laws, 236 witnessed mutants, and 48 overlay faults.
-- **[6-Node Mixed-Validator Fuzzing](./verification/mixed-testnet-fuzzing)** — Reproduce our 3 Go + 3 Rust adversarial consensus-split testbed.
+- **[Go and Rust Nodes in One Network](./verification/mixed-testnet-fuzzing)** — Three `go-zenon-v1` and three `zenon-rs` pillars that have to agree on everything.

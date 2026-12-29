@@ -1,0 +1,38 @@
+[
+  {
+    "name": "empty_momentum_is_judged_by_its_seal_first",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        if candidate.content.0.is_empty() {\n            return Ok(());\n        }\n        verify_account_block_commitments(\n",
+    "replace": "        verify_account_block_commitments(\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_changes_hash_of_an_empty_momentum_is_the_verdict_before_its_seal"
+  },
+  {
+    "name": "empty_side_momentum_costs_a_rollback_each_time",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        if candidate.content.0.is_empty() {\n            return Ok(());\n        }\n        verify_account_block_commitments(\n",
+    "replace": "        verify_account_block_commitments(\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_side_chain_with_both_faults_behind_its_head_is_rolled_back_to_once"
+  },
+  {
+    "name": "momentum_with_blocks_is_executed_before_its_seal_is_checked",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        if candidate.content.0.is_empty() {\n            return Ok(());\n        }\n        verify_account_block_commitments(\n",
+    "replace": "        if true {\n            return Ok(());\n        }\n        verify_account_block_commitments(\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_changes_hash_of_an_empty_momentum_is_the_verdict_before_its_seal"
+  },
+  {
+    "name": "forged_receive_is_reached_without_the_slot",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        if candidate.content.0.is_empty() {\n            return Ok(());\n        }\n        verify_account_block_commitments(\n",
+    "replace": "        if true {\n            return Ok(());\n        }\n        verify_account_block_commitments(\n",
+    "package": "zenon-node",
+    "test_target": "protocol_mock_tests",
+    "test": "test_insert_chain_receive_that_fails_here_is_only_reached_behind_a_valid_seal"
+  }
+]

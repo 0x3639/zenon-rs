@@ -44,30 +44,19 @@ use zenon_common::types::{
     LIBP2P_SPORK, LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT, PTLC_SPORK,
     SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT,
 };
-use zenon_node::rpc::transport::ws;
 use zenon_nom::{BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND};
 use zenon_vm::embedded::implementation::group_a::swap::sign_retrieve_assets_message;
 
-/// Largest WebSocket message accepted by the subscription probes.
-const WS_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
-
 use crate::cluster::{MixedCluster, CHAIN_ID};
+use crate::events::Recorder;
 use crate::rpc_client::{coins, publish_differential, qsr, znn, BlockMutator, RpcClient};
 
 const ALL_SIX: [usize; 6] = [0, 1, 2, 3, 4, 5];
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(75);
 
-/// Waits for `conf_h + 1` on BOTH `go` and `rs` so embedded contract auto-receives generated
-/// after `conf_h` have landed and been applied identically on both nodes.
 /// Waits until the embedded contract has received `send` and that receive block (with the
-/// contract's descendant sends) is confirmed on both nodes.
-///
-/// The receive does not always land in the momentum right after the send: a `go-zenon`
-/// producer creates embedded autoreceives only after its own momentum, and a node that gets
-/// such a block before the momentum it acknowledges drops it ("momentum-acknowledged points
-/// to missing momentum") and creates it again after its next momentum, one slot later (seen
-/// in the Phase 8 Gate 5 run, where waiting for `conf_h + 1` let a Token transfer run before
-/// the Mint had paid out).
+/// contract's descendant sends) is confirmed on both nodes. A pillar makes the receives of its slot
+/// before its momentum, so that is the next momentum, unless a pillar misses its slot.
 async fn wait_contract_settle(go: &RpcClient, rs: &RpcClient, send: Hash) -> Result<()> {
     let start = std::time::Instant::now();
     let receive = loop {
@@ -95,6 +84,19 @@ async fn wait_contract_settle(go: &RpcClient, rs: &RpcClient, send: Hash) -> Res
     Ok(())
 }
 
+/// Waits until the chain of a node has a momentum from after `time` (in seconds), so what expires then
+/// has expired.
+async fn wait_for_chain_time(rpc: &RpcClient, time: i64) -> Result<()> {
+    let start = std::time::Instant::now();
+    while rpc.frontier_momentum().await?.timestamp <= time {
+        if start.elapsed() >= 2 * CONFIRM_TIMEOUT {
+            bail!("{}: the chain does not get past {time}", rpc.name);
+        }
+        sleep(Duration::from_secs(3)).await;
+    }
+    Ok(())
+}
+
 fn pack(abi: &zenon_abi::abi::AbiContract, method: &str, args: &[AbiValue]) -> Result<Vec<u8>> {
     abi.pack_method(method, args)
         .map_err(|e| anyhow!("ABI pack {method}: {e}"))
@@ -109,6 +111,7 @@ async fn assert_diff_rejected(
     let go = cluster.go1();
     let rs = cluster.rs1();
     let res = publish_differential(&go, &rs, blk).await?;
+    cluster.note_refusal(phase, label, &res);
     if res.diverged() {
         cluster.record_finding(
             "CRITICAL",
@@ -130,15 +133,60 @@ async fn assert_diff_rejected(
     Ok(())
 }
 
+/// Users 20 to 23 stake, register a sentinel and delegate before epoch 0 ends, so the first
+/// `Update()` after it has rewards to pay (phase 9 looks at them).
+async fn earn_in_epoch_0(cluster: &mut MixedCluster) -> Result<()> {
+    let (go1, rs1) = (cluster.go1(), cluster.rs1());
+    cluster
+        .wait_all_height(&ALL_SIX, 2, Duration::from_secs(90))
+        .await?;
+    let month_sec = 30 * 24 * 60 * 60i64;
+    let stake = pack(&ABI_STAKE, STAKE_METHOD_NAME, &[AbiValue::Int64(month_sec)])?;
+    cluster.users[20]
+        .send(&go1, STAKE_CONTRACT, znn(), coins(500), stake)
+        .await?;
+    let deposit = pack(&ABI_COMMON, DEPOSIT_QSR_METHOD_NAME, &[])?;
+    let deposit = cluster.users[21]
+        .send(&rs1, SENTINEL_CONTRACT, qsr(), coins(50_000), deposit)
+        .await?;
+    for (user, pillar) in [(22usize, "go2-pillar"), (23, "rs2-pillar")] {
+        let data = pack(
+            &ABI_PILLARS,
+            DELEGATE_METHOD_NAME,
+            &[AbiValue::from(pillar)],
+        )?;
+        cluster.users[user]
+            .send(&go1, PILLAR_CONTRACT, znn(), I512::ZERO, data)
+            .await?;
+    }
+    wait_contract_settle(&go1, &rs1, deposit.hash).await?;
+    let register = pack(&ABI_SENTINEL, REGISTER_SENTINEL_METHOD_NAME, &[])?;
+    let register = cluster.users[21]
+        .send(&rs1, SENTINEL_CONTRACT, znn(), coins(5_000), register)
+        .await?;
+    wait_contract_settle(&go1, &rs1, register.hash).await?;
+    let sentinel: Value = go1
+        .call(
+            "embedded.sentinel.getByOwner",
+            json!([cluster.users[21].address.to_string()]),
+        )
+        .await?;
+    if sentinel.get("active").and_then(Value::as_bool) != Some(true) {
+        bail!("the sentinel of user-21 is not active: {sentinel}");
+    }
+    println!("  [OK] A stake, a sentinel and two delegations run in epoch 0.");
+    Ok(())
+}
+
 /// Phase 1: Legacy DevP2P 6-node bootstrap, cross-impl Pillar production, and pre-spork assertions.
 pub async fn run_phase_1(cluster: &mut MixedCluster) -> Result<()> {
     let phase = "Phase1-Bootstrap-PreSpork";
     println!("\n=== {phase} ===");
     cluster.start_all()?;
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-        .await?;
+    cluster.wait_whole().await?;
     println!("  All 6 validators (3 Go + 3 Rust) peered over legacy devp2p.");
+
+    earn_in_epoch_0(cluster).await?;
 
     // Wait until BOTH Go and Rust Pillars have produced momentums (wait for >= height 10).
     let h = cluster
@@ -272,14 +320,70 @@ pub async fn run_phase_1(cluster: &mut MixedCluster) -> Result<()> {
         pow_tx.difficulty
     );
 
-    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
-    cluster.assert_embedded_state_parity(phase).await?;
+    cluster.check_all(phase).await?;
     Ok(())
 }
 
-/// Helper: submits `Spork.ActivateSpork(spork_id)` from `SporkAddress` to `submit_rpc`,
-/// waits for confirmation + enforcement height + 2 momentums, and returns enforcement height.
+/// The switch to libp2p, with nodes of both kinds that restart around it: go3 and rs3 are away when
+/// the others switch, so they come back on devp2p with a chain that does not have the spork yet,
+/// and go2 and rs2 restart right before the switch. All six have to find together again.
+async fn switch_with_restarts(
+    cluster: &mut MixedCluster,
+    phase: &str,
+    submit_rpc: &RpcClient,
+) -> Result<u64> {
+    let enforced =
+        schedule_spork(cluster, phase, "libp2p", LIBP2P_SPORK.spork_id, submit_rpc).await?;
+    cluster
+        .wait_all_height(&ALL_SIX, enforced - 3, Duration::from_secs(120))
+        .await?;
+    let left_at = cluster.go1().frontier_momentum().await?.height;
+    cluster.stop_some(&[2, 5]);
+    println!("  go3 and rs3 ended at h={left_at}, before the switch at h={enforced}.");
+    let stay = [0usize, 1, 3, 4];
+    cluster
+        .wait_all_height(&stay, enforced - 1, Duration::from_secs(180))
+        .await?;
+    cluster.stop_some(&[1, 4]);
+    for i in [1usize, 4] {
+        cluster.nodes[i].start()?;
+    }
+    let back_at = cluster.go1().frontier_momentum().await?.height;
+    println!("  go2 and rs2 restarted at h={back_at}.");
+    cluster
+        .wait_all_height(&stay, enforced + 3, Duration::from_secs(240))
+        .await?;
+    for i in [2usize, 5] {
+        cluster.nodes[i].start()?;
+    }
+    println!(
+        "  go3 and rs3 start again, while the others are at h={} on libp2p.",
+        enforced + 3
+    );
+    cluster.converge(phase, enforced + 6).await?;
+    Ok(enforced)
+}
+
+/// Submits `Spork.ActivateSpork(spork_id)` from `SporkAddress` to `submit_rpc`, waits for
+/// enforcement height + 2 momentums, and returns the enforcement height.
 async fn activate_spork_live(
+    cluster: &mut MixedCluster,
+    phase: &str,
+    spork_name: &str,
+    spork_id: Hash,
+    submit_rpc: &RpcClient,
+) -> Result<u64> {
+    let enf_height = schedule_spork(cluster, phase, spork_name, spork_id, submit_rpc).await?;
+    println!("  Waiting for all 6 nodes to cross h={}...", enf_height + 2);
+    cluster
+        .wait_all_height(&ALL_SIX, enf_height + 2, Duration::from_secs(180))
+        .await?;
+    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
+    Ok(enf_height)
+}
+
+/// Submits `Spork.ActivateSpork(spork_id)` and returns the height from which the spork is enforced.
+async fn schedule_spork(
     cluster: &mut MixedCluster,
     phase: &str,
     spork_name: &str,
@@ -334,14 +438,7 @@ async fn activate_spork_live(
             submit_rpc.name
         );
     }
-    println!(
-        "  Spork '{spork_name}' scheduled for enforcement at h={enf_height}; waiting for all 6 nodes to cross h={}...",
-        enf_height + 2
-    );
-    cluster
-        .wait_all_height(&ALL_SIX, enf_height + 2, Duration::from_secs(180))
-        .await?;
-    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
+    println!("  Spork '{spork_name}' scheduled for enforcement at h={enf_height}.");
     Ok(enf_height)
 }
 
@@ -353,12 +450,7 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
     // 1. Live Libp2pSpork activation (devp2p -> libp2p cutover across all 3 Go + 3 Rust nodes!).
     let rs1 = cluster.rs1();
     let go1 = cluster.go1();
-    let libp2p_enf =
-        activate_spork_live(cluster, phase, "libp2p", LIBP2P_SPORK.spork_id, &rs1).await?;
-    // Verify all 6 nodes are STILL peered over libp2p after switching transports!
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-        .await?;
+    let libp2p_enf = switch_with_restarts(cluster, phase, &rs1).await?;
     println!(
         "  [OK] Live Libp2pSpork cutover at h={libp2p_enf} succeeded — all 6 mixed Go+Rust nodes peered on libp2p!"
     );
@@ -708,8 +800,7 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
         "  [OK] All 8 implemented sporks LIVE & enforced (libp2p@{libp2p_enf}, dp@{dp_enf}, ptlc@{ptlc_enf}, refund@{refund_enf}, epoch-terms@{epoch_enf})."
     );
 
-    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
-    cluster.assert_embedded_state_parity(phase).await?;
+    cluster.check_all(phase).await?;
     Ok(dp_enf)
 }
 
@@ -720,60 +811,14 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     let go1 = cluster.go1();
     let rs1 = cluster.rs1();
 
-    // Start parallel WebSocket subscribers on BOTH go1 and rs1 (tests PR #146 parity!).
-    let ws_go_url = go1.ws_url.clone();
-    let ws_rs_url = rs1.ws_url.clone();
-    let ws_task = tokio::spawn(async move {
-        let mut go_moms = Vec::<String>::new();
-        let mut rs_moms = Vec::<String>::new();
-        let (Ok(mut ws_g), Ok(mut ws_r)) = (
-            ws::connect(&ws_go_url, &[], WS_MAX_MESSAGE_SIZE).await,
-            ws::connect(&ws_rs_url, &[], WS_MAX_MESSAGE_SIZE).await,
-        ) else {
-            return Err(anyhow!("WS connect failed"));
-        };
-        use zenon_node::rpc::transport::ws::Message;
-        let sub_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "ledger.subscribe",
-            "params": ["momentums"]
-        })
-        .to_string()
-        .into_bytes();
-        ws_g.send(Message::Text(sub_req.clone())).await?;
-        ws_r.send(Message::Text(sub_req)).await?;
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
-        while tokio::time::Instant::now() < deadline && (go_moms.len() < 2 || rs_moms.len() < 2) {
-            tokio::select! {
-                Some(Ok(Message::Text(txt))) = ws_g.recv() => {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&txt) {
-                        if let Some(arr) = v.pointer("/params/result").and_then(Value::as_array) {
-                            for m in arr {
-                                if let Some(h) = m.get("hash").and_then(Value::as_str) {
-                                    go_moms.push(h.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(Ok(Message::Text(txt))) = ws_r.recv() => {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&txt) {
-                        if let Some(arr) = v.pointer("/params/result").and_then(Value::as_array) {
-                            for m in arr {
-                                if let Some(h) = m.get("hash").and_then(Value::as_str) {
-                                    rs_moms.push(h.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-                _ = sleep(Duration::from_millis(200)) => {}
-            }
-        }
-        Ok((go_moms, rs_moms))
-    });
+    // Everything that all six nodes push over WebSocket during this phase, text by text.
+    let watched = [
+        cluster.users[3].address,
+        cluster.users[4].address,
+        TOKEN_CONTRACT,
+        PILLAR_CONTRACT,
+    ];
+    let recorder = Recorder::start(cluster.clients(&ALL_SIX), &watched).await?;
 
     let u2 = cluster.users[2].clone();
     let u3 = cluster.users[3].clone();
@@ -1539,11 +1584,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         )
         .await?;
     // Wait until chain timestamp passes expirationTime, then Reclaim!
-    let mut cur_ts = fm2.timestamp;
-    while cur_ts <= fm2.timestamp + 25 {
-        sleep(Duration::from_secs(3)).await;
-        cur_ts = go1.frontier_momentum().await?.timestamp;
-    }
+    wait_for_chain_time(&go1, fm2.timestamp + 25).await?;
     let (_, _) = u2
         .send_and_confirm_both(
             &go1,
@@ -1778,11 +1819,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     };
     let reclaim_msg = get_ptlc_reclaim_message(CHAIN_ID, POINT_TYPE_ED25519, &ptlc_entry);
     let reclaim_sig = u4.keypair.sign(&reclaim_msg).to_vec();
-    let mut ts4 = fm4.timestamp;
-    while ts4 <= exp_reclaim {
-        sleep(Duration::from_secs(3)).await;
-        ts4 = rs1.frontier_momentum().await?.timestamp;
-    }
+    wait_for_chain_time(&rs1, exp_reclaim).await?;
     // Standard Reclaim without signature fails when reclaim lock is set; ReclaimWithSignature succeeds!
     let (_, _) = u2
         .send_and_confirm_both(
@@ -1873,7 +1910,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     }
     println!("  [OK] 9/12 Swap (RetrieveAssets valid secp256k1 claim + invalid sig refusal).");
 
-    // --- 10. SPORK: already exercised live across 8 sporks; also verified in Phase 10 ---
+    // --- 10. SPORK: already exercised live across 8 sporks; also verified in Phase 11 ---
     println!("  [OK] 10/12 Spork (all 8 implemented sporks live-activated & verified).");
 
     // --- 11 & 12. BRIDGE & LIQUIDITY (Fund, BurnZnn, Donate, PR #347 ChangeTssECDSAPubKey, PR #210 SetTokenTuple, admin/halted refusals) ---
@@ -2115,6 +2152,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             )
             .await?;
         let res = publish_differential(&go1, &rs1, &blk).await?;
+        cluster.note_refusal(phase, label, &res);
         if res.diverged() {
             cluster.record_finding(
                 "CRITICAL",
@@ -2133,36 +2171,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     }
     println!("  [OK] 11–12/12 Bridge & Liquidity (Donate, PR #347 TSS key, PR #210 tuple guard, 14 admin/method parity probes).");
 
-    // Verify WebSocket momentum notification parity!
-    match ws_task.await? {
-        Ok((go_moms, rs_moms)) => {
-            if go_moms.is_empty() || rs_moms.is_empty() {
-                cluster.record_finding(
-                    "HIGH",
-                    phase,
-                    "WebSocket ledger.subscribe received 0 momentums",
-                    format!("go={} rs={}", go_moms.len(), rs_moms.len()),
-                );
-            } else {
-                let overlap = go_moms.iter().filter(|h| rs_moms.contains(*h)).count();
-                println!(
-                    "  [OK] WebSocket ledger.subscribe parity (Go={} momentums, Rust={} momentums, overlap={overlap}).",
-                    go_moms.len(),
-                    rs_moms.len()
-                );
-            }
-        }
-        Err(e) => {
-            cluster.record_finding(
-                "HIGH",
-                phase,
-                "WebSocket subscription failed",
-                e.to_string(),
-            );
-        }
-    }
-
-    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
-    cluster.assert_embedded_state_parity(phase).await?;
+    cluster.assert_same_events(phase, recorder).await?;
+    cluster.check_all(phase).await?;
     Ok(())
 }

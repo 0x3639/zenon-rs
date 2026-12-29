@@ -1,12 +1,12 @@
-//! 6-node mixed-validator cluster manager (3 `go-zenon` Pillars + 3 `zenon-rs` Pillars),
+//! 6-node mixed-validator cluster manager (3 `go-zenon-v1` Pillars + 3 `zenon-rs` Pillars),
 //! deterministic genesis/keyfile/P2P mesh setup, network partition/heal orchestration,
 //! cold late-joiner launcher, and continuous chain-split / state-parity watchdog.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 use crate::shim::{Context, Result};
 use k256::ecdsa::SigningKey as SecpSigningKey;
@@ -26,12 +26,27 @@ use zenon_p2p::modern::backend::peer_id_from_ecdsa;
 use zenon_vm::embedded::implementation::group_a::swap::pub_key_to_key_id_hash;
 use zenon_wallet::KeyStore;
 
-use crate::rpc_client::{add_amounts, coins, RpcClient, RpcMomentum, TestAccount, ONE_COIN};
+use crate::compare::{now_ms, quiet_frontier, same_frontier};
+use crate::nets::{end_all, spawn_node, NodeConfig};
+use crate::rpc_client::{
+    add_amounts, coins, DiffPublishResult, RpcClient, RpcMomentum, TestAccount, ONE_COIN,
+};
+use crate::slots::Life;
 
 /// Devnet-only mnemonic (never used on mainnet).
 pub const TESTNET_MNEMONIC: &str = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million";
 pub const KEYFILE_PASSWORD: &str = "adversarial-devnet";
 pub const CHAIN_ID: u64 = 69;
+
+/// The genesis lies this far back, less [`EPOCH_0_LEFT`]: the length of an epoch.
+const EPOCH_SEC: i64 = 86_400;
+/// Seconds of epoch 0 that are left when the net starts. Stakes, sentinels and delegations made in
+/// this time earn rewards, and the first `Update()` after [`EPOCH_GRACE_SEC`] pays them.
+const EPOCH_0_LEFT: i64 = 600;
+/// `EpochUpdateGracePeriodSec` of go-zenon-v1.
+const EPOCH_GRACE_SEC: i64 = 3_600;
+
+const ALL_SIX: [usize; 6] = [0, 1, 2, 3, 4, 5];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum NodeImpl {
@@ -42,7 +57,7 @@ pub enum NodeImpl {
 impl std::fmt::Display for NodeImpl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NodeImpl::Go => f.write_str("go-zenon"),
+            NodeImpl::Go => f.write_str("go-zenon-v1"),
             NodeImpl::Rust => f.write_str("zenon-rs"),
         }
     }
@@ -88,6 +103,8 @@ pub struct ValidatorNode {
     pub producer_account: TestAccount,
     pub rpc: RpcClient,
     pub child: Option<Child>,
+    /// The processes of this run, the present one last.
+    pub lives: Vec<Life>,
 }
 
 impl ValidatorNode {
@@ -98,32 +115,22 @@ impl ValidatorNode {
         }
     }
 
-    pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+    /// How the process ended. `None`: it runs, was never started, or a signal ended it.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        match self.child.as_mut()?.try_wait() {
+            Ok(Some(status)) => status.code(),
+            _ => None,
+        }
     }
 
-    /// Graceful SIGTERM stop with fallback to SIGKILL.
-    pub fn stop_graceful(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let pid = child.id();
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-            let deadline = Instant::now() + Duration::from_secs(12);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     /// Abrupt SIGKILL crash simulation.
     pub fn crash_kill9(&mut self) {
         if let Some(mut child) = self.child.take() {
+            self.lives.iter_mut().for_each(Life::end);
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -137,77 +144,28 @@ impl ValidatorNode {
         min_connected_peers: usize,
         p2p_backend: &str,
     ) -> Result<()> {
-        let wallet_dir = self.data_dir.join("wallet");
-        let mut net = json!({
-            "ListenHost": "127.0.0.1",
-            "ListenPort": self.p2p_port,
-            "MinPeers": 0,
-            "MinConnectedPeers": min_connected_peers,
-            "MaxPeers": 60,
-            "MaxPendingPeers": 20,
-            "Seeders": seeders,
-            "BootstrapPeers": bootstrap_peers,
-            "NATPortMap": false
-        });
-        if !p2p_backend.is_empty() {
-            net["P2PBackend"] = json!(p2p_backend);
+        NodeConfig {
+            name: &self.name,
+            data_dir: &self.data_dir,
+            genesis: genesis_path,
+            ports: [self.p2p_port, self.http_port, self.ws_port],
+            seeders,
+            bootstrap: bootstrap_peers,
+            min_connected: min_connected_peers,
+            backend: p2p_backend,
+            producer: Some(&self.producer_keyfile_name),
         }
-
-        let cfg = json!({
-            "DataPath": self.data_dir.to_string_lossy(),
-            "WalletPath": wallet_dir.to_string_lossy(),
-            "GenesisFile": genesis_path.to_string_lossy(),
-            "Name": self.name,
-            "LogLevel": "info",
-            "Producer": {
-                "Address": self.producer_addr.to_string(),
-                "Index": 0,
-                "KeyFilePath": self.producer_keyfile_name,
-                "Password": KEYFILE_PASSWORD
-            },
-            "RPC": {
-                "EnableHTTP": true,
-                "EnableWS": true,
-                "HTTPHost": "127.0.0.1",
-                "HTTPPort": self.http_port,
-                "WSHost": "127.0.0.1",
-                "WSPort": self.ws_port,
-                "Endpoints": [],
-                "HTTPCors": ["*"],
-                "HTTPVirtualHosts": ["*"],
-                "WSOrigins": ["*"]
-            },
-            "Net": net
-        });
-
-        fs::write(
-            self.data_dir.join("config.json"),
-            serde_json::to_string_pretty(&cfg)?,
-        )?;
-        Ok(())
+        .write()
     }
 
     pub fn start(&mut self) -> Result<()> {
         if self.is_running() {
             return Ok(());
         }
-        let log_file = File::options()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .with_context(|| format!("open log {:?}", self.log_path))?;
-        let log_err = log_file.try_clone()?;
-
-        let child = Command::new(&self.binary)
-            .arg("--data")
-            .arg(&self.data_dir)
-            .arg("--config")
-            .arg(self.data_dir.join("config.json"))
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err))
-            .spawn()
-            .with_context(|| format!("spawn {} ({:?})", self.name, self.binary))?;
-        self.child = Some(child);
+        self.lives.iter_mut().for_each(Life::end);
+        self.lives
+            .push(Life::begin(&self.data_dir, ALL_SIX.len() - 1)?);
+        self.child = Some(spawn_node(&self.binary, &self.data_dir, &self.log_path)?);
         Ok(())
     }
 
@@ -220,14 +178,32 @@ impl ValidatorNode {
         let Ok(txt) = fs::read_to_string(&self.log_path) else {
             return Vec::new();
         };
-        txt.lines()
-            .filter(|l| {
-                let low = l.to_ascii_lowercase();
-                low.contains("panic") || low.contains("fatal") || low.contains("thread '")
-            })
-            .map(ToOwned::to_owned)
-            .collect()
+        panics(&txt)
     }
+}
+
+/// The lines of a log that tell of a panic or a fatal error.
+fn panics(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("panic") || low.contains("fatal") || low.contains("thread '")
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// The logs in `work_dir` with their length.
+fn logs(work_dir: &Path) -> Result<HashMap<PathBuf, u64>> {
+    let mut found = HashMap::new();
+    for entry in fs::read_dir(work_dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "log") {
+            let len = fs::metadata(&path)?.len();
+            found.insert(path, len);
+        }
+    }
+    Ok(found)
 }
 
 pub struct MixedCluster {
@@ -236,6 +212,16 @@ pub struct MixedCluster {
     pub genesis_hash: Hash,
     pub go_bin: PathBuf,
     pub rs_bin: PathBuf,
+    /// `tools/go-v1-mixed-testnet/statedump`, which reads the database of a Go node.
+    pub go_statedump: PathBuf,
+    pub base_port: u16,
+    genesis_time: i64,
+    /// What an earlier run in the same directory had logged.
+    old_logs: HashMap<PathBuf, u64>,
+    /// Height of all validators since [`Self::stop_in_step`], as long as none was started.
+    stopped_at: Option<u64>,
+    /// The chain halts at an unknown spork, so nobody can make the slots after its last momentum.
+    pub halts: bool,
     pub nodes: Vec<ValidatorNode>,
     pub spork_account: TestAccount,
     pub funder: TestAccount,
@@ -246,20 +232,15 @@ pub struct MixedCluster {
     pub last_verified_height: u64,
     pub go_produced_heights: HashSet<u64>,
     pub rs_produced_heights: HashSet<u64>,
-    pub cold_children: Vec<(String, Child)>,
 }
 
 impl Drop for MixedCluster {
     fn drop(&mut self) {
         self.stop_all();
-        for (_, mut c) in self.cold_children.drain(..) {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
     }
 }
 
-fn deterministic_secp_key(tag: &str, idx: u8) -> SecpSigningKey {
+pub fn deterministic_secp_key(tag: &str, idx: u8) -> SecpSigningKey {
     use sha3::{Digest, Sha3_256};
     let mut h = Sha3_256::new();
     h.update(b"zenon-mixed-testnet-netkey:");
@@ -269,14 +250,14 @@ fn deterministic_secp_key(tag: &str, idx: u8) -> SecpSigningKey {
     SecpSigningKey::from_bytes((&digest[..]).into()).expect("valid deterministic secp256k1 key")
 }
 
-fn enode_pubkey_hex(sk: &SecpSigningKey) -> String {
+pub fn enode_pubkey_hex(sk: &SecpSigningKey) -> String {
     let encoded = sk.verifying_key().to_encoded_point(false);
     let bytes = encoded.as_bytes();
     assert_eq!(bytes.len(), 65);
     encode_hex(&bytes[1..65])
 }
 
-/// Writes an encrypted Zenon keystore JSON file whose index-0 key is derived from `mnemonic_for_node`.
+/// Writes an encrypted Zenon keystore JSON file for `ks` and returns the address of its key 0.
 fn write_producer_keyfile(wallet_dir: &Path, ks: &KeyStore) -> Result<(Address, String)> {
     fs::create_dir_all(wallet_dir)?;
     let base_kp = ks
@@ -300,24 +281,27 @@ impl MixedCluster {
         work_dir: PathBuf,
         go_bin: PathBuf,
         rs_bin: PathBuf,
+        go_statedump: PathBuf,
         base_port: u16,
     ) -> Result<Self> {
-        Self::init(work_dir, go_bin, rs_bin, base_port, false)
+        Self::init(work_dir, go_bin, rs_bin, go_statedump, base_port, false)
     }
 
     pub fn open_existing(
         work_dir: PathBuf,
         go_bin: PathBuf,
         rs_bin: PathBuf,
+        go_statedump: PathBuf,
         base_port: u16,
     ) -> Result<Self> {
-        Self::init(work_dir, go_bin, rs_bin, base_port, true)
+        Self::init(work_dir, go_bin, rs_bin, go_statedump, base_port, true)
     }
 
     fn init(
         work_dir: PathBuf,
         go_bin: PathBuf,
         rs_bin: PathBuf,
+        go_statedump: PathBuf,
         base_port: u16,
         reuse_existing: bool,
     ) -> Result<Self> {
@@ -505,6 +489,7 @@ impl MixedCluster {
                 ),
                 rpc,
                 child: None,
+                lives: Vec::new(),
             });
         }
 
@@ -516,7 +501,7 @@ impl MixedCluster {
             I512::ZERO,
         );
 
-        // Dedicated SporkAddress (index 20) + Funder (index 21) + 20 User/Fuzzer accounts (indices 30..50).
+        // Dedicated SporkAddress (index 20) + Funder (index 21) + 24 user accounts (indices 30..54).
         let spork_kp = master_ks
             .derive_for_index(20)
             .map_err(|e| anyhow!("derive spork kp: {e}"))?;
@@ -547,13 +532,14 @@ impl MixedCluster {
         add_genesis_fusion(funder.address, funder.address, 50_000, "funder");
 
         let mut users = Vec::new();
-        for u in 0..20u32 {
+        for u in 0..24u32 {
             let kp = master_ks
                 .derive_for_index(30 + u)
                 .map_err(|e| anyhow!("derive user {u}: {e}"))?;
             let acct = TestAccount::new(format!("user-{u}"), kp, CHAIN_ID);
             // Leave user-18 and user-19 with ZERO fused plasma (PoW-only & stale-ack test accounts!).
-            if u < 18 {
+            // Users 20 to 23 earn the rewards of epoch 0 (phase 1).
+            if !(18..20).contains(&u) {
                 add_bal(
                     &mut genesis_balances,
                     acct.address,
@@ -561,7 +547,7 @@ impl MixedCluster {
                     coins(500_000),
                 );
                 // Give user-0..15 generous genesis fusion (`withdrawHeight = 1`, cancellable immediately!)
-                if u < 16 {
+                if !(16..20).contains(&u) {
                     add_genesis_fusion(acct.address, acct.address, 15_000, &format!("user-{u}"));
                 }
             } else if u == 18 {
@@ -640,12 +626,16 @@ impl MixedCluster {
             }
         }
 
-        // Align GenesisTimestampSec to 10s boundary, 30s in the past so height 2 lands immediately.
-        let now_sec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let genesis_ts = (now_sec / 10) * 10 - 30;
+        // The genesis lies almost one epoch back, so epoch 0 ends while the net runs. It is aligned
+        // to the 10 s slots.
+        let mut genesis_ts = now_ms() / 10_000 * 10 - EPOCH_SEC + EPOCH_0_LEFT;
+        if reuse_existing {
+            let text = fs::read_to_string(work_dir.join("genesis.json"))?;
+            genesis_ts = serde_json::from_str::<Value>(&text)?
+                .get("GenesisTimestampSec")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow!("genesis.json without a time"))?;
+        }
 
         // Start with AZ, HTLC, BridgeAndLiquidity active at 0, and the 5 upgrade sporks
         // (Libp2p, DynamicPlasma, PTLC, EmbeddedRefund, EpochRewardTerms) INACTIVE so Phase 2
@@ -774,11 +764,17 @@ impl MixedCluster {
         let genesis_hash = parsed_genesis.get_genesis_momentum().hash;
 
         let cluster = Self {
+            old_logs: logs(&work_dir)?,
             work_dir,
             genesis_path,
             genesis_hash,
             go_bin,
             rs_bin,
+            go_statedump,
+            base_port,
+            genesis_time: genesis_ts,
+            stopped_at: None,
+            halts: false,
             nodes,
             spork_account,
             funder,
@@ -789,7 +785,6 @@ impl MixedCluster {
             last_verified_height: 0,
             go_produced_heights: HashSet::new(),
             rs_produced_heights: HashSet::new(),
-            cold_children: Vec::new(),
         };
         if !reuse_existing {
             cluster.configure_full_mesh(3, "")?;
@@ -815,6 +810,18 @@ impl MixedCluster {
             f.severity, f.phase, f.title, f.details
         );
         self.findings.push(f);
+    }
+
+    /// Records it when both nodes refused `what` with different codes or texts.
+    pub fn note_refusal(&mut self, phase: &str, what: &str, res: &DiffPublishResult) {
+        if res.other_words() {
+            self.record_finding(
+                "CRITICAL",
+                phase,
+                format!("Different refusals of {what}"),
+                format!("go={:?} rs={:?}", res.go_res, res.rs_res),
+            );
+        }
     }
 
     /// Configures all 6 nodes in a full mesh (`Seeders` + `BootstrapPeers` of the other 5 nodes).
@@ -905,16 +912,151 @@ impl MixedCluster {
     }
 
     pub fn start_all(&mut self) -> Result<()> {
+        self.stopped_at = None;
         for n in &mut self.nodes {
             n.start()?;
         }
         Ok(())
     }
 
+    /// Asks all validators to end at the same time, and waits.
     pub fn stop_all(&mut self) {
-        for n in &mut self.nodes {
-            n.stop_graceful();
+        self.stop_some(&ALL_SIX);
+    }
+
+    /// [`Self::stop_all`] for the validators in `indices`.
+    pub fn stop_some(&mut self, indices: &[usize]) {
+        let mut children = Vec::new();
+        for &i in indices {
+            let n = &mut self.nodes[i];
+            n.lives.iter_mut().for_each(Life::end);
+            children.extend(n.child.take().map(|c| (n.name.clone(), c)));
         }
+        let late = end_all(children);
+        if !late.is_empty() {
+            self.record_finding(
+                "HIGH",
+                "Stop",
+                "Nodes did not end within 20 s after SIGTERM",
+                late.join(", "),
+            );
+        }
+    }
+
+    pub fn clients(&self, indices: &[usize]) -> Vec<RpcClient> {
+        indices.iter().map(|&i| self.nodes[i].rpc.clone()).collect()
+    }
+
+    /// In Unix seconds.
+    pub fn genesis_time(&self) -> i64 {
+        self.genesis_time
+    }
+
+    /// When the first `Update()` can pay the rewards of epoch 0, in Unix seconds.
+    pub fn epoch_0_update_time(&self) -> i64 {
+        self.genesis_time + EPOCH_SEC + EPOCH_GRACE_SEC
+    }
+
+    /// Waits until the contract has the spork `id`, activated or not, on `go1`. Returns the height
+    /// from which on it counts.
+    pub async fn wait_spork(&self, id: &str, activated: bool) -> Result<u64> {
+        let until = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < until {
+            for s in self.go1().sporks().await? {
+                if s.get("id").and_then(Value::as_str) == Some(id)
+                    && s.get("activated").and_then(Value::as_bool) == Some(activated)
+                {
+                    return s
+                        .get("enforcementHeight")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| anyhow!("spork without a height: {s}"));
+                }
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+        bail!(
+            "the spork {id} was not {} within 120 s",
+            if activated { "activated" } else { "created" }
+        )
+    }
+
+    /// Waits until all of `rpcs` have the same frontier and the momentum of the running slot, if
+    /// there is one, is through: 3 to 6 s after the start of a slot.
+    pub async fn wait_between_momentums(&self, rpcs: &[RpcClient]) -> Result<RpcMomentum> {
+        let until = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < until {
+            let m = quiet_frontier(rpcs, Duration::from_secs(120)).await?;
+            if (3_000..=6_000).contains(&now_ms().rem_euclid(10_000)) {
+                return Ok(m);
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        bail!("no moment between two momentums within 120 s")
+    }
+
+    /// Ends all six validators between two momentums, so their chains end with the same one.
+    /// Returns its height. Validators that were ended so before stay as they are.
+    pub async fn stop_in_step(&mut self, phase: &str) -> Result<u64> {
+        if let Some(h) = self.stopped_at {
+            return Ok(h);
+        }
+        let m = self.wait_between_momentums(&self.clients(&ALL_SIX)).await?;
+        self.stop_all();
+        println!("  [{phase}] All six validators ended at h={}.", m.height);
+        self.stopped_at = Some(m.height);
+        Ok(m.height)
+    }
+
+    /// The whole state of the six validators, which do not run, is the same.
+    pub fn assert_validators_same_state(&mut self, phase: &str, label: &str) -> Result<()> {
+        let all: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), n.kind, n.data_dir.clone()))
+            .collect();
+        self.assert_same_state(phase, label, &all)
+    }
+
+    /// Waits until all six validators know each other and have the same chain. From then on each of
+    /// them has to make its slots ([`crate::slots`]).
+    pub async fn wait_whole(&mut self) -> Result<()> {
+        let started = Instant::now();
+        let within = Duration::from_secs(180);
+        self.wait_ready(&ALL_SIX, ALL_SIX.len() - 1, within).await?;
+        let rpcs = self.clients(&ALL_SIX);
+        while same_frontier(&rpcs).await.is_none() {
+            if started.elapsed() > within {
+                bail!("the six validators do not come to the same chain within {within:?}");
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        for n in &mut self.nodes {
+            n.lives.last_mut().map(Life::settle);
+        }
+        println!(
+            "  All six validators know each other and have the same chain after {:.1}s.",
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
+    /// Waits until all six validators have peers, are at `height` or above and agree on the whole
+    /// chain, and compares everything that they answer.
+    pub async fn converge(&mut self, phase: &str, height: u64) -> Result<u64> {
+        self.wait_whole().await?;
+        self.wait_all_height(&ALL_SIX, height, Duration::from_secs(300))
+            .await?;
+        self.check_all(phase).await
+    }
+
+    /// The comparison after a phase: every momentum from genesis on, every answer about the chain,
+    /// and the `stats` answers of all six validators.
+    pub async fn check_all(&mut self, phase: &str) -> Result<u64> {
+        let h = self.assert_no_chain_split(phase, &ALL_SIX, Some(1)).await?;
+        self.assert_differences_are_found().await?;
+        self.assert_same_answers(phase, &ALL_SIX).await?;
+        self.compare_stats(phase, &ALL_SIX).await?;
+        Ok(h)
     }
 
     pub fn go1(&self) -> RpcClient {
@@ -1020,7 +1162,7 @@ impl MixedCluster {
     /// Strict Fork & Momentum Parity Check across `indices` from `from_height` to `min_height`.
     /// Checks EVERY field of every momentum (`hash`, `previousHash`, `version`, `timestamp`,
     /// `producer`, `changesHash`, `content`, `nextFusionPrice`, `nextWorkPrice`, `signature`,
-    /// `publicKey`), tracks Go vs Rust Pillar production, and scans Rust logs for panics!
+    /// `publicKey`), tracks Go vs Rust Pillar production, and scans the logs for panics.
     pub async fn assert_no_chain_split(
         &mut self,
         phase: &str,
@@ -1151,153 +1293,40 @@ impl MixedCluster {
         }
         self.last_verified_height = self.last_verified_height.max(min_h);
 
-        // Scan Rust node logs for panics/fatals.
+        // No node may have panicked.
         for &i in indices {
-            if self.nodes[i].kind == NodeImpl::Rust {
-                let bad = self.nodes[i].scan_log_for_panics();
-                if !bad.is_empty() {
-                    self.record_finding(
-                        "CRITICAL",
-                        phase,
-                        format!("Panic/fatal in {}.log", self.nodes[i].name),
-                        bad.into_iter().take(5).collect::<Vec<_>>().join(" | "),
-                    );
-                }
+            let bad = self.nodes[i].scan_log_for_panics();
+            if !bad.is_empty() {
+                self.record_finding(
+                    "CRITICAL",
+                    phase,
+                    format!("Panic/fatal in {}.log", self.nodes[i].name),
+                    bad.into_iter().take(5).collect::<Vec<_>>().join(" | "),
+                );
             }
         }
         Ok(min_h)
     }
 
-    /// Compares global embedded-contract RPC state across Go (`go1`) and Rust (`rs1`) at a quiescent tip.
-    pub async fn assert_embedded_state_parity(&mut self, phase: &str) -> Result<()> {
-        let go = self.go1();
-        let rs = self.rs1();
-        let queries: Vec<(&str, Value)> = vec![
-            ("embedded.pillar.getAll", json!([0, 100])),
-            ("embedded.pillar.getQsrRegistrationCost", json!([])),
-            ("embedded.token.getAll", json!([0, 100])),
-            ("embedded.sentinel.getAllActive", json!([0, 100])),
-            ("embedded.spork.getAll", json!([0, 100])),
-            ("embedded.accelerator.getAll", json!([0, 100])),
-            ("embedded.bridge.getBridgeInfo", json!([])),
-            ("embedded.bridge.getSecurityInfo", json!([])),
-            ("embedded.liquidity.getLiquidityInfo", json!([])),
-            ("embedded.liquidity.getSecurityInfo", json!([])),
-            ("embedded.swap.getAssets", json!([])),
-            ("embedded.swap.getLegacyPillars", json!([])),
-        ];
-
-        // Wait briefly so go1 and rs1 are at the exact same height before diffing!
-        for _ in 0..20 {
-            let gh = go.frontier_momentum().await?.height;
-            let rh = rs.frontier_momentum().await?.height;
-            if gh == rh {
-                break;
+    /// Searches what the nodes of the side nets have logged in this run. The validators are searched
+    /// after every phase, and phase 11 ends them on purpose.
+    pub fn search_side_logs(&mut self) -> Result<()> {
+        let mut found: Vec<_> = logs(&self.work_dir)?.into_keys().collect();
+        found.sort();
+        for path in found {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            if self.nodes.iter().any(|n| n.name == name) {
+                continue;
             }
-            sleep(Duration::from_millis(250)).await;
-        }
-
-        for (method, params) in queries {
-            let mut matched = false;
-            let mut last_diff = String::new();
-            // Retry up to 3 times in case a momentum landed between the two HTTP calls.
-            for _ in 0..3 {
-                let (g_res, r_res) = tokio::join!(
-                    go.call_raw(method, params.clone()),
-                    rs.call_raw(method, params.clone())
-                );
-                let g_val = g_res?.map_err(|e| anyhow!("go1 {method}: {e}"))?;
-                let r_val = r_res?.map_err(|e| anyhow!("rs1 {method}: {e}"))?;
-                if g_val == r_val {
-                    matched = true;
-                    break;
-                }
-                last_diff = format!("go1={g_val} vs rs1={r_val}");
-                sleep(Duration::from_millis(400)).await;
-            }
-            if !matched {
-                self.record_finding(
-                    "CRITICAL",
-                    phase,
-                    format!("Embedded RPC state mismatch on {method}"),
-                    last_diff.chars().take(600).collect::<String>(),
-                );
-                bail!("{phase}: embedded state mismatch on {method}");
+            let all = fs::read(&path)?;
+            let old = self.old_logs.get(&path).map_or(0, |&n| n as usize);
+            let bad = panics(&String::from_utf8_lossy(all.get(old..).unwrap_or_default()));
+            if !bad.is_empty() {
+                let text = bad.into_iter().take(5).collect::<Vec<_>>().join(" | ");
+                self.record_finding("CRITICAL", "Logs", format!("Panic in {name}.log"), text);
             }
         }
         Ok(())
-    }
-
-    /// Launches a brand-new cold non-producing sync node (`kind`) seeding ONLY from `target_idx`,
-    /// returning its `RpcClient`.
-    pub fn spawn_cold_sync_node(
-        &mut self,
-        name: &str,
-        kind: NodeImpl,
-        target_idx: usize,
-        p2p_port: u16,
-        http_port: u16,
-        ws_port: u16,
-    ) -> Result<RpcClient> {
-        let data_dir = self.work_dir.join(name);
-        if data_dir.exists() {
-            fs::remove_dir_all(&data_dir)?;
-        }
-        fs::create_dir_all(data_dir.join("wallet"))?;
-        let target = &self.nodes[target_idx];
-        let cfg = json!({
-            "DataPath": data_dir.to_string_lossy(),
-            "WalletPath": data_dir.join("wallet").to_string_lossy(),
-            "GenesisFile": self.genesis_path.to_string_lossy(),
-            "Name": name,
-            "LogLevel": "info",
-            "RPC": {
-                "EnableHTTP": true,
-                "EnableWS": false,
-                "HTTPHost": "127.0.0.1",
-                "HTTPPort": http_port,
-                "WSHost": "127.0.0.1",
-                "WSPort": ws_port,
-                "Endpoints": [],
-                "HTTPCors": ["*"],
-                "HTTPVirtualHosts": ["*"],
-                "WSOrigins": ["*"]
-            },
-            "Net": {
-                "ListenHost": "127.0.0.1",
-                "ListenPort": p2p_port,
-                "P2PBackend": "libp2p",
-                "MinPeers": 0,
-                "MinConnectedPeers": 1,
-                "MaxPeers": 10,
-                "MaxPendingPeers": 10,
-                "Seeders": [target.enode],
-                "BootstrapPeers": [target.multiaddr],
-                "NATPortMap": false
-            }
-        });
-        fs::write(
-            data_dir.join("config.json"),
-            serde_json::to_string_pretty(&cfg)?,
-        )?;
-        let log_path = self.work_dir.join(format!("{name}.log"));
-        let log_file = File::create(&log_path)?;
-        let log_err = log_file.try_clone()?;
-        let bin = match kind {
-            NodeImpl::Go => &self.go_bin,
-            NodeImpl::Rust => &self.rs_bin,
-        };
-        let child = Command::new(bin)
-            .arg("--data")
-            .arg(&data_dir)
-            .arg("--config")
-            .arg(data_dir.join("config.json"))
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err))
-            .spawn()
-            .with_context(|| format!("spawn cold sync node {name}"))?;
-        self.cold_children.push((name.to_owned(), child));
-        Ok(RpcClient::new(name, http_port, ws_port))
     }
 
     /// Reads current resident set size (RSS in KiB) of a running node PID on macOS/Linux.

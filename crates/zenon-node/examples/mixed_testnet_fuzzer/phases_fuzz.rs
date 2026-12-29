@@ -1,23 +1,14 @@
-//! Phases 4–6:
-//! - Phase 4: Historical `go-zenon` PR Regression Suite (B-5a..B-5n, B-10..B-14 verifier rules,
-//!   deterministic ABI mutation fuzzer across all 12 contracts, malformed/boundary JSON-RPC &
-//!   paging attacks, and PR #351/#355/#357 `accountPool` lookup-miss memory amplification probe).
-//! - Phase 5: Concurrent Chaos & Double-Spend Fuzz Storm (conflicting double-spends racing `go1`
-//!   vs `rs1`, conflicting token symbols/Pillar names, rapid multi-block Dynamic Plasma congestion
-//!   bursts across all 6 nodes).
-//! - Phase 6: Rogue Adversarial P2P Wire Fuzzer (real libp2p `/znn/eth/1` dialer injecting
-//!   PR #350 bad Ed25519 pubkey momentums [1/31/33/64 bytes] to test peer quarantine, tampered
-//!   `ChangesHash`, wrong-slot Pillar producer, corrupted protobufs [PR #141/#154], oversized
-//!   `GetBlocksMsg` [PR #84/#129], invalid side-chain fork offers [PR #83/#175/#244], and
-//!   oversized wire frames [PR #252]).
+//! Phase 4: blocks that break a rule of the verifier, broken contract calls, broken and odd RPC
+//! requests, and reads of unknown addresses. Both kinds of node have to refuse with the same code
+//! and the same text.
+//!
+//! Phase 5: spends of the same height at a node of each kind at once, the same token twice, and a
+//! burst of large blocks that moves the plasma price.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::shim::{join_all, Result, StdRng};
-use k256::ecdsa::SigningKey as SecpSigningKey;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
 use tokio::time::sleep;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::definition::{
@@ -33,20 +24,12 @@ use zenon_common::types::{
     HTLC_CONTRACT, LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT,
     SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT,
 };
-use zenon_node::BoxFuture;
 use zenon_nom::{
-    encode_detailed_momentum, encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum,
-    MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
-    BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
-};
-use zenon_p2p::modern::backend::{parse_bootstrap_peer, ModernBackend, ModernBackendConfig};
-use zenon_p2p::{Msg, MsgReadWriter, Peer, Protocol, Server as _};
-use zenon_protocol::{
-    encode_hash_list, GetBlockHashesData, StatusData, BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG,
-    GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG,
-    PROTOCOL_LENGTHS, PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
+    AccountBlock, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_RECEIVE,
+    BLOCK_TYPE_USER_SEND,
 };
 
+use crate::answers::{body_of, Query};
 use crate::cluster::{MixedCluster, CHAIN_ID};
 use crate::rpc_client::{
     coins, publish_differential, publish_differential_json, qsr, znn, BlockMutator,
@@ -90,6 +73,7 @@ pub async fn run_phase_4(
                          label: &str,
                          cluster: &mut MixedCluster|
      -> Result<()> {
+        cluster.note_refusal(phase, label, &res);
         if res.diverged() {
             cluster.record_finding(
                 "CRITICAL",
@@ -783,6 +767,7 @@ pub async fn run_phase_4(
             )
             .await?;
         let res = publish_differential(&go1, &rs1, &blk).await?;
+        cluster.note_refusal(phase, &format!("ABI mutation {round}"), &res);
         if res.diverged() {
             cluster.record_finding(
                 "CRITICAL",
@@ -881,27 +866,61 @@ pub async fn run_phase_4(
         ("embedded.pillar.getAll", json!([u32::MAX, 100])),
         ("embedded.pillar.getByName", json!(["X".repeat(10_000)])),
     ];
-    for (m, p) in paging_probes {
-        let (g, r) = tokio::join!(go1.call_raw(m, p.clone()), rs1.call_raw(m, p));
-        let (g, r) = (g?, r?);
-        if g.is_ok() != r.is_ok() {
-            cluster.record_finding(
-                "MEDIUM",
-                phase,
-                format!("RPC paging/boundary parity diff on {m}"),
-                format!("go_ok={} rs_ok={} go={g:?} rs={r:?}", g.is_ok(), r.is_ok()),
-            );
-        }
-    }
-
-    // PR #89: Huge JSON-RPC batch (500 calls in one HTTP request) — must be rejected cleanly without crash!
-    let huge_batch: Vec<Value> = (0..500)
-        .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"ledger.getFrontierMomentum","params":[]}))
+    let pair = [go1.clone(), rs1.clone()];
+    let mut probes: Vec<Query> = paging_probes
+        .into_iter()
+        .map(|(method, params)| Query {
+            method: method.to_owned(),
+            params: Some(params),
+        })
         .collect();
-    let batch_body = serde_json::to_string(&huge_batch)?;
-    let (g_st, _) = go1.post_raw_body(&batch_body).await?;
-    let (r_st, _) = rs1.post_raw_body(&batch_body).await?;
-    println!("  [OK] JSON-RPC boundary/batch/paging checks complete (500-call batch HTTP Go={g_st}, Rust={r_st}).");
+    // PR #89: a batch of 500 calls, answered whole.
+    probes.extend((0..500).map(|_| Query {
+        method: "ledger.getFrontierMomentum".to_owned(),
+        params: Some(json!([])),
+    }));
+    let count = probes.len();
+    cluster.compare_raw(phase, &pair, &body_of(&probes)).await?;
+    // Requests that are no good JSON-RPC, and a batch over the limit of 1000 calls.
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"ledger.getFrontierMomentum","params":[]}"#;
+    let raw: Vec<String> = [
+        "",
+        " ",
+        "[]",
+        "{}",
+        "null",
+        "1",
+        "[1]",
+        "[[]]",
+        "{",
+        "[{]",
+        r#"{"jsonrpc":"1.0","id":1,"method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"id":1,"method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"jsonrpc":"2.0","method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":"a\u0000b","method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":{},"method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1.50,"method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"ledger.getFrontierMomentum","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":7,"params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"","params":[]}"#,
+    ]
+    .iter()
+    .map(|t| (*t).to_owned())
+    .chain([
+        format!("[{}]", vec![call; 1_001].join(",")),
+        format!("{}{}", "[".repeat(20_000), "]".repeat(20_000)),
+        format!("{call}{call}"),
+    ])
+    .collect();
+    let raw_count = raw.len();
+    for body in raw {
+        cluster.compare_raw(phase, &pair, &body).await?;
+    }
+    println!(
+        "  [SAME] {count} paging probes and calls in one batch, {raw_count} malformed requests."
+    );
 
     // --- 4D. PR #351 / #355 / #357 Probe: `accountPool` Lookup-Miss Allocation DoS ---
     // Query 1,500 random unseen addresses across getAccountInfoByAddress + getUnconfirmedBlocksByAddress
@@ -950,8 +969,7 @@ pub async fn run_phase_4(
         );
     }
 
-    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
-    cluster.assert_embedded_state_parity(phase).await?;
+    cluster.check_all(phase).await?;
     Ok(())
 }
 
@@ -1380,516 +1398,6 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
         burst_hashes.len()
     );
 
-    cluster.assert_embedded_state_parity(phase).await?;
+    cluster.check_all(phase).await?;
     Ok(())
-}
-
-/// Phase 6: Rogue Adversarial P2P Wire Fuzzer (direct libp2p `/znn/eth/1` injection into `rs1` & `go1`).
-pub async fn run_phase_6(cluster: &mut MixedCluster) -> Result<()> {
-    let phase = "Phase6-Rogue-P2P-WireFuzz";
-    println!("\n=== {phase} ===");
-
-    let findings_before = cluster.findings.len();
-    let mut wire_coverage_complete = true;
-    // Target rs1 (index 3) and go1 (index 0) with forged wire momentums!
-    for &target_idx in &[3usize, 0usize] {
-        let target_name = cluster.nodes[target_idx].name.clone();
-        let target_multiaddr = cluster.nodes[target_idx].multiaddr.clone();
-        let target_rpc = cluster.nodes[target_idx].rpc.clone();
-        let genesis_hash = cluster.genesis_hash;
-        let fm = target_rpc.frontier_momentum().await?;
-        let head_hash = Hash::from_hex_panic(&fm.hash);
-        let head_height = fm.height;
-        let head_ts = fm.timestamp;
-        let wrong_pillar_kp = cluster.nodes[0].producer_account.keypair.clone();
-
-        let unix_ts =
-            |secs: i64| Some(std::time::UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
-
-        // Build 6 distinct forged wire attacks:
-        // 1. PR #350: Bad Ed25519 pubkey lengths (1, 31, 33, 64 bytes) with valid compute_hash()!
-        let mut forged_bad_pk_moms = Vec::new();
-        for bad_len in [1usize, 31, 33, 64] {
-            let mut m = Momentum {
-                version: 2,
-                chain_identifier: CHAIN_ID,
-                previous_hash: head_hash,
-                height: head_height + 1,
-                timestamp: unix_ts(head_ts + 10),
-                changes_hash: Hash::from_hex_panic(&fm.changes_hash),
-                public_key: vec![0xAA; bad_len],
-                signature: vec![0xBB; 64],
-                next_fusion_price: fm.next_fusion_price.unwrap_or(10_000),
-                next_work_price: fm.next_work_price.unwrap_or(10_000),
-                ..Momentum::default()
-            };
-            m.hash = m.compute_hash();
-            forged_bad_pk_moms.push(DetailedMomentum {
-                momentum: m,
-                account_blocks: Vec::new(),
-            });
-        }
-
-        // 2. Tampered ChangesHash + valid signature from a real Pillar key!
-        let mut tampered_m = Momentum {
-            version: 2,
-            chain_identifier: CHAIN_ID,
-            previous_hash: head_hash,
-            height: head_height + 1,
-            timestamp: unix_ts(head_ts + 10),
-            changes_hash: Hash::from_bytes_panic(&[0xDE; 32]),
-            public_key: wrong_pillar_kp.public.to_vec(),
-            next_fusion_price: fm.next_fusion_price.unwrap_or(10_000),
-            next_work_price: fm.next_work_price.unwrap_or(10_000),
-            ..Momentum::default()
-        };
-        tampered_m.hash = tampered_m.compute_hash();
-        tampered_m.signature = wrong_pillar_kp.sign(tampered_m.hash.bytes()).to_vec();
-        let tampered_dm = DetailedMomentum {
-            momentum: tampered_m,
-            account_blocks: Vec::new(),
-        };
-
-        // 3. Invalid 3-block competing side-chain off height `head_height - 2` (PR #83/#175/#244)!
-        let ancestor = target_rpc
-            .momentum_at(head_height.saturating_sub(2).max(1))
-            .await?;
-        let mut side_prev = Hash::from_hex_panic(&ancestor.hash);
-        let mut side_chain = Vec::new();
-        for step in 1..=3u64 {
-            let mut sm = Momentum {
-                version: 2,
-                chain_identifier: CHAIN_ID,
-                previous_hash: side_prev,
-                height: ancestor.height + step,
-                timestamp: unix_ts(ancestor.timestamp + (step as i64) * 10),
-                changes_hash: Hash::from_bytes_panic(&[0xEE; 32]),
-                public_key: wrong_pillar_kp.public.to_vec(),
-                content: MomentumContent::default(),
-                next_fusion_price: 10_000,
-                next_work_price: 10_000,
-                ..Momentum::default()
-            };
-            sm.hash = sm.compute_hash();
-            sm.signature = wrong_pillar_kp.sign(sm.hash.bytes()).to_vec();
-            side_prev = sm.hash;
-            side_chain.push(DetailedMomentum {
-                momentum: sm,
-                account_blocks: Vec::new(),
-            });
-        }
-
-        // Launch a rogue libp2p peer that dials `target_multiaddr`, completes `STATUS_MSG`
-        // handshake, blasts all attacks, and reports observed outcomes without conflating
-        // unanswered timeouts or failed writes with target-side decisions.
-        let report = run_rogue_libp2p_session(
-            &target_multiaddr,
-            genesis_hash,
-            head_hash,
-            head_height,
-            forged_bad_pk_moms,
-            tampered_dm,
-            side_chain,
-        )
-        .await?;
-
-        println!(
-            "  [WIRE] Rogue libp2p peer -> {target_name}: session={} served_bad_pk={} sent={} failed_writes={} peer_dropped={} still_connected={}.",
-            report.session_established,
-            report.served_bad_block,
-            report.sent_count,
-            report.failed_writes,
-            report.dropped_on_bad_pk,
-            report.confirmed_still_connected
-        );
-
-        if !report.session_established
-            || !report.served_bad_block
-            || (report.failed_writes > 0 && !report.dropped_on_bad_pk)
-        {
-            wire_coverage_complete = false;
-            cluster.record_finding(
-                "MEDIUM",
-                phase,
-                format!("Incomplete rogue libp2p wire coverage against {target_name}"),
-                format!(
-                    "session_established={}, served_bad_block={}, sent={}, failed_writes={}, peer_dropped={}",
-                    report.session_established,
-                    report.served_bad_block,
-                    report.sent_count,
-                    report.failed_writes,
-                    report.dropped_on_bad_pk
-                ),
-            );
-        } else if target_idx == 3 && !report.dropped_on_bad_pk && report.confirmed_still_connected {
-            cluster.record_finding(
-                "HIGH",
-                phase,
-                "Rogue peer remained connected after serving malformed Ed25519 pubkey momentum to zenon-rs",
-                "Observed active libp2p session that served bad-length Ed25519 pubkey momentums and received a post-attack GET_BLOCK_HASHES reply without target disconnect; inspect zenon-rs momentum signature classification & peer quarantine logs.",
-            );
-        }
-    }
-
-    // Also probe malformed raw TCP junk / oversized frame directly to rs1's libp2p port!
-    {
-        use tokio::io::AsyncWriteExt as _;
-        let p2p_port = cluster.nodes[3].p2p_port;
-        if let Ok(mut tcp) = tokio::net::TcpStream::connect(("127.0.0.1", p2p_port)).await {
-            let _ = tcp.write_all(&[0xFF; 2048]).await;
-            let _ = tcp.shutdown().await;
-        }
-    }
-
-    // Verify all 6 nodes survived the P2P wire onslaught cleanly and kept advancing without fork!
-    let cur_h = cluster.go1().frontier_momentum().await?.height;
-    cluster
-        .wait_all_height(&ALL_SIX, cur_h + 2, Duration::from_secs(60))
-        .await?;
-    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
-    cluster.assert_embedded_state_parity(phase).await?;
-    let phase_panic_recorded = cluster.findings[findings_before..]
-        .iter()
-        .any(|f| f.title.to_ascii_lowercase().contains("panic"));
-    if wire_coverage_complete && !phase_panic_recorded {
-        println!(
-            "  [OK] All 6 validators survived rogue P2P wire fuzzing with 0 recorded panics & 0 chain splits."
-        );
-    } else {
-        println!(
-            "  [WARN] All 6 validators remained consistent with 0 chain splits, but Phase 6 recorded issues (wire_coverage_complete={wire_coverage_complete}, panic_recorded={phase_panic_recorded}; see findings)."
-        );
-    }
-    Ok(())
-}
-
-struct RogueSessionReport {
-    session_established: bool,
-    served_bad_block: bool,
-    dropped_on_bad_pk: bool,
-    confirmed_still_connected: bool,
-    sent_count: usize,
-    failed_writes: usize,
-}
-
-/// Connects a real rogue libp2p peer to `target_multiaddr`, completes `STATUS_MSG`, blasts
-/// malformed momentums/protobufs/GetBlocksMsg/side-chain announcements, and returns observed outcomes.
-async fn run_rogue_libp2p_session(
-    target_multiaddr: &str,
-    genesis_hash: Hash,
-    head_hash: Hash,
-    head_height: u64,
-    bad_pk_moms: Vec<DetailedMomentum>,
-    tampered_dm: DetailedMomentum,
-    side_chain: Vec<DetailedMomentum>,
-) -> Result<RogueSessionReport> {
-    let done = Arc::new(Notify::new());
-    let done_c = Arc::clone(&done);
-    let session_established = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let session_c = Arc::clone(&session_established);
-    let served_bad_block_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let served_c = Arc::clone(&served_bad_block_flag);
-    let dropped_on_bad_pk = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let dropped_c = Arc::clone(&dropped_on_bad_pk);
-    let confirmed_still_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let connected_c = Arc::clone(&confirmed_still_connected);
-    let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let sent_c = Arc::clone(&sent_count);
-    let failed_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let failed_c = Arc::clone(&failed_writes);
-
-    let bad_pk_moms = Arc::new(bad_pk_moms);
-    let tampered_dm = Arc::new(tampered_dm);
-    let side_chain = Arc::new(side_chain);
-
-    let proto = Protocol {
-        name: "eth".to_owned(),
-        version: u64::from(PROTOCOL_VERSIONS[0]),
-        length: PROTOCOL_LENGTHS[0],
-        run: Arc::new(
-            move |_peer: Arc<dyn Peer>,
-                  rw: Arc<dyn MsgReadWriter>|
-                  -> BoxFuture<'static, Result<(), zenon_p2p::P2pError>> {
-                let done_c = Arc::clone(&done_c);
-                let session_c = Arc::clone(&session_c);
-                let served_c = Arc::clone(&served_c);
-                let dropped_c = Arc::clone(&dropped_c);
-                let connected_c = Arc::clone(&connected_c);
-                let sent_c = Arc::clone(&sent_c);
-                let failed_c = Arc::clone(&failed_c);
-                let bad_pk_moms = Arc::clone(&bad_pk_moms);
-                let tampered_dm = Arc::clone(&tampered_dm);
-                let side_chain = Arc::clone(&side_chain);
-                Box::pin(async move {
-                    // 1. Send valid STATUS_MSG advertising `bad_pk_moms[0]` one block ahead so the
-                    // target's downloader requests hashes & blocks from us.
-                    let bad_head = bad_pk_moms[0].momentum.hash;
-                    let status = StatusData {
-                        protocol_version: PROTOCOL_VERSIONS[0],
-                        network_id: CHAIN_ID as u32,
-                        td: head_height + 2,
-                        current_block: bad_head,
-                        genesis_block: genesis_hash,
-                    };
-                    let mut status_buf = Vec::new();
-                    status_buf.extend_from_slice(&status.rlp_encode());
-                    if rw
-                        .write_msg(Msg::from_bytes(STATUS_MSG, status_buf))
-                        .await
-                        .is_err()
-                    {
-                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        done_c.notify_waiters();
-                        return Ok(());
-                    }
-                    // Read remote STATUS_MSG to confirm protocol session establishment.
-                    if let Ok(Ok(_)) =
-                        tokio::time::timeout(Duration::from_secs(5), rw.read_msg()).await
-                    {
-                        session_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                    } else {
-                        done_c.notify_waiters();
-                        return Ok(());
-                    }
-
-                    // 2. Attack 1 (PR #350): Serve bad Ed25519 pubkey-length momentum via downloader
-                    // sync (GET_BLOCK_HASHES -> BLOCK_HASHES, GET_BLOCKS -> BLOCKS_MSG) AND gossip!
-                    let serve_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    let mut served_bad_block = false;
-                    while tokio::time::Instant::now() < serve_deadline {
-                        match tokio::time::timeout(Duration::from_millis(600), rw.read_msg()).await
-                        {
-                            Ok(Ok(in_msg)) => match in_msg.code {
-                                GET_BLOCK_HASHES_MSG | GET_BLOCK_HASHES_FROM_NUMBER_MSG => {
-                                    let mut bh_buf = Vec::new();
-                                    bh_buf.extend_from_slice(&encode_hash_list(&[
-                                        bad_head, head_hash,
-                                    ]));
-                                    if rw
-                                        .write_msg(Msg::from_bytes(BLOCK_HASHES_MSG, bh_buf))
-                                        .await
-                                        .is_err()
-                                    {
-                                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                        if served_bad_block {
-                                            dropped_c
-                                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                                        }
-                                        break;
-                                    }
-                                    sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                }
-                                GET_BLOCKS_MSG => {
-                                    if let Ok(enc) = encode_detailed_momentums(&bad_pk_moms[..1]) {
-                                        if rw
-                                            .write_msg(Msg::from_bytes(BLOCKS_MSG, enc))
-                                            .await
-                                            .is_err()
-                                        {
-                                            failed_c
-                                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                            if served_bad_block {
-                                                dropped_c.store(
-                                                    true,
-                                                    std::sync::atomic::Ordering::SeqCst,
-                                                );
-                                            }
-                                            break;
-                                        }
-                                        served_bad_block = true;
-                                        served_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                    }
-                                }
-                                _ => {}
-                            },
-                            Ok(Err(_)) => {
-                                // Peer actively closed/quarantined our connection!
-                                if served_bad_block {
-                                    dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                                }
-                                break;
-                            }
-                            Err(_) => {
-                                if served_bad_block {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    for dm in bad_pk_moms.iter() {
-                        if let Ok(enc) = encode_detailed_momentum(dm) {
-                            if rw
-                                .write_msg(Msg::from_bytes(NEW_BLOCK_MSG, enc))
-                                .await
-                                .is_err()
-                            {
-                                failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                if served_bad_block {
-                                    dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                                }
-                                break;
-                            }
-                            served_bad_block = true;
-                            served_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                            sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-
-                    // 3. Attack 2: Tampered ChangesHash momentum.
-                    if let Ok(enc) = encode_detailed_momentum(&tampered_dm) {
-                        if rw
-                            .write_msg(Msg::from_bytes(NEW_BLOCK_MSG, enc))
-                            .await
-                            .is_ok()
-                        {
-                            sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        } else {
-                            failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-
-                    // 4. Attack 3 (PR #84/#129): Oversized GetBlocksMsg with 1,024 duplicate hashes!
-                    let mut dup_hashes = Vec::new();
-                    let list: Vec<Hash> = vec![head_hash; 1024];
-                    dup_hashes.extend_from_slice(&encode_hash_list(&list));
-                    if rw
-                        .write_msg(Msg::from_bytes(GET_BLOCKS_MSG, dup_hashes))
-                        .await
-                        .is_ok()
-                    {
-                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    } else {
-                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-
-                    // 5. Attack 4 (PR #83/#175/#244): Announce bogus side-chain hashes via NEW_BLOCK_HASHES_MSG.
-                    let side_hashes: Vec<Hash> =
-                        side_chain.iter().map(|d| d.momentum.hash).collect();
-                    let mut sh_buf = Vec::new();
-                    sh_buf.extend_from_slice(&encode_hash_list(&side_hashes));
-                    if rw
-                        .write_msg(Msg::from_bytes(NEW_BLOCK_HASHES_MSG, sh_buf))
-                        .await
-                        .is_ok()
-                    {
-                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    } else {
-                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-
-                    // 6. Attack 5 (PR #141/#154): Corrupted/truncated Protobuf inside NEW_BLOCK_MSG, BLOCKS_MSG, TX_MSG!
-                    for &(code, garbage) in &[
-                        (NEW_BLOCK_MSG, &[0xC4u8, 0x83, 0xFF, 0xFF, 0xFF][..]),
-                        (
-                            BLOCKS_MSG,
-                            &[0xF8u8, 0x05, 0x84, 0x08, 0xFF, 0xFF, 0xFF][..],
-                        ),
-                        (TX_MSG, &[0xC3u8, 0x82, 0xFF, 0x00][..]),
-                    ] {
-                        if rw
-                            .write_msg(Msg::from_bytes(code, garbage.to_vec()))
-                            .await
-                            .is_ok()
-                        {
-                            sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        } else {
-                            failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-
-                    // Post-attack liveness probe: wait briefly, send a fresh GET_BLOCK_HASHES_MSG
-                    // probe, and only treat an explicit BLOCK_HASHES_MSG reply as proof that the
-                    // target kept the connection open (ignoring buffered earlier frames).
-                    sleep(Duration::from_millis(500)).await;
-                    if served_bad_block && !dropped_c.load(std::sync::atomic::Ordering::SeqCst) {
-                        let mut probe_req = Vec::new();
-                        probe_req.extend_from_slice(
-                            &GetBlockHashesData {
-                                hash: head_hash,
-                                amount: 1,
-                            }
-                            .rlp_encode(),
-                        );
-                        if rw
-                            .write_msg(Msg::from_bytes(GET_BLOCK_HASHES_MSG, probe_req))
-                            .await
-                            .is_err()
-                        {
-                            dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                        } else {
-                            let probe_deadline =
-                                tokio::time::Instant::now() + Duration::from_millis(800);
-                            while tokio::time::Instant::now() < probe_deadline {
-                                match tokio::time::timeout(
-                                    Duration::from_millis(300),
-                                    rw.read_msg(),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(msg)) if msg.code == BLOCK_HASHES_MSG => {
-                                        connected_c
-                                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                                        break;
-                                    }
-                                    Ok(Ok(_)) => continue,
-                                    Ok(Err(_)) => {
-                                        dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                        }
-                    }
-                    done_c.notify_waiters();
-                    Ok(())
-                })
-            },
-        ),
-    };
-
-    let rogue_sk = {
-        let mut seed = [0u8; 32];
-        loop {
-            zenon_common::crypto::fill_random_bytes(&mut seed)
-                .map_err(|e| anyhow!("rogue key entropy: {e}"))?;
-            if let Ok(sk) = SecpSigningKey::from_slice(&seed) {
-                break sk;
-            }
-        }
-    };
-    let bootstrap = parse_bootstrap_peer(target_multiaddr)
-        .map_err(|e| anyhow!("parse rogue target multiaddr: {e}"))?;
-    let cfg = ModernBackendConfig {
-        name: "rogue-fuzzer-peer".to_owned(),
-        private_key: Some(rogue_sk),
-        listen_addr: "127.0.0.1:0".to_owned(),
-        max_peers: 4,
-        min_connected_peers: 1,
-        discovery: false,
-        bootstrap_peers: vec![bootstrap],
-        nat_port_map: false,
-        peerstore_dir: String::new(),
-        no_dial: false,
-        dial_loop_interval: Duration::from_secs(60),
-        protocols: vec![proto],
-        ..ModernBackendConfig::default()
-    };
-    let srv = ModernBackend::new(cfg);
-    srv.start()
-        .await
-        .map_err(|e| anyhow!("start rogue libp2p: {e}"))?;
-    let _ = tokio::time::timeout(Duration::from_secs(12), done.notified()).await;
-    srv.stop().await;
-
-    Ok(RogueSessionReport {
-        session_established: session_established.load(std::sync::atomic::Ordering::SeqCst),
-        served_bad_block: served_bad_block_flag.load(std::sync::atomic::Ordering::SeqCst),
-        dropped_on_bad_pk: dropped_on_bad_pk.load(std::sync::atomic::Ordering::SeqCst),
-        confirmed_still_connected: confirmed_still_connected
-            .load(std::sync::atomic::Ordering::SeqCst),
-        sent_count: sent_count.load(std::sync::atomic::Ordering::SeqCst),
-        failed_writes: failed_writes.load(std::sync::atomic::Ordering::SeqCst),
-    })
 }
