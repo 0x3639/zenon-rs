@@ -167,7 +167,7 @@ The suite started as a test of the port of `go-zenon`. All 249 pull requests of 
 
 ### `go-zenon-v1` `5bc3368`, 2026-12-28
 
-The whole suite as it is described here, seed `1618`, `zenon-rs` `b9824c34`, 81 minutes on one Mac (arm64): all eleven phases, **no finding**. The node of `b9824c34` is the one that came into `dev` with PR #57; the commits after it changed only the suite.
+The whole suite as it is described here, seed `1618`, `zenon-rs` `b9824c34`, 81 minutes on one Mac (arm64): all eleven phases, **no finding**. The node of `b9824c34` is the one that came into `dev` with PR #57: the later commits of that PR changed only the suite.
 
 - 106,484 questions in 20 comparisons: none answered differently, and none put again.
 - 13 comparisons of the whole state, the largest with 9,246 entries: all equal.
@@ -180,7 +180,7 @@ The whole suite as it is described here, seed `1618`, `zenon-rs` `b9824c34`, 81 
 - Slots of the whole net: Go made 123 and lost none, Rust made 121 and lost none.
 - All six halt at height 315 with exit code 2, before the unknown spork at 316, also when they are started again.
 
-Two seeds had run before with the same attacks and comparisons, all eleven phases, **no finding**. After them only waiting times and small checks of the suite changed.
+Two seeds had run before with the same attacks and comparisons, all eleven phases, **no finding**. After them only waiting times and small checks of the suite changed. Seed `31415` ran with the same node. That of seed `4242` was an older one, without PR #55 (a panic stops the node) and PR #56 (faster sync, less memory).
 
 | | Seed `31415` | Seed `4242` |
 |---|---:|---:|
