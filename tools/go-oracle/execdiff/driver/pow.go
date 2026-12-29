@@ -6,10 +6,10 @@ import (
 	"math"
 	"math/big"
 
-	"github.com/0x3639/go-zenon-v1/internal/genesis"
-	"github.com/0x3639/go-zenon-v1/internal/nom"
-	"github.com/0x3639/go-zenon-v1/internal/pow"
-	"github.com/0x3639/go-zenon-v1/internal/wallet"
+	"github.com/zenon-network/go-zenon-v1/internal/genesis"
+	"github.com/zenon-network/go-zenon-v1/internal/nom"
+	"github.com/zenon-network/go-zenon-v1/internal/pow"
+	"github.com/zenon-network/go-zenon-v1/internal/wallet"
 )
 
 // fees is what a user block has to pay in the state it is signed for.

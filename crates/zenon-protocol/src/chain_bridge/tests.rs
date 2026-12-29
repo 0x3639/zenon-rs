@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Weak};
+use std::sync::{mpsc, Arc, Barrier, Weak};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant, SystemTime};
 
@@ -25,7 +25,9 @@ use zenon_consensus::{
     Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, PillarReader,
     ProducerEvent,
 };
-use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
+use zenon_genesis::mock::{
+    embedded_genesis, MockKeyPair, PILLAR1, PILLAR2, PILLAR3, USER1, USER2, USER3,
+};
 use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction,
@@ -57,8 +59,11 @@ use crate::protocol::{
 };
 use crate::tests::{new_stub_peer, StubP2pPeer};
 
+mod relay_network;
+mod relayed_momentum;
+
 // ---------------------------------------------------------------------------
-// Test doubles: AcceptAllConsensus, RecordingFatalHandler
+// Test doubles: StubConsensus, RecordingFatalHandler
 // ---------------------------------------------------------------------------
 
 struct NoopPillarReader;
@@ -87,20 +92,52 @@ impl PillarReader for NoopPillarReader {
     }
 }
 
-/// Accepts every producer, and panics instead when it is asked for the `panics_at`-th time.
+/// Accepts every producer unless it is told otherwise, and panics instead when it is asked for the
+/// `panics_at`-th time.
 #[derive(Default)]
-struct AcceptAllConsensus {
+struct StubConsensus {
     asked: AtomicUsize,
     panics_at: AtomicUsize,
+    /// Only [`USER1`] is elected.
+    elects_user1: AtomicBool,
+    /// It can't tell who is elected.
+    down: AtomicBool,
+    /// Gives the next answer, whoever that is about.
+    next_answer: std::sync::Mutex<Option<NextAnswer>>,
+    /// Holds up the next answer about somebody who is not elected.
+    gate: std::sync::Mutex<Option<Gate>>,
 }
 
-impl AcceptAllConsensus {
-    fn answer(&self) -> Result<bool, ConsensusError> {
+type NextAnswer = Box<dyn FnOnce() -> Result<bool, ConsensusError> + Send>;
+
+/// Tells that the answer is held up, and waits until the other end is used or gone.
+struct Gate {
+    reached: mpsc::Sender<()>,
+    open: mpsc::Receiver<()>,
+}
+
+impl StubConsensus {
+    fn answer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
         let asked = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         if asked == self.panics_at.load(Ordering::SeqCst) {
             panic!("asked {asked} times");
         }
-        Ok(true)
+        let next = self.next_answer.lock().unwrap().take();
+        if let Some(next) = next {
+            return next();
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ConsensusError::NoMomentumStore);
+        }
+        if !self.elects_user1.load(Ordering::SeqCst) || momentum.public_key == USER1.public {
+            return Ok(true);
+        }
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.reached.send(()).unwrap();
+            let _ = gate.open.recv();
+        }
+        Ok(false)
     }
 
     fn panic_at(&self, question: usize) {
@@ -109,21 +146,21 @@ impl AcceptAllConsensus {
     }
 }
 
-impl ConsensusVerifier for AcceptAllConsensus {
-    fn verify_momentum_producer(&self, _momentum: &Momentum) -> Result<bool, ConsensusError> {
-        self.answer()
+impl ConsensusVerifier for StubConsensus {
+    fn verify_momentum_producer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
+        self.answer(momentum)
     }
 
     fn verify_momentum_producer_at(
         &self,
         _frontier: HashHeight,
-        _momentum: &Momentum,
+        momentum: &Momentum,
     ) -> Result<bool, ConsensusError> {
-        self.answer()
+        self.answer(momentum)
     }
 }
 
-impl Consensus for AcceptAllConsensus {
+impl Consensus for StubConsensus {
     fn init(&self) -> Result<(), ConsensusError> {
         Ok(())
     }
@@ -292,7 +329,7 @@ pub(crate) struct BridgeFixture {
     pub(crate) clock: Arc<MockClock>,
     pub(crate) chain: Arc<Chain>,
     pub(crate) supervisor: Arc<Supervisor>,
-    consensus: Arc<AcceptAllConsensus>,
+    consensus: Arc<StubConsensus>,
     pub(crate) bridge: ChainBridgeImpl,
     /// What the memories of the bridge go by.
     stepped: Arc<SteppedClock>,
@@ -351,8 +388,8 @@ impl BridgeFixture {
         let listener = RecordingChainListener::new();
         chain.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
-        let accept_all = Arc::new(AcceptAllConsensus::default());
-        let consensus: Arc<dyn Consensus> = accept_all.clone();
+        let stub_consensus = Arc::new(StubConsensus::default());
+        let consensus: Arc<dyn Consensus> = stub_consensus.clone();
 
         let params_for_plasma = Arc::clone(&params);
         let canonical_fn: CanonicalBasePlasmaFunc = Arc::new(move |chain_opt, block| {
@@ -389,7 +426,7 @@ impl BridgeFixture {
             clock,
             chain,
             supervisor,
-            consensus: accept_all,
+            consensus: stub_consensus,
             bridge,
             stepped,
             fatal_calls,
@@ -1752,14 +1789,12 @@ fn what_the_hash_does_not_decide_is_not_remembered() {
         }
     }
 
-    // Too early, and in time a while later.
+    // Too early, and in time a while later. Nobody pays for that.
     let now = f.clock.now_unix();
     f.clock.set_unix(honest.momentum.timestamp_unix as i64 - 20);
     let (_, err) = f.bridge.insert_chain(std::slice::from_ref(&honest));
     let err = err.expect("too early");
-    let verdict = err.verifier_error();
-    assert_eq!(verdict, Some(&VerifierError::MTimestampInTheFuture));
-    assert!(err.quarantines_peer());
+    assert!(err.is_momentum_early() && !err.quarantines_peer(), "{err}");
     assert!(f.bridge.rejected_candidates().is_empty());
 
     f.clock.set_unix(now);

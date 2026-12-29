@@ -2,7 +2,7 @@
 
 package main
 
-import "github.com/0x3639/go-zenon-v1/internal/types"
+import "github.com/zenon-network/go-zenon-v1/internal/types"
 
 func hookReset()                      {}
 func hookTake() map[types.Hash]string { return nil }

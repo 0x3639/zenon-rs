@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/0x3639/go-zenon-v1/internal/node"
+	"github.com/zenon-network/go-zenon-v1/internal/node"
 )
 
 // parseDepths reads "1,100": how many momentums each rollback goes back.

@@ -43,7 +43,7 @@ const CARDS: DocCard[] = [
   {
     index: '05 · PROOFS',
     title: 'Bend 2.0.40 + Lean 4.34.0 Verification',
-    desc: '303 machine-checked protocol laws across 11 suites, 236 witnessed mutants, and 48 transient source-overlay node faults.',
+    desc: '307 machine-checked protocol laws across 11 suites, 250 witnessed mutants, and 48 transient source-overlay node faults.',
     to: '/docs/verification/bend-formal-verification',
     cta: 'Explore proofs →',
   },
@@ -71,7 +71,7 @@ export default function Home(): ReactNode {
             </span>
             <span className="znn-chip znn-chip-wait">PURE RUST · REDB + HEIGHTLOG</span>
             <span className="znn-chip znn-chip-pink">
-              303 BEND LAWS · LEAN VERIFIED
+              307 BEND LAWS · LEAN VERIFIED
             </span>
           </div>
 
@@ -155,13 +155,13 @@ export default function Home(): ReactNode {
           <div className={styles.stat}>
             <span className={styles.statLabel}>Formal Laws</span>
             <span className={`${styles.statValue} ${styles.statQsr}`}>
-              303 Laws
+              307 Laws
             </span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Mutants Caught</span>
             <span className={`${styles.statValue} ${styles.statZnn}`}>
-              236 / 236
+              250 / 250
             </span>
           </div>
           <div className={styles.stat}>
@@ -235,7 +235,7 @@ export default function Home(): ReactNode {
                   faults
                 </td>
                 <td className={styles.mono}>
-                  303 laws · 236 mutants · 48 faults
+                  307 laws · 250 mutants · 48 faults
                 </td>
                 <td>
                   <span className="znn-chip znn-chip-ok">ALL PROOFS CHECK</span>
@@ -248,7 +248,7 @@ export default function Home(): ReactNode {
                   live sporks, ABI fuzz, hostile peer, SIGKILL, 3v3 competing
                   reorgs, sync from the other kind
                 </td>
-                <td className={styles.mono}>106,484 answers · 171 attacks · 0 diffs</td>
+                <td className={styles.mono}>107,651 answers · 187 attacks · 0 diffs</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>

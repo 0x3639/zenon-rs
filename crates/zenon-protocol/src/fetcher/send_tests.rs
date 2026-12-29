@@ -233,7 +233,7 @@ async fn announces_expire_between_import_batches() {
     let gate = Arc::new(Gate::default());
     let e = Env::with_import({
         let gate = Arc::clone(&gate);
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             gate.started.fetch_add(1, Ordering::SeqCst);
             let mut permits = gate.permits.lock().unwrap();
             while *permits == 0 {
@@ -255,7 +255,7 @@ async fn announces_expire_between_import_batches() {
     e.rec.expect(&[call(a, &[h])]);
     let (_, dms) = e.chain(3 * IMPORT_BATCH, 1_000, 0);
     for dm in dms {
-        e.f.enqueue(&peer(3), dm).unwrap();
+        e.f.enqueue_requested(&peer(3), dm).unwrap();
     }
     e.clock.advance(FETCH_TIMEOUT);
 

@@ -227,8 +227,8 @@ fn list_header(first: u8) -> usize {
 /// Something that the node does or does not, by the moment and not by its kind.
 #[derive(Clone, Debug)]
 pub enum Race {
-    /// The peer claims a longer chain with what it sends (`SetHead`), and is refused for the same
-    /// thing. `syncLoop`, which looks around every 250 ms, asks it this question if it comes first.
+    /// The peer has shown that it has a longer chain (`SetHead`), and is refused for the same thing.
+    /// `syncLoop`, which looks around every 250 ms, asks it this question if it comes first.
     Question(Message),
     /// `exchangeStatus` sends and reads at the same time. It ends the session at once for what it
     /// has read, and its own status is lost if that comes first.
@@ -483,14 +483,31 @@ fn field(line: &str, key: &str) -> Option<String> {
     }
 }
 
-/// The verdict on a momentum in the form of [`verdicts`].
+/// The verdict on a momentum in the form of [`verdicts`], for which the node blames the peer.
 pub fn refused(hash: Hash, reason: &str) -> String {
     format!("refused {hash}: {reason}")
+}
+
+/// The same for one that the peer had not been asked for: it may only have passed it on, so the node
+/// blames nobody. Our node logs only the first digits of the hash.
+fn not_blamed(hash: Hash, reason: &str) -> String {
+    format!("not imported {}: {reason}", &hash.to_string()[..8])
 }
 
 const OTHER_CHANGES: &str = "momentum changes-hash is different than the one computed";
 const OTHER_HASH: &str = "momentum hash is different than the one computed";
 const NOT_ELECTED: &str = "momentum producer is invalid";
+const TIME_OF_PARENT: &str = "momentum timestamp is lower than previous timestamp";
+const IN_THE_FUTURE: &str = "momentum timestamp is in the future (more than 10 seconds)";
+/// The same, but the pillar that has the slot made the momentum (`ErrMomentumEarly`). This and the next
+/// one are no verdicts, and each kind of node goes on with words of its own.
+const EARLY: &str = "momentum is ahead of the local clock";
+/// The session was over because the peer had served such a momentum.
+const ENDED_FOR_EARLY: &str = "sync ended: momentum is ahead of the local clock";
+/// The momentum does not lie on the head (`ErrBatchMisplaced`).
+const MISPLACED: &str = "side-chain rollback depth exceeds allowed reorg bound or unknown ancestor";
+/// The same in the words of our node.
+const MISPLACED_OF_OURS: &str = "can't link momentums to insert";
 /// What a node says when it is given a momentum that it has refused before.
 const REFUSED_BEFORE: &str =
     "protocol: candidate momentum batch contains previously rejected momentum";
@@ -513,35 +530,67 @@ pub fn verdicts(log: &str, peer: &str) -> Vec<String> {
             }
             "quarantining peer after rejected side-chain" => {
                 let reason = field(line, "reason").unwrap_or_default();
-                // The second form is for what the hash of the momentum does not cover.
-                let forms = [
-                    ("side-chain momentum HashHeight { hash: ", " } rejected: "),
-                    ("uncommitted body error at HashHeight { hash: ", " }: "),
-                ];
-                let parts = forms.iter().find_map(|(start, end)| {
-                    let (hash, r) = reason.strip_prefix(start)?.split_once(", height: ")?;
-                    Some((hash, r.split_once(end)?.1))
-                });
-                match parts {
-                    Some((hash, "side-chain momentum was already rejected")) => {
-                        found.push(format!("refused {hash}: {REFUSED_BEFORE}"));
-                    }
+                match rejected(&reason) {
                     // The line before has said it.
                     Some((_, OTHER_HASH)) if found.last().is_some_and(|v| v == FORGED) => {}
                     Some((hash, reason)) => found.push(format!("refused {hash}: {reason}")),
                     None => found.push(format!("quarantined: {reason}")),
                 }
             }
+            "relayed momentum not imported" => {
+                let hash = field(line, "hash").unwrap_or_default();
+                // The first is what go-zenon-v1 calls it.
+                let err = field(line, "err").or_else(|| field(line, "reason"));
+                let err = err.unwrap_or_default();
+                let reason = match rejected(&err) {
+                    Some((_, reason)) => reason,
+                    None if err.contains(EARLY) => EARLY,
+                    None if err.contains(MISPLACED) || err.starts_with(MISPLACED_OF_OURS) => {
+                        MISPLACED
+                    }
+                    None => &err,
+                };
+                let digits = hash.get(..8).unwrap_or(&hash);
+                found.push(format!("not imported {digits}: {reason}"));
+            }
             "peer quarantined" => {
                 let reason = field(line, "reason").unwrap_or_default();
                 found.push(format!("quarantined: {reason}"));
             }
             "sync peer delivered a forged momentum" => found.push(FORGED.into()),
+            // The first is what go-zenon-v1 says. Any other reason has a line of its own.
+            "sync session ended with error" | "sync session ended early" => {
+                let err = field(line, "err").or_else(|| field(line, "reason"));
+                if err.is_some_and(|err| err.contains(EARLY)) {
+                    found.push(ENDED_FOR_EARLY.into());
+                }
+            }
             "sync origin returned no new hashes" => found.push(NO_NEW_HASHES.into()),
             _ => {}
         }
     }
     found
+}
+
+/// The hash and the reason in the text of `SideChainRejected` of go-zenon-v1, or of our node.
+fn rejected(text: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = text.strip_prefix("protocol: side-chain rejected from peer ") {
+        return rest.split_once(" (")?.1.split_once("): ");
+    }
+    // The second form is for what the hash of the momentum does not cover.
+    let forms = [
+        ("side-chain momentum HashHeight { hash: ", " } rejected: "),
+        ("uncommitted body error at HashHeight { hash: ", " }: "),
+    ];
+    let (hash, reason) = forms.iter().find_map(|(start, end)| {
+        let (hash, rest) = text.strip_prefix(start)?.split_once(", height: ")?;
+        Some((hash, rest.split_once(end)?.1))
+    })?;
+    let reason = match reason {
+        "side-chain momentum was already rejected" => REFUSED_BEFORE,
+        other => other,
+    };
+    Some((hash, reason))
 }
 
 /// What the attacks are made of.
@@ -552,8 +601,10 @@ pub struct Material {
     pub variables: PlasmaVariables,
     /// The key that made the head.
     pub producer_of_head: KeyPair,
-    /// The key of the pillar that has the slot after that of the head, and that of another pillar.
+    /// The keys of the pillars that have the two slots after that of the head, and that of a pillar
+    /// that has neither.
     pub elected: KeyPair,
+    pub elected_later: KeyPair,
     pub not_elected: KeyPair,
     /// The key of nobody who may make a momentum.
     pub user: KeyPair,
@@ -942,7 +993,7 @@ fn wrong_children(material: &Material, n: u64) -> Vec<WrongChild> {
         OTHER_CHANGES,
     );
     add(
-        "version 0",
+        VERSION_0,
         with(&|m| m.version = 0),
         "momentum version is missing",
     );
@@ -959,19 +1010,19 @@ fn wrong_children(material: &Material, n: u64) -> Vec<WrongChild> {
         ),
     );
     add(
-        "no time",
+        NO_TIME,
         with(&|m| m.timestamp_unix = 0),
         "momentum timestamp is missing",
     );
     add(
         "the time of its parent",
         with(&|m| m.timestamp_unix = head.timestamp_unix),
-        "momentum timestamp is lower than previous timestamp",
+        TIME_OF_PARENT,
     );
     add(
         "a time in an hour",
         with(&|m| m.timestamp_unix = head.timestamp_unix + 3_600),
-        "momentum timestamp is in the future (more than 10 seconds)",
+        IN_THE_FUTURE,
     );
     add(
         "data",
@@ -1031,6 +1082,8 @@ fn wrong_children(material: &Material, n: u64) -> Vec<WrongChild> {
 
 const OTHER_CHANGES_HASH: &str = "another changes hash";
 const ANOTHER_HASH: &str = "another hash";
+const VERSION_0: &str = "version 0";
+const NO_TIME: &str = "no time";
 /// The name of the attacks that are wrong in two things.
 const BOTH_FAULTS: &str = "another changes hash and a producer whose slot it is not";
 /// In the name of those that need [`Material::waiting`].
@@ -1046,6 +1099,10 @@ fn with_other_changes(material: &Material, n: u64, key: &KeyPair) -> DetailedMom
 
 /// Wrong momentums in a `NewBlock`, as the head of a longer chain, and as the answer to the question
 /// that follows an announcement.
+///
+/// The peer has to answer for those that it was asked for. One in a `NewBlock` it may only have passed on,
+/// as go-zenon does before it looks at them: it keeps its session, and if the momentum is wrong, the node
+/// asks it for the one that it has at this height (`relayFailed`).
 fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
     let chain = &material.chain;
     let h = chain.height();
@@ -1058,7 +1115,7 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
         verdicts: vec![verdict],
         ..Wanted::default()
     };
-    let race = || Some(Race::Question(hashes_from(h + 1, 1)));
+    let question = || asks(hashes_from(h + 1, 1));
     let pushed = |name: String, d: &DetailedMomentum, reason: &str| {
         Ok::<_, crate::shim::Error>(Attack {
             alone: true,
@@ -1066,19 +1123,72 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
                 format!("NewBlock: {name}"),
                 vec![(NEW_BLOCK_MSG, encoded(d)?)],
                 Wanted {
-                    race: race(),
-                    ..refuses(vec![], refused(d.momentum.hash, reason))
+                    verdicts: vec![not_blamed(d.momentum.hash, reason)],
+                    ..says(vec![question()])
                 },
             )
         })
     };
+    let served = |name: String, d: &DetailedMomentum, reason: &str| {
+        let hash = d.momentum.hash;
+        let answer = encode_detailed_momentums(std::slice::from_ref(d))
+            .map_err(|e| anyhow!("encode a wrong momentum: {e}"))?;
+        Ok::<_, crate::shim::Error>(Attack {
+            // No answer to the question that may come: an empty one would be a reason of its own.
+            offers: Offers::Always(None, Some(answer)),
+            alone: true,
+            ..attack(
+                format!("announced: {name}"),
+                vec![(NEW_BLOCK_HASHES_MSG, encode_hash_list(&[hash]))],
+                Wanted {
+                    race: Some(Race::Question(hashes_from(h + 1, 1))),
+                    ..refuses(vec![asks(blocks_of(&[hash]))], refused(hash, reason))
+                },
+            )
+        })
+    };
+    // As the head of a longer chain, which the peer has if it is asked.
+    let with = |d: &DetailedMomentum| {
+        let mut longer = chain.hashes.clone();
+        longer.push(d.momentum.hash);
+        Offers::Chain(longer, vec![d.clone()])
+    };
+    let asked_for = |hash: Hash| vec![question(), asks(blocks_of(&[hash]))];
+    let head = &material.last[2];
     for c in wrong_children(material, 100) {
-        all.push(pushed(c.name, &c.momentum, &c.reason)?);
+        // What shows who made it comes before the rest (`verifySigned`), so some that are wrong in two
+        // ways are refused for the other one.
+        let priced = head.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION;
+        let reason = match c.name.as_str() {
+            BOTH_FAULTS => NOT_ELECTED,
+            NO_TIME => TIME_OF_PARENT,
+            // It has prices, which its hash does not cover.
+            VERSION_0 if priced => "momentum data must be zero",
+            _ => &c.reason,
+        };
+        all.push(pushed(c.name.clone(), &c.momentum, reason)?);
+        // Then it is asked for it, and has to answer for it.
+        if c.name == "a signature of 63 bytes" {
+            let hash = c.momentum.momentum.hash;
+            let mut again = pushed(format!("{}, sent again", c.name), &c.momentum, reason)?;
+            again.offers = with(&c.momentum);
+            again.wanted.ends = true;
+            again.wanted.said = asked_for(hash);
+            again.wanted.verdicts.push(refused(hash, reason));
+            all.push(again);
+        }
+        // It does not have one, which is no fault either. The node asks once more after a second.
+        if c.name == "a signature of 64 bytes" {
+            let mut none = pushed(format!("{}, and no other one", c.name), &c.momentum, reason)?;
+            none.offers = Offers::Always(Some(vec![0xC0]), None);
+            none.wanted.said = vec![question(), question()];
+            all.push(none);
+        }
     }
 
     // One that a node refuses for what its hash covers is not looked at again, whatever else is wrong
-    // with it. The hash does not cover what the account blocks do, so one with blocks is.
-    let head = &material.last[2];
+    // with it, and whoever sent it. The hash does not cover what the account blocks do, so one with
+    // blocks is, and it does not cover who made the momentum.
     let with_block = |n: u64, key: &KeyPair| {
         let time = head.timestamp_unix + 10;
         let mut m = child_with(head, &material.variables, time, &material.waiting);
@@ -1089,51 +1199,110 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
         }
     };
     let (elected, not_elected) = (&material.elected, &material.not_elected);
-    let twice = |name: String, d: &DetailedMomentum, second: &str| {
-        Ok::<_, crate::shim::Error>(Attack {
-            before: Some(Box::new(pushed(name.clone(), d, OTHER_CHANGES)?)),
-            ..pushed(name, d, second)?
-        })
+    let after = |before: Attack, attack: Attack| Attack {
+        before: Some(Box::new(before)),
+        name: format!("{}, refused before", attack.name),
+        ..attack
     };
-    all.push(twice(
-        "one that was refused before".into(),
-        &with_other_changes(material, 130, elected),
-        REFUSED_BEFORE,
-    )?);
-    all.push(twice(
-        format!("{BOTH_FAULTS}, refused before"),
-        &with_other_changes(material, 131, not_elected),
-        REFUSED_BEFORE,
-    )?);
-    all.push(twice(
-        format!("{OTHER_CHANGES_HASH}{WITH_BLOCK}, refused before"),
-        &with_block(132, elected),
-        OTHER_CHANGES,
-    )?);
-    let name = format!("{OTHER_CHANGES_HASH}{WITH_BLOCK}");
-    all.push(pushed(name, &with_block(133, elected), OTHER_CHANGES)?);
-    let name = format!("{BOTH_FAULTS}{WITH_BLOCK}");
-    let mut both = pushed(name, &with_block(134, not_elected), OTHER_CHANGES)?;
+    let with_block_name = |name: &str| format!("{name}{WITH_BLOCK}");
+    let changes_with_block = with_block_name(OTHER_CHANGES_HASH);
+    let both_with_block = with_block_name(BOTH_FAULTS);
+    // What it says of one that is passed on, of the same one again, and of one that it asks for then.
+    for (name, first, again, when_asked, d) in [
+        (
+            OTHER_CHANGES_HASH,
+            OTHER_CHANGES,
+            REFUSED_BEFORE,
+            REFUSED_BEFORE,
+            [130, 137].map(|n| with_other_changes(material, n, elected)),
+        ),
+        (
+            BOTH_FAULTS,
+            NOT_ELECTED,
+            NOT_ELECTED,
+            OTHER_CHANGES,
+            [131, 138].map(|n| with_other_changes(material, n, not_elected)),
+        ),
+        (
+            &changes_with_block,
+            OTHER_CHANGES,
+            OTHER_CHANGES,
+            OTHER_CHANGES,
+            [132, 139].map(|n| with_block(n, elected)),
+        ),
+    ] {
+        let pushed = |d, reason| pushed(name.to_owned(), d, reason);
+        all.push(after(pushed(&d[0], first)?, pushed(&d[0], again)?));
+        let asked = served(name.to_owned(), &d[1], when_asked)?;
+        all.push(after(pushed(&d[1], first)?, asked));
+    }
+    let [d, other] = [133, 140].map(|n| with_block(n, elected));
+    all.push(pushed(changes_with_block.clone(), &d, OTHER_CHANGES)?);
+    all.push(served(changes_with_block.clone(), &other, OTHER_CHANGES)?);
+    let [d, other] = [134, 141].map(|n| with_block(n, not_elected));
+    all.push(pushed(both_with_block.clone(), &d, NOT_ELECTED)?);
+    let mut both = served(both_with_block, &other, OTHER_CHANGES)?;
     both.wanted.both_faults = true;
     all.push(both);
 
-    // What does not lie on the head is no error. The node asks for what lies between.
-    for (name, height, previous, asked) in [
-        ("another height", h + 5, chain.head(), 5),
-        ("an unknown parent", h + 1, unknown(136), 1),
+    // One of the slot after the next. If the pillar that has the slot made it, it is only early here:
+    // nobody is at fault, and the node does not ask for another one.
+    let ahead = child(head, &material.variables, head.timestamp_unix + 20);
+    let early = signed(ahead.clone(), &material.elected_later);
+    let hash = early.momentum.hash;
+    let name = "one that is early";
+    let mut passed_on = pushed(name.to_owned(), &early, EARLY)?;
+    passed_on.wanted.said.clear();
+    all.push(passed_on);
+    // It is asked for the same one again, now as a peer to sync with, and passed over after that.
+    let mut answer = served(name.to_owned(), &early, EARLY)?;
+    answer.offers = with(&early);
+    let wanted = |said| Wanted {
+        verdicts: vec![ENDED_FOR_EARLY.into()],
+        ..says(said)
+    };
+    answer.wanted = wanted([vec![asks(blocks_of(&[hash]))], asked_for(hash)].concat());
+    all.push(answer);
+    let claims = |name: &str, d: &DetailedMomentum, wanted: Wanted| Attack {
+        first: First::Claims(d.momentum.hash, h + 1),
+        offers: with(d),
+        alone: true,
+        ..attack(format!("sync: {name}"), vec![], wanted)
+    };
+    all.push(claims(name, &early, wanted(asked_for(hash))));
+    let forged = signed(ahead, not_elected);
+    let name = "one that is early, of another producer";
+    all.push(pushed(name.to_owned(), &forged, NOT_ELECTED)?);
+    all.push(served(name.to_owned(), &forged, IN_THE_FUTURE)?);
+    let wanted = refuses(asked_for(hash), refused(hash, IN_THE_FUTURE));
+    all.push(claims(name, &forged, wanted));
+    // No clock will ever show this time, and it lies between two slots, which are nobody's.
+    let distant = head.timestamp_unix + (1 << 63) / 10 * 10 + 1;
+    let distant = signed(child(head, &material.variables, distant), &material.elected);
+    let hash = distant.momentum.hash;
+    let name = "one of the distant future";
+    all.push(pushed(name.to_owned(), &distant, IN_THE_FUTURE)?);
+    all.push(served(name.to_owned(), &distant, IN_THE_FUTURE)?);
+    let wanted = refuses(asked_for(hash), refused(hash, IN_THE_FUTURE));
+    all.push(claims(name, &distant, wanted));
+
+    // What does not lie on the head is no error. The node asks for what lies between. The peer has the
+    // parent of what it passed on, but not surely the momentum itself. The first one is not even
+    // queued, because the peer has more than the node.
+    for (name, height, previous, asked, verdict) in [
+        ("another height", h + 5, chain.head(), 4, None),
+        ("an unknown parent", h + 1, unknown(136), 1, Some(MISPLACED)),
     ] {
         let mut m = child(head, &material.variables, head.timestamp_unix + 10);
         m.height = height;
         m.previous_hash = previous;
         let d = signed(m, &material.elected);
-        all.push(Attack {
-            alone: true,
-            ..attack(
-                format!("NewBlock: {name}"),
-                vec![(NEW_BLOCK_MSG, encoded(&d)?)],
-                says(vec![asks(hashes_from(h + 1, asked))]),
-            )
-        });
+        let mut attack = pushed(name.to_owned(), &d, verdict.unwrap_or_default())?;
+        attack.wanted.said = vec![asks(hashes_from(h + 1, asked))];
+        if verdict.is_none() {
+            attack.wanted.verdicts.clear();
+        }
+        all.push(attack);
     }
 
     // Not every one of them again on the other two ways.
@@ -1155,45 +1324,17 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
     };
     for c in some(110) {
         let hash = c.momentum.momentum.hash;
-        let mut longer = chain.hashes.clone();
-        longer.push(hash);
         // The downloader looks at the hash before anything else.
         let verdict = if c.name == ANOTHER_HASH {
             FORGED.to_owned()
         } else {
             refused(hash, &c.reason)
         };
-        all.push(Attack {
-            first: First::Claims(hash, h + 1),
-            offers: Offers::Chain(longer, vec![c.momentum]),
-            alone: true,
-            ..attack(
-                format!("sync: {}", c.name),
-                vec![],
-                refuses(
-                    vec![asks(hashes_from(h + 1, 1)), asks(blocks_of(&[hash]))],
-                    verdict,
-                ),
-            )
-        });
+        let wanted = refuses(asked_for(hash), verdict);
+        all.push(claims(&c.name, &c.momentum, wanted));
     }
     for c in some(120) {
-        let hash = c.momentum.momentum.hash;
-        let answer = encode_detailed_momentums(&[c.momentum])
-            .map_err(|e| anyhow!("encode a wrong momentum: {e}"))?;
-        all.push(Attack {
-            // No answer to the question that may come: an empty one would be a reason of its own.
-            offers: Offers::Always(None, Some(answer)),
-            alone: true,
-            ..attack(
-                format!("announced: {}", c.name),
-                vec![(NEW_BLOCK_HASHES_MSG, encode_hash_list(&[hash]))],
-                Wanted {
-                    race: race(),
-                    ..refuses(vec![asks(blocks_of(&[hash]))], refused(hash, &c.reason))
-                },
-            )
-        });
+        all.push(served(c.name, &c.momentum, &c.reason)?);
     }
     all.push(attack(
         "Blocks: one that nobody asked for",
@@ -1493,6 +1634,7 @@ mod tests {
             variables,
             producer_of_head: key(1),
             elected: key(3),
+            elected_later: key(5),
             not_elected: key(4),
             user: key(2),
             waiting: AccountBlock {
@@ -1551,7 +1693,7 @@ mod tests {
                 assert_eq!(judge(&attack, &status(), Go, &course), [""; 0]);
                 // Of our node as well, but for the one with two faults and a block.
                 let ours = judge(&attack, &status(), Rust, &course);
-                let both = attack.name == format!("NewBlock: {BOTH_FAULTS}{WITH_BLOCK}");
+                let both = attack.name == format!("announced: {BOTH_FAULTS}{WITH_BLOCK}");
                 assert_eq!(ours.len(), usize::from(both), "{}", attack.name);
             }
         }
@@ -1627,12 +1769,13 @@ mod tests {
 
     #[test]
     fn no_attack_is_answered_from_what_another_one_left_behind() {
-        // The faults that the hash of a momentum does not cover. No node may remember it for them.
-        let of_the_seal = |verdict: &str| {
+        // The faults that the hash of a momentum does not cover, or that end with time. No node may
+        // remember it for them.
+        let not_remembered = |verdict: &str| {
             let reason = verdict
                 .split_once(": ")
                 .map_or(verdict, |(_, reason)| reason);
-            reason == NOT_ELECTED
+            [NOT_ELECTED, EARLY, IN_THE_FUTURE].contains(&reason)
                 || reason.starts_with("momentum signature is")
                 || reason.starts_with("momentum publicKey is")
         };
@@ -1668,15 +1811,16 @@ mod tests {
             for attack in attacks {
                 let refused_here = successors(Some(attack), |a| a.before.as_deref())
                     .flat_map(|part| &part.wanted.verdicts)
-                    .filter(|v| v.contains(&hash.to_string()))
-                    .all(|v| of_the_seal(v));
+                    .filter(|v| v.contains(&hash.to_string()[..8]))
+                    .all(|v| not_remembered(v));
                 assert!(refused_here, "{} shares {hash}", attack.name);
                 names.push(attack.name.clone());
             }
         }
-        // The good momentum with a wrong seal, on three ways, and the first one of three side chains.
-        assert_eq!(found.len(), 2, "{names:?}");
-        assert_eq!(names.len(), 11 + 4 + 4 + 3, "{names:?}");
+        // The good momentum with a wrong seal, on three ways, the first one of three side chains, the
+        // one that is early, by two pillars on three ways, and the one of the distant future.
+        assert_eq!(found.len(), 4, "{names:?}");
+        assert_eq!(names.len(), (13 + 4 + 4) + 3 + 2 * 3 + 3, "{names:?}");
     }
 
     #[test]
@@ -1694,7 +1838,8 @@ mod tests {
                 ..good.clone()
             };
             let mut wrong = vec![with(None)];
-            for end in [End::Open, End::Silent, End::NoSession] {
+            let other_ends = [End::Open, End::Ended, End::Silent, End::NoSession];
+            for end in other_ends.into_iter().filter(|e| *e != before.end) {
                 let before = Course {
                     end,
                     ..(*before).clone()
@@ -1715,30 +1860,26 @@ mod tests {
                 assert!(wrong[0].contains("before it"), "{wrong:?}");
             }
         }
-        assert_eq!(twice, 3);
+        assert_eq!(twice, 6);
     }
 
     #[test]
     fn the_log_is_read_for_both_sessions() {
-        let name = "NewBlock: one that was refused before";
-        let attack = named(name);
+        let attack = named(&format!("announced: {OTHER_CHANGES_HASH}, refused before"));
         let hash = attack.wanted.verdicts[0]
             .split([' ', ':'])
             .nth(1)
             .expect("a hash")
             .to_owned();
-        let line = |peer: &str, reason: &str| {
-            format!("level=warn msg=\"momentum batch rejected\" peer={peer} hash={hash} err=\"{reason}\"\n")
-        };
         let mut course = Course {
             peer: "bbbb".into(),
             ..right(&attack)
         };
         course.before.as_mut().expect("one before").peer = "aaaa".into();
-        let second = line("bbbb", REFUSED_BEFORE);
+        let second = format!("level=warn msg=\"momentum batch rejected\" peer=bbbb hash={hash} err=\"{REFUSED_BEFORE}\"\n");
         assert!(!course.read_log(&attack, &second));
         assert_eq!(judge(&attack, &status(), Go, &course).len(), 1);
-        let first = line("aaaa", OTHER_CHANGES);
+        let first = format!("level=debug msg=\"relayed momentum not imported\" peer=aaaa height=41 hash={hash} err=\"protocol: side-chain rejected from peer 0000000000000000 at height 41 ({hash}): {OTHER_CHANGES}\"\n");
         assert!(!course.read_log(&attack, &first));
         assert!(course.read_log(&attack, &(first + &second)));
         assert_eq!(judge(&attack, &status(), Go, &course), [""; 0]);
@@ -1763,7 +1904,8 @@ mod tests {
             assert_eq!(code, BLOCKS_MSG);
             assert_eq!(decode_detailed_momentums(&raw).expect("one").len(), 1);
         }
-        assert_eq!(found, 7);
+        // On its own, after it was passed on, and with a block.
+        assert_eq!(found, 7 + 3 + 2);
     }
 
     #[test]
@@ -1795,7 +1937,7 @@ mod tests {
 
     #[test]
     fn only_what_is_named_may_come_or_not() {
-        let attack = named("NewBlock: data");
+        let attack = named("announced: a producer that is none");
         let good = right(&attack);
         let Some(Race::Question(question)) = attack.wanted.race.clone() else {
             panic!("no race");
@@ -1886,6 +2028,53 @@ mod tests {
             ),
             [""; 0]
         );
+        // What was only passed on.
+        let digits = &hash[..8];
+        let relayed_go = |err: &str| {
+            format!("2026-12-28T14:46:53Z level=debug msg=\"relayed momentum not imported\" peer=c9181ba25805b0fe height=224 hash={hash} err=\"{err}\"\n")
+        };
+        let relayed_rust = |reason: &str| {
+            format!("2026-12-28T14:46:53Z level=debug msg=\"relayed momentum not imported\" peer=c9181ba25805b0fe0a96 momentum=224 hash={digits} reason=\"{reason}\"\n")
+        };
+        let of_go = |why: &str| {
+            format!("protocol: side-chain rejected from peer 0000000000000000 at height 224 ({hash}): {why}")
+        };
+        for (go, ours, reason) in [
+            (of_go(NOT_ELECTED), side(NOT_ELECTED), NOT_ELECTED),
+            (
+                of_go(REFUSED_BEFORE),
+                side("side-chain momentum was already rejected"),
+                REFUSED_BEFORE,
+            ),
+            (
+                format!("protocol: {EARLY}: {IN_THE_FUTURE}"),
+                EARLY.to_owned(),
+                EARLY,
+            ),
+            (
+                format!("protocol: {MISPLACED}"),
+                format!("{MISPLACED_OF_OURS}. First momentum Prev is {{{hash} 224}} but he have {{{hash} 224}}"),
+                MISPLACED,
+            ),
+            ("disk full".into(), "disk full".into(), "disk full"),
+        ] {
+            let want = [format!("not imported {digits}: {reason}")];
+            assert_eq!(verdicts(&relayed_go(&go), peer), want);
+            assert_eq!(verdicts(&relayed_rust(&ours), peer), want);
+        }
+        let ended_go = |err: &str| {
+            format!("2026-12-28T14:46:53Z level=warn msg=\"sync session ended with error\" peer=c9181ba25805b0fe targetHeight=224 err=\"{err}\"\n")
+        };
+        let ended_rust = |reason: &str| {
+            format!("2026-12-28T14:46:53Z level=warn msg=\"sync session ended early\" peer_id=c9181ba25805b0fe0a96 peer_height=224 reason=\"{reason}\"\n")
+        };
+        let early = ended_go(&format!("protocol: {EARLY}: {IN_THE_FUTURE}"));
+        for ended in [early, ended_rust(EARLY)] {
+            assert_eq!(verdicts(&ended, peer), [ENDED_FOR_EARLY]);
+        }
+        for ended in [ended_go(IN_THE_FUTURE), ended_rust("sync origin rejected")] {
+            assert_eq!(verdicts(&ended, peer), [""; 0]);
+        }
         assert_eq!(
             verdicts(&rust("request budget \\\"x\\\" exceeded"), peer),
             ["quarantined: request budget \"x\" exceeded"]

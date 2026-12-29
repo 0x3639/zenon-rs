@@ -6,7 +6,8 @@
 #   bin/v1-fuzzer       go-zenon-v1's own mixed testnet suite
 set -euo pipefail
 
-REFERENCE="5bc3368fc87ada94394dfddb98320757bac3db65"
+# dev of go-zenon-v1 with its pull request #239: git fetch origin pull/239/head
+REFERENCE="0839de2870e157d746a6509043364d756d202451"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JOBS="${JOBS:-4}"
 

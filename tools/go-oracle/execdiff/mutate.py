@@ -248,6 +248,12 @@ OWN_CHAIN = [
         "nowUnix := uint64(rm.clock.Now().Unix()) + 1000",
         "sync-7302",
     ),
+    (
+        "distant-slot-has-no-producer", "../consensus/election/election.go",
+        "mTimestamp >= tickEnd {",
+        "mTimestamp >= tickEnd || int64(mTimestamp) < 0 {",
+        "sync-7302",
+    ),
 ]
 
 CHAINS = [

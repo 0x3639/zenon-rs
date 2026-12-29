@@ -132,16 +132,24 @@ fn open(data_dir: &Path, genesis: &Path) -> Result<Arc<ZenonImpl>> {
     })?)
 }
 
-/// The head of the chain in `data_dir`, a copy, and whose slot `time` is. The slot is the next one
-/// of the chain: an election needs the chain up to the tick before.
-pub fn elected_at(data_dir: &Path, genesis: &Path, time: i64) -> Result<(Hash, Address)> {
+/// The head of the chain in `data_dir`, a copy, and whose slots `times` are. The slots are the next
+/// ones of the chain: an election needs the chain up to the tick before.
+pub fn elected_at<const N: usize>(
+    data_dir: &Path,
+    genesis: &Path,
+    times: [i64; N],
+) -> Result<(Hash, [Address; N])> {
     let node = open(data_dir, genesis)?;
     let read = || {
         let store = node.chain().get_frontier_momentum_store();
         let store = store.ok_or_else(|| anyhow!("no frontier in {data_dir:?}"))?;
         let head = store.get_frontier_identifier()?.hash;
-        let time = unix_secs_to_system_time(time);
-        Ok((head, node.consensus().get_momentum_producer(time)?))
+        let mut elected = [Address::ZERO; N];
+        for (address, time) in elected.iter_mut().zip(times) {
+            let time = unix_secs_to_system_time(time);
+            *address = node.consensus().get_momentum_producer(time)?;
+        }
+        Ok((head, elected))
     };
     let elected = read();
     node.close_unstarted()?;

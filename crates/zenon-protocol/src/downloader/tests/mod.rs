@@ -1,13 +1,14 @@
 //! Downloader suites (go-zenon-v1 `internal/protocol/{downloader_attribution,
 //! downloader_attribution_internal,downloader_cache,downloader_cache_bytes,downloader_local_failure,
-//! downloader_reorg_stage,fetcher_sync_starvation,local_failure,phase6_regression,protocol,
-//! readiness_a3,reorg_stage}_test.go`).
+//! downloader_reorg_stage,fetcher_sync_starvation,gossip_relay,local_failure,phase6_regression,
+//! protocol,readiness_a3,reorg_stage}_test.go`).
 
 mod cache_test;
 mod deferral_test;
 mod delivery_test;
 mod fork_test;
 mod readiness_test;
+mod relay_test;
 mod session_test;
 mod stage_test;
 mod window_test;
@@ -29,6 +30,7 @@ use crate::attribution::BatchAttribution;
 use crate::chain_bridge::MAX_SIDE_CHAIN_ROLLBACK_DEPTH;
 use crate::clock::{tokio_now, NowFn};
 use crate::error::ProtocolError;
+use crate::peer::RelayedMomentum;
 use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
 
 type Detailed = Arc<DetailedMomentum>;
@@ -226,6 +228,7 @@ type BlockReply = Box<dyn Fn(&[Hash]) -> Option<Vec<Detailed>> + Send + Sync>;
 struct SimPeer {
     id: String,
     height: AtomicU64,
+    relayed: Mutex<Option<RelayedMomentum>>,
     delay: Duration,
     hashes: HashReply,
     blocks: BlockReply,
@@ -280,6 +283,7 @@ impl SimPeer {
         Arc::new(Self {
             id: id.to_string(),
             height: AtomicU64::new(height),
+            relayed: Mutex::with_rank(None, lock_rank::L7),
             delay,
             hashes,
             blocks,
@@ -336,6 +340,10 @@ impl SyncPeer for SimPeer {
 
     fn height(&self) -> u64 {
         self.height.load(Ordering::SeqCst)
+    }
+
+    fn held_and_relayed(&self) -> (u64, Option<RelayedMomentum>) {
+        (self.height(), *self.relayed.lock())
     }
 
     fn request_hashes(&self, from: u64, count: usize) -> BoxFuture<'_, Result<(), ProtocolError>> {

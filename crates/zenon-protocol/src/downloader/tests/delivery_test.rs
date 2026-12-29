@@ -65,10 +65,12 @@ impl Fixture {
         state.session = Some(Session {
             origin: Arc::from(self.peers[0]),
             target: 1_000,
+            origin_held: 1_000,
             next_header: 2 + self.chain.len() as u64,
             last_progress: self.clock.now(),
             overlap_counted: false,
             origin_rejected: false,
+            origin_not_ready: false,
             origin_gone: false,
             origin_verified: false,
             origin_retry_at: None,

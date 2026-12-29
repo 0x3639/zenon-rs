@@ -27,7 +27,14 @@ When `Libp2pSpork` activates, `SwitcherServer` stops the legacy server and start
 
 ### Peer Quarantine & Validation Classification
 
-When a remote peer delivers an invalid momentum or account block during sync or gossip, `zenon-protocol::chain_bridge` maps `VerifierError` validation failures (including invalid Ed25519 public key lengths via `VerifierError::MSignatureInvalid`, PR `#3`) to `ErrDataInvalid`, recording the hash in `rejectedCandidates` and quarantining misbehaving peers.
+A peer that serves an invalid momentum when it is asked for it, after an announcement or in a sync, is disconnected and quarantined for an hour. The hash of the momentum is remembered for an hour as well, but only if the hash alone decides that it is invalid: a wrong signature, for example, says nothing about the momentum that the hash belongs to.
+
+Two cases are held against nobody:
+
+- **A momentum that a peer passed on without being asked.** `go-zenon` up to v0.0.10 forwards a momentum before it looks at more than the parent, so the sender is usually an honest relay. The message only shows that the peer holds the parent. If the node does not import the momentum, it may ask the peer for its chain once it has caught up with that parent, and takes an empty answer for "I don't have it either".
+- **A momentum that is ahead of the local clock**, if the producer elected for its slot signed it. Its time may be right moments later, and the node then checks it like any other.
+
+Because nobody answers for a relayed momentum, its hash, signature, list of account blocks and producer are checked before the blocks themselves are verified or executed, and at most 16 of a peer wait in the queue.
 
 ## Implemented Sporks (8 / 8)
 

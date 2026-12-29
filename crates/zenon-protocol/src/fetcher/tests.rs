@@ -49,21 +49,22 @@ async fn canonical_momentum_is_not_queued() {
 async fn queue_is_bounded() {
     let e = Env::new();
     for (i, h) in (0..).zip(hashes(10_000, QUEUE_CAP)) {
-        e.f.enqueue(&peer(i % 7), momentum(20, hash(i), h)).unwrap();
+        e.f.enqueue_requested(&peer(i % 7), momentum(20, hash(i), h))
+            .unwrap();
     }
     let extra = momentum(20, hash(5_000), hash(5_001));
     assert_eq!(e.f.enqueue(&peer(1), extra), Err(Refusal::QueueFull));
     assert_eq!(e.f.queued_len(), QUEUE_CAP);
 }
 
-/// A failed import is reported with the peer that delivered the momentum and is
-/// not announced. The momentum may be delivered again.
+/// A failed import is reported as the failure of a peer that was asked for the momentum, or as
+/// that of a relay, and is not announced. The momentum may be delivered again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_outcome_is_reported() {
     let healthy = Arc::new(AtomicBool::new(false));
     let e = Env::with_import({
         let healthy = Arc::clone(&healthy);
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             if healthy.load(Ordering::SeqCst) {
                 Ok(())
             } else {
@@ -73,12 +74,22 @@ async fn import_outcome_is_reported() {
     });
     e.f.start();
     let h = hash(1);
-    e.f.enqueue("deliverer", e.child(h)).unwrap();
+    e.f.enqueue_requested("deliverer", e.child(h)).unwrap();
     eventually("the failure", || !e.failures.lock().unwrap().is_empty()).await;
     let failures = e.failures.lock().unwrap().clone();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].0, "deliverer");
     assert!(failures[0].1.contains("rejected on consensus"));
+
+    eventually("the momentum to be admitted again", || {
+        e.f.enqueue("relay", e.child(h)).is_ok()
+    })
+    .await;
+    let relayed = [("relay".to_owned(), h)];
+    eventually("the failure", || {
+        *e.relay_failures.lock().unwrap() == relayed
+    })
+    .await;
     assert!(e.imported.lock().unwrap().is_empty());
 
     healthy.store(true, Ordering::SeqCst);
@@ -88,6 +99,7 @@ async fn import_outcome_is_reported() {
     .await;
     eventually("the import", || *e.imported.lock().unwrap() == [h]).await;
     assert_eq!(e.failures.lock().unwrap().len(), 1);
+    assert_eq!(*e.relay_failures.lock().unwrap(), relayed);
     e.f.stop().await;
 }
 
@@ -99,7 +111,7 @@ async fn momentum_being_imported_is_not_queued_again() {
     let started = Arc::new(AtomicBool::new(false));
     let e = Env::with_import({
         let started = Arc::clone(&started);
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             started.store(true, Ordering::SeqCst);
             let _ = released.lock().unwrap().recv();
             Ok(())
@@ -107,7 +119,7 @@ async fn momentum_being_imported_is_not_queued_again() {
     });
     e.f.start();
     let h = hash(1);
-    e.f.enqueue(&peer(1), e.child(h)).unwrap();
+    e.f.enqueue_requested(&peer(1), e.child(h)).unwrap();
     eventually("the import", || started.load(Ordering::SeqCst)).await;
     assert_eq!(e.f.queued_len(), 0);
     assert_eq!(

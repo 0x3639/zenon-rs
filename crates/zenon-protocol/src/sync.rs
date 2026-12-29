@@ -23,6 +23,7 @@ mod integrated {
     use crate::downloader::{ImportFailure, ImportOutcome};
     use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
+    use crate::interfaces::imported_one;
 
     use super::{IDLE_DRAIN_CYCLE, SYNC_POLL};
 
@@ -137,14 +138,18 @@ mod integrated {
             ImportOutcome { imported, failure }
         }
 
-        /// Imports one momentum the fetcher was handed.
+        /// Imports one momentum the fetcher was handed, by the peer it was `requested` from or by
+        /// one that merely passed it on.
         pub(crate) fn import_gossiped(
             &self,
             detailed: &Arc<DetailedMomentum>,
+            requested: bool,
         ) -> Result<(), ProtocolError> {
-            let preverified = self.preverify_batch_sync(std::slice::from_ref(detailed));
-            let (_, _, err) = self.chainman.insert_preverified_chain(&preverified);
-            err.map_or(Ok(()), Err)
+            let preverify = || self.preverify_batch_sync(std::slice::from_ref(detailed));
+            if !requested {
+                return self.chainman.insert_relayed(detailed, &preverify);
+            }
+            imported_one(self.chainman.insert_preverified_chain(&preverify()))
         }
     }
 }

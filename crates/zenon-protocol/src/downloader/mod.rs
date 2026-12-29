@@ -7,7 +7,7 @@
 //! for what its list decides, otherwise whoever delivered the momentum.
 //!
 //! Lock order (`OWNERSHIP.tsv`): `Downloader.state` is `L5`. Under it only leaf locks are taken
-//! (`Peer.head_td`, `PeerQuarantine`, the clock). Chain reads, imports, requests and disconnects
+//! (`Peer.head`, `PeerQuarantine`, the clock). Chain reads, imports, requests and disconnects
 //! run without it.
 
 mod cache;
@@ -40,6 +40,7 @@ use crate::attribution::BatchAttribution;
 use crate::clock::{FatalHandler, NowFn};
 use crate::error::ProtocolError;
 use crate::interfaces::{SyncInfo, SyncState};
+use crate::peer::RelayedMomentum;
 use crate::quarantine::PeerQuarantine;
 
 /// Most hashes asked for, or taken from, one hash list message (`MaxHashFetch`).
@@ -86,6 +87,13 @@ pub const BLOCK_HARD_TTL: Duration = Duration::from_secs(9);
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(36);
 /// How long an unproductive peer is passed over.
 pub const UNPRODUCTIVE_PEER_BACKOFF: Duration = Duration::from_secs(60);
+/// How long a peer is passed over that served a momentum ahead of the local clock
+/// (`ImportDeferredCooldown`).
+pub const EARLY_MOMENTUM_BACKOFF: Duration = Duration::from_secs(30);
+/// Least time between two requests to a peer for a momentum it only relayed.
+pub const RELAY_PENDING_BACKOFF: Duration = Duration::from_secs(1);
+/// Empty replies after which a peer is not asked for the momentum it relayed any more.
+pub const MAX_RELAY_MISSES: usize = 2;
 /// How long anything short of an import may keep production blocked.
 pub const PRODUCER_STALL_WINDOW: Duration = Duration::from_secs(60);
 /// How often a running session looks at its timers.
@@ -94,8 +102,12 @@ const SESSION_TICK: Duration = Duration::from_millis(50);
 /// What a session needs of a peer (`SyncPeer`).
 pub trait SyncPeer: Send + Sync {
     fn id(&self) -> &str;
-    /// The height it advertised last. Called under the state lock.
+    /// The height it is known to hold. Called under the state lock.
     fn height(&self) -> u64;
+    /// The same with the highest momentum it relayed, which it may not hold.
+    fn held_and_relayed(&self) -> (u64, Option<RelayedMomentum>) {
+        (self.height(), None)
+    }
     /// Asks for the hashes of `count` momentums from height `from` up.
     fn request_hashes(&self, from: u64, count: usize) -> BoxFuture<'_, Result<(), ProtocolError>>;
     fn request_blocks(&self, hashes: Vec<Hash>) -> BoxFuture<'_, Result<(), ProtocolError>>;
@@ -162,6 +174,20 @@ struct PeerRecord {
     /// Requests it may have in flight.
     max_inflight: usize,
     last_delivered: Option<Instant>,
+    /// The relayed momentum it last answered with an empty hash list, and how often it did.
+    relay_missed: Option<(Hash, usize)>,
+    /// It is not asked for a relayed momentum before then.
+    relay_retry_at: Option<Instant>,
+}
+
+/// What a session with a peer can aim for (`syncTarget`).
+struct SyncTarget {
+    /// The height the peer is known to hold.
+    held: u64,
+    /// The height that completes the session: `held`, or that of `relayed`.
+    goal: u64,
+    /// The relayed momentum the session is for, if any.
+    relayed: Option<Hash>,
 }
 
 impl PeerRecord {
@@ -173,7 +199,49 @@ impl PeerRecord {
             batch_cap: MAX_BLOCK_FETCH,
             max_inflight: DEFAULT_PEER_MAX_INFLIGHT,
             last_delivered: None,
+            relay_missed: None,
+            relay_retry_at: None,
         }
+    }
+
+    /// What a session with this peer can aim for from the local `height`: nothing, unless the goal
+    /// is higher (`syncTargetLocked`).
+    ///
+    /// The goal is the height the peer is known to hold. Once the node is there, a momentum the
+    /// peer merely relayed becomes the goal if the fetcher did not import it: it may belong to
+    /// another fork, have been refused or deferred, or be an altered copy of the momentum the peer
+    /// holds. The peer may not hold any, see [`Self::relay_miss`].
+    fn sync_target(&self, height: u64, now: Instant) -> SyncTarget {
+        let (held, relayed) = self.peer.held_and_relayed();
+        let relayed = relayed.filter(|r| {
+            held <= height
+                && r.unimported
+                && held.checked_add(1) == Some(r.height)
+                && self.relay_retry_at.is_none_or(|at| now >= at)
+                && self
+                    .relay_missed
+                    .is_none_or(|(hash, misses)| hash != r.hash || misses < MAX_RELAY_MISSES)
+        });
+        SyncTarget {
+            held,
+            goal: relayed.map_or(held, |r| r.height),
+            relayed: relayed.map(|r| r.hash),
+        }
+    }
+
+    /// Notes that the peer took the time `took` to answer a request for the momentum it relayed
+    /// with an empty hash list (`relayMissedLocked`).
+    ///
+    /// That is no misbehavior, and the peer stays available for everything it is known to hold.
+    /// But it is not asked for a relayed momentum again for a while, longer after a slow answer so
+    /// that those can't keep the one session busy, and after [`MAX_RELAY_MISSES`] not for this one.
+    fn relay_miss(&mut self, hash: Hash, now: Instant, took: Duration) {
+        let before = match self.relay_missed {
+            Some((missed, misses)) if missed == hash => misses,
+            _ => 0,
+        };
+        self.relay_missed = Some((hash, before + 1));
+        self.relay_retry_at = Some(now + RELAY_PENDING_BACKOFF + 10 * took);
     }
 
     fn backed_off(&self, now: Instant) -> bool {
@@ -229,12 +297,16 @@ struct Window {
 struct Session {
     origin: Arc<str>,
     target: u64,
+    /// The height the origin is known to hold.
+    origin_held: u64,
     /// Start of the next hash window.
     next_header: u64,
     last_progress: Instant,
     /// The look back below the local head counted as progress once.
     overlap_counted: bool,
     origin_rejected: bool,
+    /// The origin does not hold the momentum it relayed: the session is over, the peer is kept.
+    origin_not_ready: bool,
     origin_gone: bool,
     /// The origin delivered the first momentum of its own list.
     origin_verified: bool,
@@ -261,8 +333,13 @@ struct State {
 
 impl State {
     fn mark_unproductive(&mut self, id: &str, now: Instant) {
+        self.back_off(id, now + UNPRODUCTIVE_PEER_BACKOFF);
+    }
+
+    /// Passes `id` over until then, or longer if that was decided before.
+    fn back_off(&mut self, id: &str, until: Instant) {
         if let Some(rec) = self.peers.get_mut(id) {
-            rec.unproductive_until = Some(now + UNPRODUCTIVE_PEER_BACKOFF);
+            rec.unproductive_until = rec.unproductive_until.max(Some(until));
         }
     }
 
@@ -399,6 +476,9 @@ impl Downloader {
         self.state.lock().mark_unproductive(id, now);
     }
 
+    /// Only heights a peer is known to hold count. A session for a relayed momentum counts once its
+    /// origin delivered it, so that relayed momentums nobody holds can't keep a pillar from
+    /// producing.
     fn sync_info_locked(&self, state: &State, current_height: u64) -> SyncInfo {
         // A peer passed over for a while still counts: a stall far behind must not look like
         // being in sync. A quarantined one does not.
@@ -408,12 +488,14 @@ impl Downloader {
             .filter(|(id, _)| !self.config.quarantine.active(id))
             .map(|(_, rec)| rec.peer.height())
             .fold(current_height, u64::max);
-        if let Some(session) = &state.session {
+        let session = state.session.as_ref();
+        let session = session.filter(|s| s.target <= s.origin_held);
+        if let Some(session) = session {
             target_height = target_height.max(session.target);
         }
         let sync_state = if state.peers.len() < self.config.min_peers {
             SyncState::NotEnoughPeers
-        } else if state.session.is_some() || target_height > current_height {
+        } else if session.is_some() || target_height > current_height {
             SyncState::Syncing
         } else {
             SyncState::SyncDone
@@ -451,13 +533,14 @@ impl Downloader {
             && now.saturating_duration_since(state.last_sync_progress) >= PRODUCER_STALL_WINDOW
     }
 
-    /// Picks the peer to sync with: the highest head above ours, equals taking turns.
+    /// Picks the peer to sync with: the highest goal above our height, equals taking turns. A peer
+    /// known to hold that height goes before one that merely relayed a momentum of it.
     pub fn select_sync_peer(&self) -> Option<Arc<dyn SyncPeer>> {
         let height = (self.config.height)();
         let now = self.now();
         let mut state = self.state.lock();
         let n = state.peer_order.len();
-        let mut best: Option<(usize, u64)> = None;
+        let mut best: Option<(usize, (u64, u64))> = None;
         for offset in 0..n {
             let index = (state.turn + offset) % n;
             let id = &state.peer_order[index];
@@ -467,8 +550,9 @@ impl Downloader {
             if self.config.quarantine.active(id) || rec.backed_off(now) {
                 continue;
             }
-            let theirs = rec.peer.height();
-            if theirs > height && best.is_none_or(|(_, b)| theirs > b) {
+            let target = rec.sync_target(height, now);
+            let theirs = (target.goal, target.held);
+            if target.goal > height && best.is_none_or(|(_, b)| theirs > b) {
                 best = Some((index, theirs));
             }
         }

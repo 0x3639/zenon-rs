@@ -1,5 +1,5 @@
 {
-  "reference": "5bc3368fc87ada94394dfddb98320757bac3db65",
+  "reference": "0839de2870e157d746a6509043364d756d202451",
   "command": "-foreign ^(unhashed|stale)- -gossip -mode random -n 30 -seed 272 -sporks A2,B2,H2,P2",
   "params": {
     "accelerator_duration": 72000,

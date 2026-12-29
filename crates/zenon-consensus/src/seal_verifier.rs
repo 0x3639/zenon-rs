@@ -15,7 +15,7 @@ use zenon_nom::Momentum;
 use zenon_store::FrontierView;
 
 use crate::chain_ticker::{momentum_store_from_view, ConsensusChain, ConsensusMomentumStore};
-use crate::election::{ElectionReader, ElectionResult};
+use crate::election::{ElectionManager, ElectionResult};
 use crate::error::ConsensusError;
 
 /// Exact byte length of an Ed25519 public key (`PR #350`).
@@ -103,18 +103,6 @@ fn nobody_elected(err: &ConsensusError) -> bool {
     )
 }
 
-/// Whether `election` gave the slot of `momentum` to its signer.
-fn signed_by_elected(
-    election: Result<ElectionResult, ConsensusError>,
-    momentum: &Momentum,
-) -> Result<bool, ConsensusError> {
-    match election.and_then(|election| producer_at(&election, momentum.timestamp_time())) {
-        Ok(expected) => Ok(momentum.producer() == expected),
-        Err(err) if nobody_elected(&err) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 /// Resolves the elected producer address whose slot `start_time` equals `timestamp`
 /// (`consensus.producerAt`).
 pub(crate) fn producer_at(
@@ -133,16 +121,16 @@ pub(crate) fn producer_at(
 #[derive(Clone)]
 pub struct SealVerifier {
     chain: Arc<dyn ConsensusChain>,
-    election_reader: Arc<dyn ElectionReader>,
+    election_manager: Arc<ElectionManager>,
 }
 
 impl SealVerifier {
-    /// Creates a new concrete [`SealVerifier`] over `chain` and `election_reader`.
+    /// Creates a new concrete [`SealVerifier`] over `chain` and `election_manager`.
     #[must_use]
-    pub fn new(chain: Arc<dyn ConsensusChain>, election_reader: Arc<dyn ElectionReader>) -> Self {
+    pub fn new(chain: Arc<dyn ConsensusChain>, election_manager: Arc<ElectionManager>) -> Self {
         Self {
             chain,
-            election_reader,
+            election_manager,
         }
     }
 
@@ -185,18 +173,29 @@ impl SealVerifier {
         store: &dyn ConsensusMomentumStore,
         momentum: &Momentum,
     ) -> Result<bool, ConsensusError> {
-        let election = self
-            .election_reader
-            .election_by_time_at(Some(store), momentum.timestamp_time());
-        signed_by_elected(election, momentum)
+        self.signed_by_elected(Some(store), momentum)
     }
 
     /// Verifies only whether `momentum.producer()` matches the elected producer on the live frontier.
     pub fn verify_producer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
-        let election = self
-            .election_reader
-            .election_by_time(momentum.timestamp_time());
-        signed_by_elected(election, momentum)
+        let store = self.chain.get_frontier_momentum_store();
+        self.signed_by_elected(store.as_deref(), momentum)
+    }
+
+    /// Whether the slot of `momentum` belongs to its signer, as seen from `store`.
+    fn signed_by_elected(
+        &self,
+        store: Option<&dyn ConsensusMomentumStore>,
+        momentum: &Momentum,
+    ) -> Result<bool, ConsensusError> {
+        let elected = self
+            .election_manager
+            .slot_producer_at(store, momentum.timestamp_unix);
+        match elected {
+            Ok(expected) => Ok(momentum.producer() == expected),
+            Err(err) if nobody_elected(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Verifies only whether `momentum.producer()` matches the elected producer at `frontier`.
@@ -218,24 +217,24 @@ impl SealVerifier {
         momentum: &Momentum,
     ) -> Result<(), SealError> {
         Self::verify_static_seal(momentum)?;
-        let election = self
-            .election_reader
-            .election_by_time_at(Some(store), momentum.timestamp_time())?;
-        let expected = producer_at(&election, momentum.timestamp_time())?;
-        let got = momentum.producer();
-        if got != expected {
-            return Err(SealError::ProducerInvalid { expected, got });
-        }
-        Ok(())
+        self.verify_elected(Some(store), momentum)
     }
 
     /// Runs full `LegacyDposV1` seal + elected producer verification against the live frontier.
     pub fn verify_seal(&self, momentum: &Momentum) -> Result<(), SealError> {
         Self::verify_static_seal(momentum)?;
-        let election = self
-            .election_reader
-            .election_by_time(momentum.timestamp_time())?;
-        let expected = producer_at(&election, momentum.timestamp_time())?;
+        let store = self.chain.get_frontier_momentum_store();
+        self.verify_elected(store.as_deref(), momentum)
+    }
+
+    fn verify_elected(
+        &self,
+        store: Option<&dyn ConsensusMomentumStore>,
+        momentum: &Momentum,
+    ) -> Result<(), SealError> {
+        let expected = self
+            .election_manager
+            .slot_producer_at(store, momentum.timestamp_unix)?;
         let got = momentum.producer();
         if got != expected {
             return Err(SealError::ProducerInvalid { expected, got });
@@ -256,15 +255,7 @@ impl SealVerifier {
                 ConsensusError::MissingMomentumStoreAt(frontier),
             ));
         };
-        let election = self
-            .election_reader
-            .election_by_time_at(Some(store.as_ref()), momentum.timestamp_time())?;
-        let expected = producer_at(&election, momentum.timestamp_time())?;
-        let got = momentum.producer();
-        if got != expected {
-            return Err(SealError::ProducerInvalid { expected, got });
-        }
-        Ok(())
+        self.verify_elected(Some(store.as_ref()), momentum)
     }
 
     /// Runs full `LegacyDposV1` seal + elected producer verification directly over a pinned

@@ -3278,3 +3278,70 @@ Mutations: 25 new ones in `sync_speed.json`; those of `p1c.json` and `p2a.json` 
 |---|---|---|
 | `a_data_dir_of_go_zenon_v1_is_refused` | New | The names of the files are those that `go-zenon-v1` `5bc3368` leaves after a sync |
 | `test_go_leveldb_data_dir_rejected_before_any_fjall_file_is_written`, `test_v1_fjall_data_dir_rejected_before_any_store_file_is_written`, `test_mixed_dir_warns_and_continues` | Changed | The new words: files of a Go node, files of zenon-rs v1, and all three nodes in the sentence about what cannot be read |
+
+## 42. go-zenon-v1 Parity: Momentums That Are Passed On (`fix/gossip-relay-attribution`)
+
+Follows go-zenon-v1 PR #239 (`0839de28`). `go-zenon` up to v0.0.10 forwards a momentum before it looks at more than the parent. We quarantined whoever sent an invalid one, so a single invalid momentum could cost a node its connections to all honest nodes of `go-zenon`, for an hour. And we took the sender for a holder of the momentum, so one that nobody holds kept a pillar from producing until its sync had come to nothing.
+
+### 42.1 What Changed
+
+- A momentum that a peer passed on is held against nobody. If it is wrong, its hash is remembered as before, provided that the hash decides it. A peer that was asked for the momentum answers for it as before.
+- Such a message raises the known head of the peer to the parent of the momentum. `SyncInfo` and the pillar count known heads only.
+- Hash, signature, prices outside the hash, the list of account blocks, the time of the parent and the elected producer are checked before the blocks themselves are verified or executed. More than a minute ahead of the clock, not even the producer is looked up.
+- At most 16 of a peer wait in the queue. A copy that was passed on neither ends the request for an announced momentum with the same hash nor keeps its answer out of the queue.
+- If the node was left without the momentum, a session may ask the peer for it, once the node has what the peer is known to hold. "I have nothing there" is no offence then. The peer is asked twice at most, with a pause of a second and ten times the time that its answer took.
+- A momentum ahead of the clock that the elected producer signed is held against nobody, however it came. In a session, its server is passed over for 30 s.
+- For this, the producer is looked up at whatever time a momentum claims, also at one that `SystemTime` can't say. `ElectionManager::slot_producer_at` counts in seconds of 64 bits that saturate, as `election.Ticker` does. Through `SystemTime` the lookup would fail from about the year 292 billion on. A failure is held against nobody, so any peer could then keep a node in a sync that never ends.
+- A copy of a momentum that the node has by the time of the import does not count as imported (`ErrBatchAlreadyCanonical`). Nobody looks at such a copy, and we passed it on to our peers, even if its signature had been altered. go-zenon-v1 did not do that before PR #239 either.
+
+The head can move between the check and the insert lock. If it moves to the parent of the momentum, that is checked under the lock. If it moves away from the parent, the import finds out that the momentum does not fit. That also holds if the parent is gone when the producer is looked up, which reads the chain anew.
+
+### 42.2 Bend
+
+Four new laws of `sync_reorg`, with 14 mutants. No law was changed.
+
+| Law | |
+|---|---|
+| 21, `momentum_ahead_of_the_clock_blames_only_a_forger` | Signed by the elected producer: nobody pays and nothing is remembered. Forged: its server pays. The node can't tell who is elected: nobody pays |
+| 22, `nobody_answers_for_a_relayed_momentum` | Whatever is wrong with it. Its hash is remembered as if it had been served |
+| 23, `relayed_momentum_advertises_its_parent_only` | The node is behind the peer only up to the parent |
+| 24, `relayed_momentum_is_sought_only_if_left_out` | A session has it as its goal only if the node was left without it, and it follows on what the peer holds |
+
+`bend_sync_reorg_s6_relayed_momentums` is new. It compares the model with a real `ProtocolManager`, `Fetcher` and `ChainBridgeImpl` at one end of a pipe, for six faults, each on request and passed on, and with a real `Peer` and `Downloader` for 328 sequences of messages, seen from eight local heights.
+
+### 42.3 Tests
+
+| Test in `zenon-protocol` | Change |
+|---|---|
+| `chain_bridge::tests::relay_network::*` (10) | New. `internal/protocol/gossip_relay_test.go`, the part with a network: a node with a real chain between peers, in the time of the runtime. `an_early_momentum_does_not_hide_one_on_another_fork` and `only_a_relayed_momentum_has_its_producer_checked_first` are our own |
+| `chain_bridge::tests::relayed_momentum::*` (11) | New. The same file, the part about the import; `a_side_chain_with_an_early_tail_keeps_what_is_due` and `an_extension_keeps_what_came_before_the_failure` are what PR #239 changed in `reorg_a4_c34_test.go`. `a_copy_of_a_momentum_that_is_there_is_not_imported`, `the_parent_of_a_relayed_momentum_may_go_while_it_is_checked` and `no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger`, which has the real elections, are our own. The crate has the feature `test-hooks` of `zenon-chain` for its tests now |
+| `downloader::tests::relay_test::*` (8) | New. The part about sessions; `a_rejected_relay_does_not_end_the_session_quietly` is our own |
+| `fetcher::relay_tests::*` (3) | New. The part about the queue |
+| `peer::tests::passing_on_a_momentum_moves_the_head_to_its_parent` | New. `TestProtocolPeerSetRelayed` |
+| `chain_bridge::tests::what_the_hash_does_not_decide_is_not_remembered` | The honest momentum that is ahead of the clock is held against nobody. It quarantined its sender |
+| `tests::handler_lifecycle_test::fetcher_verdict_quarantines_the_deliverer` | Only the peer that was asked is quarantined. The one that passed the same momentum on was before, and is kept now |
+| `tests::announce_test::announcement_does_not_move_the_advertised_head` | A momentum that is passed on moves the head to its parent. It moved the head to itself |
+| `fetcher::tests::import_outcome_is_reported` | A failure is told as that of the peer that was asked, or as that of a relay |
+| `fetcher::tests::{queue_is_bounded,momentum_being_imported_is_not_queued_again}`, 6 of `fetcher::notify_tests`, 3 of `fetcher::retry_tests`, `fetcher::send_tests::announces_expire_between_import_batches`, `fetcher::stop_tests::stop_waits_for_an_import_that_fails` | The momentums come as the answer to a request. As passed on ones they would have the limit per peer and not end the fetch. Assertions unchanged |
+| `tests/bend_sync_reorg.rs` `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets` | One case more |
+
+| Test in `zenon-consensus` `tests/consensus_integration.rs` | Change |
+|---|---|
+| `a_slot_has_its_producer_however_far_ahead_it_is` | New. The elected producer, a stranger and the seconds between two slots, up to the last second of 64 bits |
+| `the_producer_of_a_slot_is_the_one_of_the_schedule` | New. Each slot of eight ticks, against `election_by_tick_at` |
+| `extreme_ticks_and_untrusted_timestamps_do_not_panic` | Was `…_return_error_without_panicking`. The two momentums lie between slots, so nobody is elected for them, as in go-zenon-v1. The test wanted an error of the lookup |
+
+Mutations: `gossip_relay.json` is new, with 58 entries, seven of them against the comparison with the model. One of `gossip.json` and one of `p3.json` have a new anchor.
+
+### 42.4 The Hostile Peer Of The Mixed Network
+
+The Go side of `mixed_testnet_fuzzer` is built from `0839de28` now. Phase 6 has 187 attacks, 16 more:
+
+- A wrong momentum in a `NewBlock` must not cost the peer its session. It has to be refused for the same reason as by `go-zenon-v1`, and the node has to ask the peer for another one of this height. Two of these attacks go on: the peer has no other one, and is asked for it twice, or it sends the same one again when it is asked, and is dropped.
+- A momentum that is early and right costs nobody the session on all three ways. The log has to show that the node looked at it each time, and that a sync ended for it. The same one of another pillar costs the session, if the peer was asked for it, and so does one with a timestamp past the year 292 billion.
+- One that was refused before is sent again both as a `NewBlock` and on request. The momentum with a block and two faults, the only one that the two kinds of nodes may refuse for different reasons, is one that is asked for now.
+- `go1` and `rs1` log at the level `debug`: at any other one neither says why it did not import a momentum that was passed on.
+
+### 42.5 The Execution Comparison
+
+`tools/go-oracle/execdiff` compares with `0839de28` now. With the older reference, 31 of the 578 chains came to a batch with an early momentum of the elected producer, for which it still blames a peer. Now both nodes refuse it and blame nobody. In the five files of `testdata/execution_chains/` only the reference has changed. `selftest.py` has two new expectations: `batch-from-the-future` is refused by Go and not held against a peer, and `batch-refused-otherwise` alters the third refused batch, because the first two are early ones now. Each run of `-mode sync` ends with momentums whose timestamp no clock will ever show, by every pillar. Both nodes excuse the elected one and blame the server of any other, and a change to the Go code (`distant-slot-has-no-producer`) is found by it. The vectors of `tools/go-oracle` are still those of `5bc3368`. Made with `0839de28`, all 14 files are the same but for the name of the commit.

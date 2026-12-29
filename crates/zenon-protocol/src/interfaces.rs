@@ -12,6 +12,7 @@ use zenon_common::types::Hash;
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
 };
+use zenon_vm::verifier::PreverifiedMomentum;
 
 use crate::error::Error;
 use crate::rebroadcast::DueBlocks;
@@ -111,6 +112,19 @@ pub trait TxPool: Send + Sync {
     fn notify_after_momentum(&self, _wake: Option<Arc<Notify>>) {}
 }
 
+/// What became of the only momentum of a batch. It was imported if the chain moved. A copy of one that
+/// the node has is not looked at: it can be altered, and must not be passed on as if it had been
+/// imported (`ErrBatchAlreadyCanonical`).
+pub(crate) fn imported_one((_, moved, err): (usize, bool, Option<Error>)) -> Result<(), Error> {
+    match err {
+        Some(err) => Err(err),
+        None if moved => Ok(()),
+        None => Err(Error::batch_inconclusive(Error::msg(
+            "every momentum is already canonical",
+        ))),
+    }
+}
+
 /// Momentum serving and insertion (`protocol.chainManager`).
 pub trait ChainManager: Send + Sync {
     fn has_block(&self, hash: Hash) -> bool;
@@ -142,11 +156,21 @@ pub trait ChainManager: Send + Sync {
     /// avoiding redundant hash/Ed25519/PoW recomputation on the Stage-4 writer thread.
     fn insert_preverified_chain(
         &self,
-        items: &[zenon_vm::verifier::PreverifiedMomentum],
+        items: &[PreverifiedMomentum],
     ) -> (usize, bool, Option<Error>) {
         let wrapped: Vec<Arc<DetailedMomentum>> =
             items.iter().map(|p| Arc::new(p.detailed.clone())).collect();
         self.insert_chain_moved(&wrapped)
+    }
+    /// Inserts a momentum that a peer merely passed on. Nobody answers for it, so before any work
+    /// on its account-blocks, which is what `preverify` does, it has to turn out to be signed by
+    /// the producer elected for its slot (`checkRelayed`).
+    fn insert_relayed(
+        &self,
+        _detailed: &Arc<DetailedMomentum>,
+        preverify: &dyn Fn() -> Vec<PreverifiedMomentum>,
+    ) -> Result<(), Error> {
+        imported_one(self.insert_preverified_chain(&preverify()))
     }
     /// Non-blocking Stage-3 MVCC snapshot prefetch hint warming `HotStateCache` before Stage 4.
     fn prefetch_hint(&self, _detailed: &DetailedMomentum) {}

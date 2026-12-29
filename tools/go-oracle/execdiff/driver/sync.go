@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/0x3639/go-zenon-v1/internal/chain"
-	"github.com/0x3639/go-zenon-v1/internal/common"
-	"github.com/0x3639/go-zenon-v1/internal/nom"
-	"github.com/0x3639/go-zenon-v1/internal/p2p"
-	"github.com/0x3639/go-zenon-v1/internal/protocol"
-	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/zenon-network/go-zenon-v1/internal/chain"
+	"github.com/zenon-network/go-zenon-v1/internal/common"
+	"github.com/zenon-network/go-zenon-v1/internal/nom"
+	"github.com/zenon-network/go-zenon-v1/internal/p2p"
+	"github.com/zenon-network/go-zenon-v1/internal/protocol"
+	"github.com/zenon-network/go-zenon-v1/internal/types"
 )
 
 // Batches of momentums, given to the function that a sync session of each node calls with what it has
@@ -64,6 +64,7 @@ var sameReason = strings.NewReplacer(
 	" - external=# generated=#", "", " expected # but got #", "", "expected # but got #: ", "",
 	"momentums to insert do not chain: {# #} does not extend {# #}", "protocol: candidate momentum batch is not contiguous: index # (h=# prev=#) does not extend index # (h=# hash=#)",
 	"side-chain momentum was already rejected", "protocol: candidate momentum batch contains previously rejected momentum",
+	"protocol: momentum is ahead of the local clock: momentum timestamp is in the future (more than # seconds)", "momentum is ahead of the local clock",
 )
 
 func (v batchVerdict) String() string {

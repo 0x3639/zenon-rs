@@ -4,7 +4,7 @@ import ../plasma/arith.bend as A
 import ./sync_reorg.bend as M
 import ./LAWS.bend as L
 
-# Machine-checked proofs of all 20 laws in test/bend/sync_reorg/LAWS.bend.
+# Machine-checked proofs of all 24 laws in test/bend/sync_reorg/LAWS.bend.
 # ZERO @unsafe, ZERO ?TODO.
 
 # =============================================================================
@@ -995,3 +995,126 @@ def L.request_budget_refill_clamped_to_burst_cap(tokens, elapsed, rate, cap):
 
 def L.stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides(h, mh, clen, ab, mom, post, rest):
   {==}
+
+# =============================================================================
+# S6 Proofs (Laws 21-24)
+# =============================================================================
+
+def spared(+rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat) -> {Bool.and(L.bool_eq(M.TtlSet.has(rej, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)), L.bool_eq(M.TtlSet.has(quar, peer, now), M.TtlSet.has(quar, peer, now))) == True{} : Bool}:
+  bool_and_intro(
+    L.bool_eq(M.TtlSet.has(rej, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)),
+    L.bool_eq(M.TtlSet.has(quar, peer, now), M.TtlSet.has(quar, peer, now)),
+    bool_eq_refl(M.TtlSet.has(rej, mom_hash, now)),
+    bool_eq_refl(M.TtlSet.has(quar, peer, now))
+  )
+
+def L.momentum_ahead_of_the_clock_blames_only_a_forger(rej, quar, mom_hash, peer, now, ttl):
+  bool_and_intro(
+    L.spares_peer_and_hash(M.FailMomentumEarly{}, rej, quar, mom_hash, peer, now, ttl),
+    Bool.and(L.quarantines_peer_spares_hash(M.FailClockDependent{}, rej, quar, mom_hash, peer, now, ttl), L.spares_peer_and_hash(M.FailInternalOrStore{}, rej, quar, mom_hash, peer, now, ttl)),
+    spared(rej, quar, mom_hash, peer, now),
+    bool_and_intro(
+      L.quarantines_peer_spares_hash(M.FailClockDependent{}, rej, quar, mom_hash, peer, now, ttl),
+      L.spares_peer_and_hash(M.FailInternalOrStore{}, rej, quar, mom_hash, peer, now, ttl),
+      bool_and_intro(
+        L.bool_eq(M.TtlSet.has(rej, mom_hash, now), M.TtlSet.has(rej, mom_hash, now)),
+        M.TtlSet.has(M.TtlSet.add(quar, peer, now, 1n+ttl), peer, now),
+        bool_eq_refl(M.TtlSet.has(rej, mom_hash, now)),
+        ttl_add_has_now(quar, peer, now, ttl)
+      ),
+      spared(rej, quar, mom_hash, peer, now)
+    )
+  )
+
+def L.nobody_answers_for_a_relayed_momentum(f, rej, quar, mom_hash, peer, now, ttl, t):
+  +after = M.Guard.apply_add(M.Failure.poisons(f), rej, mom_hash, now, ttl)
+  (bool_and_intro(
+    L.bool_eq(M.TtlSet.has(quar, peer, t), M.TtlSet.has(quar, peer, t)),
+    L.bool_eq(M.TtlSet.has(after, mom_hash, t), M.TtlSet.has(after, mom_hash, t)),
+    bool_eq_refl(M.TtlSet.has(quar, peer, t)),
+    bool_eq_refl(M.TtlSet.has(after, mom_hash, t))
+  ), {==})
+
+def lt_max(+local: Nat, +a: Nat, +b: Nat) -> {Nat.is_lt(local, M.PeerHead.max(a, b)) == Bool.or(Nat.is_lt(local, a), Nat.is_lt(local, b)) : Bool}:
+  match local a b:
+    case 0n 0n 0n:
+      {==}
+    case 0n 0n 1n+_:
+      {==}
+    case 0n 1n+_ 0n:
+      {==}
+    case 0n 1n+_ 1n+_:
+      {==}
+    case 1n+_ 0n 0n:
+      {==}
+    case 1n+_ 0n 1n+_:
+      {==}
+    case 1n+l 1n+x 0n:
+      Equal.sym(Bool, Bool.or(Nat.is_lt(l, x), False{}), Nat.is_lt(l, x), bool_or_false_r(Nat.is_lt(l, x)))
+    case 1n+l 1n+x 1n+y:
+      lt_max(l, x, y)
+
+def lags_after(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat, +local: Nat) -> {L.bool_eq(M.PeerHead.lags(M.PeerHead.pass_on.go(higher, held, relayed, unimported, parent), local), Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent))) == True{} : Bool}:
+  match higher:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_lt(local, M.PeerHead.max(held, parent)), Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent)), lt_max(local, held, parent)) : {L.bool_eq(_, Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent))) == True{} : Bool}
+      bool_eq_refl(Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent)))
+    case False{}:
+      %Equal.sym(Bool, Nat.is_lt(local, M.PeerHead.max(held, parent)), Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent)), lt_max(local, held, parent)) : {L.bool_eq(_, Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent))) == True{} : Bool}
+      bool_eq_refl(Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent)))
+
+def goal_checked(+behind: Bool, +next: Bool, +held: Nat, +relayed: Nat, +local: Nat, e: {Nat.is_lt(local, held) == behind : Bool}) -> {L.bool_eq(Nat.is_lt(local, M.PeerHead.goal.go(behind, next, held, relayed)), Bool.or(behind, Bool.and(next, Nat.is_lt(local, relayed)))) == True{} : Bool}:
+  match behind next:
+    case True{} True{}:
+      %Equal.sym(Bool, Nat.is_lt(local, held), True{}, e) : {L.bool_eq(_, True{}) == True{} : Bool}
+      {==}
+    case True{} False{}:
+      %Equal.sym(Bool, Nat.is_lt(local, held), True{}, e) : {L.bool_eq(_, True{}) == True{} : Bool}
+      {==}
+    case False{} True{}:
+      bool_eq_refl(Nat.is_lt(local, relayed))
+    case False{} False{}:
+      %Equal.sym(Bool, Nat.is_lt(local, held), False{}, e) : {L.bool_eq(_, False{}) == True{} : Bool}
+      {==}
+
+def L.relayed_momentum_advertises_its_parent_only(p, parent, local):
+  match p:
+    case M.PeerHead{held, relayed, unimported}:
+      lags_after(Nat.is_lt(relayed, 1n+parent), held, relayed, unimported, parent, local)
+
+def goal_is_held(+behind: Bool, +held: Nat, +relayed: Nat) -> {held == M.PeerHead.goal.go(behind, False{}, held, relayed) : Nat}:
+  match behind:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def new_checked(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat, +local: Nat) -> {Bool.or(Bool.not(higher), L.bool_eq(L.has_goal(M.PeerHead.pass_on.go(higher, held, relayed, unimported, parent), local), Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent)))) == True{} : Bool}:
+  match higher:
+    case True{}:
+      %goal_is_held(Nat.is_lt(local, M.PeerHead.max(held, parent)), M.PeerHead.max(held, parent), 1n+parent) : {L.bool_eq(Nat.is_lt(local, _), Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent))) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_lt(local, M.PeerHead.max(held, parent)), Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent)), lt_max(local, held, parent)) : {L.bool_eq(_, Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent))) == True{} : Bool}
+      bool_eq_refl(Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent)))
+    case False{}:
+      {==}
+
+def left_out_checked(+same: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +local: Nat) -> {L.bool_eq(L.has_goal(M.PeerHead.leave_out.go(same, held, relayed, unimported), local), Bool.or(Nat.is_lt(local, held), Bool.and(Bool.and(Bool.or(unimported, same), Nat.is_eq(relayed, 1n+held)), Nat.is_lt(local, relayed)))) == True{} : Bool}:
+  match same unimported:
+    case True{} True{}:
+      goal_checked(Nat.is_lt(local, held), Nat.is_eq(relayed, 1n+held), held, relayed, local, {==})
+    case True{} False{}:
+      goal_checked(Nat.is_lt(local, held), Nat.is_eq(relayed, 1n+held), held, relayed, local, {==})
+    case False{} True{}:
+      goal_checked(Nat.is_lt(local, held), Nat.is_eq(relayed, 1n+held), held, relayed, local, {==})
+    case False{} False{}:
+      goal_checked(Nat.is_lt(local, held), False{}, held, relayed, local, {==})
+
+def L.relayed_momentum_is_sought_only_if_left_out(p, parent, height, local):
+  match p:
+    case M.PeerHead{held, relayed, unimported}:
+      bool_and_intro(
+        L.check_new(M.PeerHead{held, relayed, unimported}, parent, local),
+        L.check_left_out(M.PeerHead{held, relayed, unimported}, height, local),
+        new_checked(Nat.is_lt(relayed, 1n+parent), held, relayed, unimported, parent, local),
+        left_out_checked(Nat.is_eq(relayed, height), held, relayed, unimported, local)
+      )

@@ -70,7 +70,7 @@ async fn tracked_hashes_perform_no_store_lookups() {
     e.notify(announcer, &tracked).await;
     let queued = hashes(2_000, 4);
     for (i, h) in (0..).zip(&queued) {
-        e.f.enqueue(announcer, momentum(5, hash(3_000 + i), *h))
+        e.f.enqueue_requested(announcer, momentum(5, hash(3_000 + i), *h))
             .unwrap();
     }
     e.rec.take();
@@ -147,7 +147,7 @@ async fn store_lookup_does_not_block_the_fetcher() {
         let e = Arc::clone(&e);
         move || {
             assert_eq!(e.f.notify(&peer(2), &[hash(43)]), 1);
-            e.f.enqueue(&peer(2), e.child(hash(44))).unwrap();
+            e.f.enqueue_requested(&peer(2), e.child(hash(44))).unwrap();
             assert_eq!(e.f.queued_len(), 1);
             e.f.inner.prune_expired();
             done_tx.send(()).unwrap();
@@ -173,7 +173,7 @@ async fn state_is_checked_again_after_the_lookup() {
     e.on_lookup(move |_| {
         if !fired.swap(true, Ordering::SeqCst) {
             let f = f.upgrade().unwrap();
-            f.enqueue(&peer(2), Arc::clone(&dm)).unwrap();
+            f.enqueue_requested(&peer(2), Arc::clone(&dm)).unwrap();
             assert_eq!(f.notify(&peer(2), &[announced]), 1);
         }
     });
@@ -197,7 +197,7 @@ async fn unknown_hashes_are_requested_in_announced_order() {
     let announced = hash(3);
     e.notify(other, &[announced]).await;
     let queued = hash(4);
-    e.f.enqueue(other, e.child(queued)).unwrap();
+    e.f.enqueue_requested(other, e.child(queued)).unwrap();
     let u = hashes(11, 3);
     e.rec.take();
     e.take_lookups();
@@ -353,7 +353,8 @@ async fn matches_the_one_hash_at_a_time_model() {
             for h in keys {
                 let origin = model.announced[&h][0].clone();
                 parent += 1;
-                e.f.enqueue(&origin, momentum(2, hash(parent), h)).unwrap();
+                e.f.enqueue_requested(&origin, momentum(2, hash(parent), h))
+                    .unwrap();
                 model.forget(&h);
                 model.queued.insert(h);
                 enqueues += 1;
@@ -437,7 +438,7 @@ async fn joins_a_hash_announced_during_its_lookup() {
 async fn continues_past_a_hash_queued_during_its_lookup() {
     let e = concurrently_claimed(|f| {
         let dm = momentum(1, hash(0), hash(100));
-        f.enqueue(&peer(2), dm).unwrap();
+        f.enqueue_requested(&peer(2), dm).unwrap();
     })
     .await;
     assert_eq!(asked(&e, &peer(1)), [hash(101)]);
