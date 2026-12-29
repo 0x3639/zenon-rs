@@ -40,6 +40,22 @@ fn picked(sim: &Sim) -> Option<String> {
     peer.map(|peer| peer.id().to_string())
 }
 
+/// Whether the node was syncing each time that a peer was asked for hashes.
+type Asked = Arc<Mutex<Vec<bool>>>;
+
+/// Answers from `chain`, and notes whether `sim` is syncing by then.
+fn noting(sim: &Sim, chain: &[Detailed]) -> (HashReply, Asked) {
+    let asked = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L7));
+    let (serve, downloader) = (hashes_of(chain), Arc::clone(&sim.downloader));
+    let note = Arc::clone(&asked);
+    let hashes: HashReply = Box::new(move |from, count| {
+        let now = syncing(&downloader);
+        note.lock().push(now);
+        serve(from, count)
+    });
+    (hashes, asked)
+}
+
 fn syncing(downloader: &Downloader) -> bool {
     let state = downloader.sync_info().state;
     let ready = downloader.ready_to_produce();
@@ -111,18 +127,20 @@ async fn a_relayed_momentum_is_worth_a_session_only_at_the_known_head() {
 async fn importing_a_relayed_momentum_holds_production_back() {
     let clock = SteppedClock::new();
     let (options, importing, held) = held_import(&clock);
-    // Asked for the hash, the relay takes its time.
-    let (sim, relay) = probe(options, 50 * MS, hashes_of(&chain_of(5, 1)));
+    let chain = chain_of(5, 1);
+    let sim = Sim::with(&chain[..4], options);
+    let (hashes, asked) = noting(&sim, &chain);
+    let relay = SimPeer::new("relay", 4, hashes, blocks_of(&chain, usize::MAX));
+    relayed(&relay, &chain[4]);
+    sim.add(&relay);
     assert!(!syncing(&sim.downloader), "for a relayed momentum alone");
 
     let session = {
         let (downloader, relay) = (Arc::clone(&sim.downloader), Arc::clone(&relay));
         tokio::spawn(async move { downloader.synchronise_with(relay).await })
     };
-    wait_for("the request", || !relay.hash_requests().is_empty()).await;
-    assert!(sim.downloader.synchronising());
-    assert!(!syncing(&sim.downloader), "while asking");
     wait_for("the import", || importing.load(Ordering::SeqCst)).await;
+    assert_eq!(*asked.lock(), [false], "while asking");
     let SyncInfo {
         state,
         target_height,
@@ -135,8 +153,6 @@ async fn importing_a_relayed_momentum_holds_production_back() {
     assert!(!syncing(&sim.downloader), "after the import");
 }
 
-const MS: Duration = Duration::from_millis(1);
-
 /// Once the relay delivered the momentum it passed on, the node knows that it is on a losing fork,
 /// and stays syncing while it goes back for the rest of the other one
 /// (`TestStaysSyncingDuringReorgToRelayedMomentum`).
@@ -145,25 +161,34 @@ async fn stays_syncing_while_it_goes_back_for_a_fork() {
     let shared = chain_of(2, 0);
     let winner = grown(&shared, 3, 2);
     let sim = Sim::new(&grown(&shared, 2, 1));
-    let downloader = Arc::clone(&sim.downloader);
-    let states = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L7));
-    let hashes: HashReply = {
-        let (serve, states) = (hashes_of(&winner), Arc::clone(&states));
-        Box::new(move |from, count| {
-            let now = syncing(&downloader);
-            states.lock().push(now);
-            serve(from, count)
-        })
-    };
+    let (hashes, asked) = noting(&sim, &winner);
     let relay = SimPeer::new("relay", 4, hashes, blocks_of(&winner, usize::MAX));
     relayed(&relay, &winner[4]);
     sim.add(&relay);
     sim.sync(&relay).await.expect("session");
     sim.expect_height(&winner);
     sim.expect_untouched("relay", "reorg");
-    let states = states.lock().clone();
-    assert!(states.len() > 1, "never went back");
-    assert!(!states[0] && states[1..].iter().all(|s| *s), "{states:?}");
+    let asked = asked.lock().clone();
+    assert!(asked.len() > 1, "never went back");
+    assert!(!asked[0] && asked[1..].iter().all(|s| *s), "{asked:?}");
+}
+
+/// An origin that turns out to be a forger ends the session as one, although it just said that it
+/// does not hold what it relayed.
+#[tokio::test(start_paused = true)]
+async fn a_rejected_relay_does_not_end_the_session_quietly() {
+    let sim = Sim::new(&chain_of(4, 1));
+    let downloader = Arc::clone(&sim.downloader);
+    let hashes: HashReply = Box::new(move |_, _| {
+        let mut state = downloader.state.lock();
+        state.session.as_mut().expect("session").origin_rejected = true;
+        Some(Vec::new())
+    });
+    let relay = SimPeer::new("relay", 4, hashes, silent_blocks());
+    relayed(&relay, &chain_of(5, 1)[4]);
+    sim.add(&relay);
+    let err = sim.sync(&relay).await.expect_err("rejected");
+    assert!(err.is_sync_origin_rejected(), "{err}");
 }
 
 /// A peer that takes long to say that it does not hold the momentum it relayed is asked again only

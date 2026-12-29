@@ -112,6 +112,19 @@ pub trait TxPool: Send + Sync {
     fn notify_after_momentum(&self, _wake: Option<Arc<Notify>>) {}
 }
 
+/// What became of the only momentum of a batch. It was imported if the chain moved. A copy of one that
+/// the node has is not looked at: it can be altered, and must not be passed on as if it had been
+/// imported (`ErrBatchAlreadyCanonical`).
+pub(crate) fn imported_one((_, moved, err): (usize, bool, Option<Error>)) -> Result<(), Error> {
+    match err {
+        Some(err) => Err(err),
+        None if moved => Ok(()),
+        None => Err(Error::batch_inconclusive(Error::msg(
+            "every momentum is already canonical",
+        ))),
+    }
+}
+
 /// Momentum serving and insertion (`protocol.chainManager`).
 pub trait ChainManager: Send + Sync {
     fn has_block(&self, hash: Hash) -> bool;
@@ -157,8 +170,7 @@ pub trait ChainManager: Send + Sync {
         _detailed: &Arc<DetailedMomentum>,
         preverify: &dyn Fn() -> Vec<PreverifiedMomentum>,
     ) -> Result<(), Error> {
-        let (_, _, err) = self.insert_preverified_chain(&preverify());
-        err.map_or(Ok(()), Err)
+        imported_one(self.insert_preverified_chain(&preverify()))
     }
     /// Non-blocking Stage-3 MVCC snapshot prefetch hint warming `HotStateCache` before Stage 4.
     fn prefetch_hint(&self, _detailed: &DetailedMomentum) {}

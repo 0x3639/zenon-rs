@@ -100,9 +100,13 @@ struct StubConsensus {
     elects_user1: AtomicBool,
     /// It can't tell who is elected.
     down: AtomicBool,
+    /// Gives the next answer, whoever that is about.
+    next_answer: std::sync::Mutex<Option<NextAnswer>>,
     /// Holds up the next answer about somebody who is not elected.
     gate: std::sync::Mutex<Option<Gate>>,
 }
+
+type NextAnswer = Box<dyn FnOnce() -> Result<bool, ConsensusError> + Send>;
 
 /// Tells that the answer is held up, and waits until the other end is used or gone.
 struct Gate {
@@ -115,6 +119,10 @@ impl StubConsensus {
         let asked = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         if asked == self.panics_at.load(Ordering::SeqCst) {
             panic!("asked {asked} times");
+        }
+        let next = self.next_answer.lock().unwrap().take();
+        if let Some(next) = next {
+            return next();
         }
         if self.down.load(Ordering::SeqCst) {
             return Err(ConsensusError::NoMomentumStore);

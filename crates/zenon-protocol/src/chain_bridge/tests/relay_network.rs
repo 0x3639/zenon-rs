@@ -295,7 +295,7 @@ async fn a_relayed_momentum_that_was_refused_is_asked_for() {
     let relay = net.connect(1, &chain[..2]);
     let tip = &chain[1].momentum;
     let (reached, busy) = mpsc::channel();
-    let (_opens_when_gone, open) = mpsc::channel();
+    let (opens, open) = mpsc::channel();
     *net.f.consensus.gate.lock().unwrap() = Some(Gate { reached, open });
 
     relay.gossip(&of_another_producer(&net, tip, 0)).await;
@@ -306,6 +306,8 @@ async fn a_relayed_momentum_that_was_refused_is_asked_for() {
     relay.gossip(&chain[2]).await; // refused: one child per peer is queued already
     wait_passing("the valid child to import", || net.at(&chain[2])).await;
     net.expect_kept(&[&relay]);
+    opens.send(()).unwrap();
+    net.pm.stop().await;
 }
 
 /// The same when what the relay passed on was an altered copy.

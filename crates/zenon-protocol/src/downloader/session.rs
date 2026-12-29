@@ -287,7 +287,8 @@ impl Run {
     /// takes note of it.
     fn origin_not_ready(&self, now: Instant) -> bool {
         let mut state = self.downloader.state.lock();
-        if state.session.as_ref().is_none_or(|s| !s.origin_not_ready) {
+        let not_ready = |s: &Session| s.origin_not_ready && !s.origin_rejected;
+        if !state.session.as_ref().is_some_and(not_ready) {
             return false;
         }
         if let (Some(rec), Some(hash)) = (state.peers.get_mut(self.origin.id()), self.relayed) {

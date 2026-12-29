@@ -1,6 +1,8 @@
 //! What the import makes of momentums that are ahead of the clock, and of those a peer merely
 //! relayed. Port of the reorg part of go-zenon-v1 `internal/protocol/gossip_relay_test.go`.
 
+use zenon_chain::test_hooks::{ChainTestHooks, Moment};
+
 use super::*;
 
 /// The child of `parent` that `signer` makes `step` seconds later.
@@ -302,7 +304,7 @@ fn a_relayed_momentum_that_can_not_be_next_is_not_looked_at() {
     let sibling = child(&f.momentum_at(2), 11, &USER1);
     assert!(relay(&sibling).unwrap_err().is_batch_inconclusive());
     let known = Arc::new(DetailedMomentum::new(f.momentum_at(3), Vec::new()));
-    relay(&known).expect("already there");
+    assert!(is_already_there(&relay(&known).unwrap_err()));
 
     let mut refused = child(&f.momentum_at(3), 10, &USER1).momentum.clone();
     refused.data = vec![1];
@@ -322,23 +324,17 @@ fn a_relayed_momentum_is_checked_when_the_head_moves_to_its_parent() {
     let step = age(&f) + RELAYED_MAX_AHEAD_SECS;
     let far = child(&parent.momentum, step, &USER1);
 
-    let insert = f.chain.acquire_insert("the parent arrives");
-    let err = thread::scope(|scope| {
-        let relayed = scope.spawn(|| {
-            f.bridge
-                .insert_relayed(&far, &|| panic!("checked before its parent"))
-        });
-        // By then it waits for the insert lock. A slower one finds the parent by itself.
-        thread::sleep(StdDuration::from_millis(100));
-        let store = f.bridge.frontier_store().unwrap();
-        let batch = std::slice::from_ref(&parent);
-        let (_, err) = f
-            .bridge
-            .insert_chain_locked(&insert, batch, None, &store, false);
+    // The parent arrives right after the node has looked what its head is.
+    let hooks = ChainTestHooks::new();
+    f.chain.set_test_hooks(Arc::clone(&hooks));
+    let bridge = f.bridge.clone();
+    hooks.interrupt_frontier_store(Moment::After, move || {
+        let (_, err) = bridge.insert_chain(std::slice::from_ref(&parent));
         assert!(err.is_none(), "{err:?}");
-        drop(insert);
-        relayed.join().unwrap().unwrap_err()
     });
+    let body = || panic!("checked before its parent");
+    let err = f.bridge.insert_relayed(&far, &body).unwrap_err();
+    assert_eq!(f.bridge.current_block().unwrap().height, 2);
     // Only the check for relayed momentums rejects it outright.
     let verdict = Some(&VerifierError::MTimestampInTheFuture);
     assert_eq!(err.verifier_error(), verdict);
@@ -364,7 +360,61 @@ fn the_head_may_move_while_a_relayed_momentum_is_checked() {
             Vec::new()
         })
     };
-    relayed(false).expect("it is there already");
+    let err = relayed(false).unwrap_err();
+    assert!(is_already_there(&err), "{err}");
     let err = relayed(true).unwrap_err();
     assert!(err.is_batch_inconclusive(), "{err}");
+    assert!(!is_already_there(&err), "{err}");
+}
+
+/// The head may leave the parent of a relayed momentum just before the producer is looked up, which
+/// fails without the parent. Whether the momentum fits is for the import to say then (`mustCheck`).
+#[test]
+fn the_parent_of_a_relayed_momentum_may_go_while_it_is_checked() {
+    let f = node();
+    let genesis = f.momentum_at(1);
+    f.insert_momentums_to(2, 10);
+    let relayed = child(&f.momentum_at(2), 10, &USER1);
+    let first = child(&genesis, 11, &USER1);
+    let winner = vec![Arc::clone(&first), child(&first.momentum, 10, &USER1)];
+    let bridge = f.bridge.clone();
+    let lookup = move || {
+        let (_, err) = bridge.insert_chain(&winner);
+        assert!(err.is_none(), "{err:?}");
+        Err(ConsensusError::NoMomentumStore)
+    };
+    *f.consensus.next_answer.lock().unwrap() = Some(Box::new(lookup));
+    let body = || panic!("looked at the account-blocks");
+    let err = f.bridge.insert_relayed(&relayed, &body).unwrap_err();
+    assert!(err.is_batch_misplaced(), "{err}");
+
+    // With the parent still there, the failed lookup is what is wrong.
+    let relayed = child(&f.momentum_at(3), 10, &USER1);
+    let lookup = || Err(ConsensusError::NoMomentumStore);
+    *f.consensus.next_answer.lock().unwrap() = Some(Box::new(lookup));
+    let err = f.bridge.insert_relayed(&relayed, &body).unwrap_err();
+    let lookup = ConsensusError::NoMomentumStore.to_string();
+    assert!(err.to_string().contains(&lookup), "{err}");
+}
+
+fn is_already_there(err: &ProtocolError) -> bool {
+    err.is_batch_inconclusive() && err.to_string().contains("already canonical")
+}
+
+/// The node may come by a momentum on another way while a copy of it waits. The copy is not looked at
+/// then. It can be altered, so it does not count as imported, or it would be passed on.
+#[test]
+fn a_copy_of_a_momentum_that_is_there_is_not_imported() {
+    let f = node();
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let original = child(&f.momentum_at(1), 10, &USER1);
+    assert!(pm.import_gossiped(&original, false).is_ok());
+    let mut altered = (*original).clone();
+    altered.momentum.signature[0] ^= 1;
+    for copy in [original, Arc::new(altered)] {
+        for requested in [false, true] {
+            let err = pm.import_gossiped(&copy, requested).unwrap_err();
+            assert!(is_already_there(&err) && !err.quarantines_peer(), "{err}");
+        }
+    }
 }

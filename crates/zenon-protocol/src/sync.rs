@@ -23,6 +23,7 @@ mod integrated {
     use crate::downloader::{ImportFailure, ImportOutcome};
     use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
+    use crate::interfaces::imported_one;
 
     use super::{IDLE_DRAIN_CYCLE, SYNC_POLL};
 
@@ -148,8 +149,7 @@ mod integrated {
             if !requested {
                 return self.chainman.insert_relayed(detailed, &preverify);
             }
-            let (_, _, err) = self.chainman.insert_preverified_chain(&preverify());
-            err.map_or(Ok(()), Err)
+            imported_one(self.chainman.insert_preverified_chain(&preverify()))
         }
     }
 }

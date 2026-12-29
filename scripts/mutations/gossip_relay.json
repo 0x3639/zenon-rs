@@ -74,8 +74,8 @@
   {
     "name": "relay_body_is_checked_first",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "        let checked = self.check_relayed(&self.frontier_store()?, detailed)?;\n        let preverified = checked.then(preverify);",
-    "replace": "        let ready = preverify();\n        let checked = self.check_relayed(&self.frontier_store()?, detailed)?;\n        let preverified = checked.then_some(ready);",
+    "find": "        let checked = match self.check_relayed(&self.frontier_store()?, detailed) {",
+    "replace": "        let ready = preverify();\n        let preverify = || ready.clone();\n        let checked = match self.check_relayed(&self.frontier_store()?, detailed) {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::relayed_momentum::a_relayed_momentum_is_checked_before_its_body"
@@ -421,5 +421,50 @@
     "package": "zenon-protocol",
     "lib": true,
     "test": "fetcher::relay_tests::gossiped_momentums_are_capped_per_peer"
+  },
+  {
+    "name": "relay_copy_of_a_known_one_is_imported",
+    "file": "crates/zenon-protocol/src/interfaces.rs",
+    "find": "        None if moved => Ok(()),",
+    "replace": "        None if moved || !moved => Ok(()),",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::relayed_momentum::a_copy_of_a_momentum_that_is_there_is_not_imported"
+  },
+  {
+    "name": "relay_requested_copy_of_a_known_one_is_imported",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "            imported_one(self.chainman.insert_preverified_chain(&preverify()))",
+    "replace": "            let (index, _, err) = self.chainman.insert_preverified_chain(&preverify());\n            imported_one((index, true, err))",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::relayed_momentum::a_copy_of_a_momentum_that_is_there_is_not_imported"
+  },
+  {
+    "name": "relay_lookup_without_the_parent_decides",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "!err.quarantines_peer() && !self.extends_frontier(detailed)? =>",
+    "replace": "!err.quarantines_peer() && detailed.momentum.height == 0 =>",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::relayed_momentum::the_parent_of_a_relayed_momentum_may_go_while_it_is_checked"
+  },
+  {
+    "name": "relay_failed_lookup_is_passed_over",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "!err.quarantines_peer() && !self.extends_frontier(detailed)? =>",
+    "replace": "!err.quarantines_peer() =>",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::relayed_momentum::the_parent_of_a_relayed_momentum_may_go_while_it_is_checked"
+  },
+  {
+    "name": "relay_forger_ends_the_session_quietly",
+    "file": "crates/zenon-protocol/src/downloader/session.rs",
+    "find": "s.origin_not_ready && !s.origin_rejected;",
+    "replace": "s.origin_not_ready;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "downloader::tests::relay_test::a_rejected_relay_does_not_end_the_session_quietly"
   }
 ]

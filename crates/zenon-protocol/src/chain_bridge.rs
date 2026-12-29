@@ -44,7 +44,7 @@ use crate::blocks_reply::read_served_momentum;
 use crate::clock::{tokio_now, FatalHandler, NowFn};
 use crate::downloader::MAX_HASH_FETCH;
 use crate::error::ProtocolError;
-use crate::interfaces::{ChainManager, GossipAdmission, InsertChainResult, TxPool};
+use crate::interfaces::{imported_one, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
 use crate::rebroadcast::{DueBlocks, Rebroadcaster};
 use crate::sidechain_rejection::{
@@ -400,10 +400,18 @@ impl ChainBridgeImpl {
         if let Some((_, refused)) = self.first_remembered(batch) {
             return Err(refused);
         }
-        let checked = self.check_relayed(&self.frontier_store()?, detailed)?;
+        let checked = match self.check_relayed(&self.frontier_store()?, detailed) {
+            // The parent may be gone, which leaves nothing to look the producer up by.
+            Err(err) if !err.quarantines_peer() && !self.extends_frontier(detailed)? => false,
+            checked => checked?,
+        };
         let preverified = checked.then(preverify);
-        let (_, _, err) = self.insert_chain_inner(batch, preverified.as_deref(), false, !checked);
-        err.map_or(Ok(()), Err)
+        imported_one(self.insert_chain_inner(batch, preverified.as_deref(), true, !checked))
+    }
+
+    fn extends_frontier(&self, detailed: &DetailedMomentum) -> Result<bool, ProtocolError> {
+        let frontier = self.frontier_store()?.get_frontier_identifier()?;
+        Ok(detailed.momentum.previous() == frontier)
     }
 
     /// Checks a momentum that a peer merely relayed, if it extends the frontier of `store`, and
