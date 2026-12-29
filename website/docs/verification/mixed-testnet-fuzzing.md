@@ -6,7 +6,7 @@ sidebar_position: 3
 
 # Go and Rust Nodes in One Network
 
-Three pillars of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) and three of `zenon-rs` make one chain in a network of their own, and a suite tries to make them disagree: `crates/zenon-node/examples/mixed_testnet_fuzzer/`. Everything about it is in `docs/MIXED_TESTNET_FUZZING.md`.
+Three pillars of [`go-zenon-v1`](https://github.com/zenon-network/go-zenon-v1) and three of `zenon-rs` make one chain in a network of their own, and a suite tries to make them disagree: `crates/zenon-node/examples/mixed_testnet_fuzzer/`. Everything about it is in `docs/MIXED_TESTNET_FUZZING.md`.
 
 ## What It Compares
 
@@ -26,7 +26,7 @@ Three pillars of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) and thre
 | **3** | All twelve contracts, good calls and refused ones |
 | **4** | Blocks that break a rule, broken contract calls, broken RPC requests |
 | **5** | Two spends of the same height at once, a burst of large blocks |
-| **6** | A hostile peer: 171 attacks on a node of each kind |
+| **6** | A hostile peer: 187 attacks on a node of each kind |
 | **7** | `SIGKILL`, a halt of all nodes, only two nodes left, `znnd rollback` |
 | **8** | A Go fork against a Rust fork, both with contract receives; each side has to give way once |
 | **9** | The same chain three times, over the first `Update()` with rewards |
@@ -36,8 +36,8 @@ Three pillars of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) and thre
 ## Running It
 
 ```bash
-git clone https://github.com/0x3639/go-zenon-v1.git /tmp/go-zenon-v1
-(cd /tmp/go-zenon-v1 && git checkout 5bc3368fc87ada94394dfddb98320757bac3db65)
+git clone https://github.com/zenon-network/go-zenon-v1.git /tmp/go-zenon-v1
+git -C /tmp/go-zenon-v1 fetch origin pull/239/head
 tools/go-v1-mixed-testnet/build.sh /tmp/go-zenon-v1 /tmp/v1
 
 ZENON_GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p zenon-app --bin znnd
@@ -53,16 +53,16 @@ A run takes about 80 minutes. It uses only `127.0.0.1`, a genesis of its own and
 
 ## Results
 
-Against `go-zenon-v1` `5bc3368` on 2026-12-28, all eleven phases, **no finding**:
+Against `go-zenon-v1` `0839de28` (`dev` with pull request #239) on 2026-12-29, all eleven phases, **no finding**:
 
-- 107,597 questions were asked in 20 comparisons, and none was answered differently;
-- the whole state was compared 13 times, up to 9,756 entries, and was always equal;
-- all 171 attacks of the hostile peer went as `go-zenon-v1` does it;
-- `rs1` undid 12 momentums while it ran, and then `go1` 20, and all six had the same chain again;
+- 107,651 questions were asked in 20 comparisons, and none was answered differently;
+- the whole state was compared 13 times, up to 6,438 entries, and was always equal;
+- all 187 attacks of the hostile peer went as `go-zenon-v1` does it;
+- `rs1` undid 18 momentums while it ran, and then `go1` 18, and all six had the same chain again;
 - Go, Rust and mixed pillars made the same chain;
-- while the net was whole, no pillar lost a slot: Go made 121, Rust 122.
+- while the net was whole, no pillar lost a slot: Go made 145, Rust 134.
 
-Five seeds with earlier, less strict versions of the suite had no finding either.
+Six seeds with earlier versions of the suite, against `5bc3368`, had no finding either.
 
 The suite found two differences, which are fixed.
 

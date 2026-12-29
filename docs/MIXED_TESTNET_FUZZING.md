@@ -165,9 +165,24 @@ The suite started as a test of the port of `go-zenon`. All 249 pull requests of 
 
 ## 7. Results
 
+### `go-zenon-v1` `0839de28` (`dev` with pull request #239), 2026-12-29
+
+The whole suite as it is described here, seed `2390`, `zenon-rs` `2673ed99`, 87 minutes on one Mac (arm64): all eleven phases, **no finding**.
+
+- 107,651 questions in 20 comparisons: none answered differently, and none put again.
+- 13 comparisons of the whole state, the largest with 6,438 entries: all equal.
+- 241 texts on 11 WebSocket streams of six nodes: no stream differs.
+- 187 attacks of a hostile peer: both nodes do what `go-zenon-v1` does, and for the same reason. Only for the momentum with a block and two faults `zenon-rs` names the other one ([section 5](#5-what-may-differ)).
+- 27 of 27 blocks that break a rule are refused with the same text. Of 240 broken contract calls both kinds refuse 224 and accept 16. 15 of 15 races between two spends end with one winner on all six nodes.
+- `rs1` undid 18 momentums while it ran, and then `go1` 18.
+- Six Go, six Rust and three and three pillars make the same chain from height 292 to 314, with the first five `Update()` calls at 301.
+- Each kind takes the whole chain from only the other kind, over legacy devp2p, over libp2p, and after a rollback by 120.
+- Slots of the whole net: Go made 145 and lost none, Rust made 134 and lost none.
+- All six halt at height 356 with exit code 2, before the unknown spork at 357, also when they are started again.
+
 ### `go-zenon-v1` `5bc3368`, 2026-12-28
 
-The whole suite as it is described here, seed `4242`, `zenon-rs` `86563617`, 82 minutes on one Mac (arm64): all eleven phases, **no finding**.
+The whole suite before pull request #239, with 171 attacks, seed `4242`, `zenon-rs` `86563617`, 82 minutes on one Mac (arm64): all eleven phases, **no finding**.
 
 - 107,597 questions in 20 comparisons: none answered differently, and none put again.
 - 13 comparisons of the whole state, the largest with 9,756 entries: all equal.
