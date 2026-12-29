@@ -173,16 +173,21 @@ async fn stays_syncing_while_it_goes_back_for_a_fork() {
     assert!(!asked[0] && asked[1..].iter().all(|s| *s), "{asked:?}");
 }
 
-/// An origin that turns out to be a forger ends the session as one, although it just said that it
-/// does not hold what it relayed.
+/// An origin that turns out to be a forger ends the session as one, although it said that it does not
+/// hold what it relayed before the session looks at either.
 #[tokio::test(start_paused = true)]
 async fn a_rejected_relay_does_not_end_the_session_quietly() {
     let sim = Sim::new(&chain_of(4, 1));
     let downloader = Arc::clone(&sim.downloader);
     let hashes: HashReply = Box::new(move |_, _| {
-        let mut state = downloader.state.lock();
-        state.session.as_mut().expect("session").origin_rejected = true;
-        Some(Vec::new())
+        let downloader = Arc::clone(&downloader);
+        // Both once the request is out, in one go.
+        tokio::spawn(async move {
+            downloader.deliver_hashes("relay", &[]);
+            let mut state = downloader.state.lock();
+            state.session.as_mut().expect("session").origin_rejected = true;
+        });
+        None
     });
     let relay = SimPeer::new("relay", 4, hashes, silent_blocks());
     relayed(&relay, &chain_of(5, 1)[4]);
