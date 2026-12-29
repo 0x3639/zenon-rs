@@ -11,8 +11,8 @@
   {
     "name": "n32_cap_end_to_end",
     "file": "crates/zenon-store/src/write_once.rs",
-    "find": "        if merged_span.is_none() && groups.len() > WRITE_ONCE_MAX_RUNS {",
-    "replace": "        if false {",
+    "find": "            if base.runs.len() + new - taken <= WRITE_ONCE_MAX_RUNS\n",
+    "replace": "            if base.runs.len() + new >= taken\n",
     "package": "zenon-store",
     "lib": true,
     "test": "write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end"
@@ -20,8 +20,8 @@
   {
     "name": "prefixed_kv_skips_prefix_strip",
     "file": "crates/zenon-common/src/storage.rs",
-    "find": "            let stripped = k\n                .strip_prefix(pfx)\n                .ok_or_else(|| {\n                    KvError::Corrupt(\"prefixed iterator yielded key outside prefix scope\".into())\n                })?\n                .to_vec();\n            Ok((stripped, v))",
-    "replace": "            let _ = pfx;\n            Ok((k, v))",
+    "find": "        Ok((stripped.to_vec(), value))\n",
+    "replace": "        let _ = stripped;\n        Ok((key, value))\n",
     "package": "zenon-common",
     "lib": true,
     "test": "storage::tests::prefixed_kv_isolation_and_bidirectional_iter"
@@ -88,5 +88,77 @@
     "package": "zenon-pow",
     "test_target": "bend_plasma_dp",
     "test": "bend_law_pow_target_legacy_inverts_at_half"
+  },
+  {
+    "name": "pow_price_texts_are_those_of_the_old_node",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "BlockPriceSame => \"block has the same price\",",
+    "replace": "BlockPriceSame => \"block price is the same for current block\",",
+    "package": "zenon-pow",
+    "test_target": "oracle_price_errors",
+    "test": "price_errors_have_the_texts_of_go_zenon_v1"
+  },
+  {
+    "name": "kv_range_read_forgets_that_writes_hide_entries",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "let enough = wanted.saturating_add(over.len());",
+    "replace": "let enough = wanted;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prop_read_range_returns_the_first_entries_of_a_range"
+  },
+  {
+    "name": "kv_range_read_shows_what_later_writes_delete",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "next.as_deref().unwrap_or(end), enough",
+    "replace": "end, enough",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prop_read_range_returns_the_first_entries_of_a_range"
+  },
+  {
+    "name": "kv_range_read_takes_all_entries_below_the_writes",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "let enough = wanted.saturating_add(over.len());",
+    "replace": "let enough = usize::MAX;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::a_range_read_over_writes_takes_few_from_both"
+  },
+  {
+    "name": "kv_range_read_takes_all_writes",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "writes(&start, end, wanted)",
+    "replace": "writes(&start, end, usize::MAX)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::a_range_read_over_writes_takes_few_from_both"
+  },
+  {
+    "name": "kv_range_read_from_behind_its_end",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "let some = end.is_empty() || start < end;",
+    "replace": "let some = true;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prop_read_range_returns_the_first_entries_of_a_range"
+  },
+  {
+    "name": "kv_range_read_leaves_the_prefix",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "prefix_end(&self.prefix).unwrap_or_default()",
+    "replace": "Vec::new()",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prop_read_range_returns_the_first_entries_of_a_range"
+  },
+  {
+    "name": "kv_range_read_starts_with_the_prefix",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "matches!(entry, Ok((key, _)) if key.as_slice() < start)",
+    "replace": "matches!(entry, Ok((key, _)) if key.len() < start.len())",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prop_read_range_returns_the_first_entries_of_a_range"
   }
 ]

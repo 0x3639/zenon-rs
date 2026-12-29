@@ -1,36 +1,41 @@
 //! JSON-RPC wire types for the `"ledger"` namespace (`rpc/api/ledger_types.go`).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zenon_abi::abi::GoString;
 use zenon_abi::definition::TokenInfo;
 use zenon_chain::momentum::MomentumStore;
-use zenon_chain::{Chain, ChainError, Genesis as _};
+use zenon_chain::ChainError;
 use zenon_common::bytes::string_to_wire_int;
 use zenon_common::math::WireInt;
 use zenon_common::storage::KvRead;
-use zenon_common::types::{AccountHeader, Address, Hash, ZenonTokenStandard};
+use zenon_common::types::{AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard};
 use zenon_nom::{
     is_send_block, AccountBlock as NomAccountBlock, AccountBlockMarshal as NomAccountBlockMarshal,
-    DetailedMomentum as NomDetailedMomentum, Momentum as NomMomentum, BLOCK_TYPE_CONTRACT_SEND,
+    DetailedMomentum as NomDetailedMomentum, Momentum as NomMomentum,
+    MomentumHeader as NomMomentumHeader, NullDataAccountBlock, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_GENESIS_RECEIVE, MAX_AMOUNT_DIGITS,
 };
 
 use crate::rpc::api::errors::err_detailed_momentum_too_large;
-use crate::rpc::server::RpcCallError;
+use crate::rpc::api::oversized::OversizedMomentums;
+use crate::rpc::api::utils::newest_page;
+use crate::rpc::server::{GoLenCounter, RpcCallError, RpcContext};
+
+/// How deep the paired blocks of an answer may be nested. A node nests one.
+pub(crate) const MAX_PAIRED_DEPTH: usize = 16;
 
 /// Momentum-store reads behind the ledger RPC wire conversions (implemented by every
 /// [`MomentumStore`]; unit tests decorate it to observe which reads a call performs).
 pub trait LedgerReads {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError>;
     fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError>;
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError>;
-    fn get_momentums_by_height(
+    fn get_momentum_header_by_height(
         &self,
         height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError>;
+    ) -> Result<Option<NomMomentumHeader>, ChainError>;
     fn get_account_block(
         &self,
         header: AccountHeader,
@@ -49,19 +54,20 @@ pub trait LedgerReads {
 }
 
 impl<S: KvRead> LedgerReads for MomentumStore<S> {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        MomentumStore::get_frontier_identifier(self)
+    }
+    fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<NomMomentumHeader>, ChainError> {
+        MomentumStore::get_momentum_header_by_height(self, height)
+    }
     fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
         MomentumStore::get_frontier_momentum(self)
     }
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
         MomentumStore::get_momentum_by_height(self, height)
-    }
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        MomentumStore::get_momentums_by_height(self, height, higher, count)
     }
     fn get_account_block(
         &self,
@@ -138,9 +144,9 @@ pub struct AccountBlockConfirmationDetail {
 /// Wire form of a token (`TokenMarshal` renders `totalSupply` and `maxSupply` as base-10 strings).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
-    pub token_name: String,
-    pub token_symbol: String,
-    pub token_domain: String,
+    pub token_name: GoString,
+    pub token_symbol: GoString,
+    pub token_domain: GoString,
     pub total_supply: WireInt,
     pub decimals: u8,
     pub owner: Address,
@@ -155,11 +161,11 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenMarshal {
     #[serde(rename = "name", default)]
-    pub token_name: String,
+    pub token_name: GoString,
     #[serde(rename = "symbol", default)]
-    pub token_symbol: String,
+    pub token_symbol: GoString,
     #[serde(rename = "domain", default)]
-    pub token_domain: String,
+    pub token_domain: GoString,
     #[serde(rename = "totalSupply", default)]
     pub total_supply: String,
     #[serde(default)]
@@ -275,9 +281,9 @@ pub struct AccountBlockMarshal {
 impl Serialize for AccountBlockMarshal {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
-        struct Wire<'a> {
+        struct Wire<'a, B: Serialize> {
             #[serde(flatten)]
-            block: &'a NomAccountBlockMarshal,
+            block: B,
             #[serde(rename = "token")]
             token_info: &'a Option<TokenMarshal>,
             #[serde(rename = "confirmationDetail")]
@@ -285,20 +291,24 @@ impl Serialize for AccountBlockMarshal {
             #[serde(rename = "pairedAccountBlock")]
             paired_account_block: &'a Option<Box<AccountBlockMarshal>>,
         }
-        let wire = Wire {
-            block: &self.block,
-            token_info: &self.token_info,
-            confirmation_detail: &self.confirmation_detail,
-            paired_account_block: &self.paired_account_block,
-        };
-        if !self.data_is_null || !self.block.data.is_empty() {
-            return wire.serialize(serializer);
+        fn write<S: Serializer>(
+            ab: &AccountBlockMarshal,
+            block: impl Serialize,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            Wire {
+                block,
+                token_info: &ab.token_info,
+                confirmation_detail: &ab.confirmation_detail,
+                paired_account_block: &ab.paired_account_block,
+            }
+            .serialize(serializer)
         }
-        let mut val = serde_json::to_value(&wire).map_err(serde::ser::Error::custom)?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("data".to_owned(), serde_json::Value::Null);
+        if self.data_is_null {
+            write(self, NullDataAccountBlock(&self.block), serializer)
+        } else {
+            write(self, &self.block, serializer)
         }
-        val.serialize(serializer)
     }
 }
 
@@ -324,8 +334,8 @@ impl AccountBlock {
         self.block.compute_hash()
     }
 
-    /// Iterative, stack-safe JSON decoder matching Go's `AccountBlock.UnmarshalJSON`
-    /// (O(N) time and O(1) Rust call stack across arbitrary descendant/paired depths).
+    /// Iterative, stack-safe JSON decoder for what a node answers. Each paired block reads all that
+    /// is nested in it once more, so [`MAX_PAIRED_DEPTH`] keeps the time linear.
     pub fn unmarshal_json(data: &[u8]) -> Result<Self, String> {
         let mut chain_frames: Vec<(
             NomAccountBlock,
@@ -415,6 +425,11 @@ impl AccountBlock {
                 Some(next_raw) if trim_json_ws(next_raw) != b"null" => {
                     current = next_raw;
                     depth += 1;
+                    if depth > MAX_PAIRED_DEPTH {
+                        return Err(format!(
+                            "paired block at depth {depth}: too many paired blocks"
+                        ));
+                    }
                 }
                 _ => break,
             }
@@ -639,8 +654,21 @@ pub struct AccountInfo {
     pub address: Address,
     #[serde(rename = "accountHeight")]
     pub account_height: u64,
-    #[serde(rename = "balanceInfoMap")]
+    #[serde(rename = "balanceInfoMap", serialize_with = "ordered_by_token_text")]
     pub balance_info_map: BTreeMap<ZenonTokenStandard, BalanceInfo>,
+}
+
+/// Go orders the keys of an encoded map by their text; a token standard's bech32 text
+/// does not sort like its bytes.
+fn ordered_by_token_text<S: Serializer>(
+    map: &BTreeMap<ZenonTokenStandard, BalanceInfo>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let by_text: BTreeMap<String, &BalanceInfo> = map
+        .iter()
+        .map(|(zts, info)| (zts.to_string(), info))
+        .collect();
+    by_text.serialize(serializer)
 }
 
 /// One entry of `AccountInfo.balanceInfoMap`.
@@ -769,9 +797,9 @@ fn is_false(b: &bool) -> bool {
 /// Converts an embedded-contract [`TokenInfo`] to the RPC wire [`Token`].
 pub fn ledger_token_info_to_rpc(token_info: &TokenInfo) -> Token {
     Token {
-        token_name: token_info.token_name.to_string_lossy().into_owned(),
-        token_symbol: token_info.token_symbol.to_string_lossy().into_owned(),
-        token_domain: token_info.token_domain.to_string_lossy().into_owned(),
+        token_name: token_info.token_name.clone(),
+        token_symbol: token_info.token_symbol.clone(),
+        token_domain: token_info.token_domain.clone(),
         total_supply: WireInt::from_i512(token_info.total_supply),
         decimals: token_info.decimals,
         owner: token_info.owner,
@@ -793,264 +821,321 @@ pub fn ledger_momentum_to_rpc(m: NomMomentum) -> Momentum {
     Momentum { inner: m, producer }
 }
 
-pub fn ledger_momentums_to_rpc(list: Vec<NomMomentum>) -> Vec<Momentum> {
-    list.into_iter().map(ledger_momentum_to_rpc).collect()
+/// Enriches the account blocks of one RPC call with their token, confirmation and paired block
+/// (go-zenon-v1 `accountBlockFormatCache`).
+///
+/// Tokens and confirming momentums are looked up once per call, and a momentum is read without
+/// its content: blocks of one page mostly share both, and one momentum may list thousands of
+/// blocks. As in go-zenon-v1, a lookup that fails leaves the member `null`.
+pub struct BlockFormatter<'a> {
+    store: &'a dyn LedgerReads,
+    frontier_height: u64,
+    tokens: HashMap<ZenonTokenStandard, Option<Token>>,
+    confirmations: HashMap<u64, Option<AccountBlockConfirmationDetail>>,
 }
 
-fn prefetch_token(store: &dyn LedgerReads, block: &mut AccountBlock) -> Result<(), RpcCallError> {
-    if block.block.token_standard != ZenonTokenStandard::ZERO {
-        let tok = store
-            .get_token_info_by_ts(block.block.token_standard)
-            .map_err(RpcCallError::from_display)?;
-        block.token_info = Some(ledger_token_info_to_rpc(&tok));
-    }
-    Ok(())
-}
-
-fn add_confirmation_info(
-    store: &dyn LedgerReads,
-    block: &mut AccountBlock,
-) -> Result<(), RpcCallError> {
-    let frontier = store
-        .get_frontier_momentum()
-        .map_err(RpcCallError::from_display)?;
-    let confirmation_height = store
-        .get_block_confirmation_height(block.block.hash)
-        .map_err(RpcCallError::from_display)?;
-    let confirmed_block = if confirmation_height > 0 {
-        store
-            .get_momentum_by_height(confirmation_height)
-            .map_err(RpcCallError::from_display)?
-    } else {
-        None
-    };
-    if let (Some(confirmed), Some(frontier)) = (confirmed_block, frontier) {
-        if confirmed.height <= frontier.height {
-            block.confirmation_detail = Some(AccountBlockConfirmationDetail {
-                num_confirmations: frontier.height - confirmed.height + 1,
-                momentum_height: confirmed.height,
-                momentum_hash: confirmed.hash,
-                momentum_timestamp: confirmed.timestamp_unix as i64,
-            });
+impl<'a> BlockFormatter<'a> {
+    #[must_use]
+    pub fn new(store: &'a dyn LedgerReads) -> Self {
+        Self {
+            store,
+            frontier_height: store.get_frontier_identifier().map_or(0, |id| id.height),
+            tokens: HashMap::new(),
+            confirmations: HashMap::new(),
         }
     }
-    Ok(())
-}
 
-fn prefetch_paired(
-    chain: &Arc<Chain>,
-    store: &dyn LedgerReads,
-    block: &mut AccountBlock,
-) -> Result<(), RpcCallError> {
-    if block.block.block_type == BLOCK_TYPE_GENESIS_RECEIVE {
-        let genesis = chain.get_genesis_momentum();
-        let frontier = store.get_frontier_momentum().ok().flatten();
-        let num_conf = frontier
-            .as_ref()
-            .map(|f| f.height.saturating_sub(genesis.height) + 1)
-            .unwrap_or(1);
-        let synthetic = NomAccountBlock {
-            block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: WireInt::ZERO,
-            ..Default::default()
-        };
-        block.paired_account_block = Some(Box::new(AccountBlock {
-            block: synthetic,
-            token_info: None,
-            confirmation_detail: Some(AccountBlockConfirmationDetail {
-                num_confirmations: num_conf,
-                momentum_height: genesis.height,
-                momentum_hash: genesis.hash,
-                momentum_timestamp: genesis.timestamp_unix as i64,
-            }),
-            paired_account_block: None,
-            data_is_null: true,
-        }));
-        return Ok(());
+    fn token(&mut self, zts: ZenonTokenStandard) -> Option<Token> {
+        if zts == ZenonTokenStandard::ZERO {
+            return None;
+        }
+        let store = self.store;
+        self.tokens
+            .entry(zts)
+            .or_insert_with(|| {
+                let info = store.get_token_info_by_ts(zts).ok()?;
+                Some(ledger_token_info_to_rpc(&info))
+            })
+            .clone()
     }
 
-    let paired = if is_send_block(block.block.block_type) {
-        store
-            .get_block_which_receives(block.block.hash)
-            .map_err(RpcCallError::from_display)?
-    } else {
-        store
-            .get_account_block_by_hash(block.block.from_block_hash)
-            .map_err(RpcCallError::from_display)?
-    };
+    /// Confirmation detail of the blocks confirmed by the momentum `header` identifies.
+    fn confirmation_by(
+        &mut self,
+        header: &NomMomentumHeader,
+    ) -> Option<AccountBlockConfirmationDetail> {
+        if header.height == 0 {
+            return None;
+        }
+        let frontier_height = self.frontier_height;
+        self.confirmations
+            .entry(header.height)
+            .or_insert_with(|| {
+                Some(AccountBlockConfirmationDetail {
+                    num_confirmations: frontier_height.saturating_sub(header.height) + 1,
+                    momentum_height: header.height,
+                    momentum_hash: header.hash,
+                    momentum_timestamp: header.timestamp_unix as i64,
+                })
+            })
+            .clone()
+    }
 
-    if let Some(paired_nom) = paired {
-        let mut paired_rpc = AccountBlock {
-            block: paired_nom.copy(),
-            token_info: None,
-            confirmation_detail: None,
+    fn confirmation_at(&mut self, height: u64) -> Option<AccountBlockConfirmationDetail> {
+        if height == 0 {
+            return None;
+        }
+        if let Some(known) = self.confirmations.get(&height) {
+            return known.clone();
+        }
+        match self.store.get_momentum_header_by_height(height) {
+            Ok(Some(header)) => self.confirmation_by(&header),
+            _ => {
+                self.confirmations.insert(height, None);
+                None
+            }
+        }
+    }
+
+    /// Stands in for the send block a genesis receive block does not have.
+    fn genesis_paired_block(&mut self) -> AccountBlock {
+        AccountBlock {
+            block: NomAccountBlock {
+                block_type: BLOCK_TYPE_CONTRACT_SEND,
+                amount: WireInt::ZERO,
+                ..Default::default()
+            },
+            confirmation_detail: self.confirmation_at(1),
+            data_is_null: true,
+            ..Default::default()
+        }
+    }
+
+    fn paired_block(&mut self, block: &NomAccountBlock) -> Option<AccountBlock> {
+        if block.block_type == BLOCK_TYPE_GENESIS_RECEIVE {
+            return Some(self.genesis_paired_block());
+        }
+        let paired = if block.from_block_hash != Hash::ZERO {
+            self.store.get_account_block_by_hash(block.from_block_hash)
+        } else if is_send_block(block.block_type) {
+            self.store.get_block_which_receives(block.hash)
+        } else {
+            return None;
+        };
+        Some(self.enrich(&paired.ok()??, None))
+    }
+
+    /// Wire form of `block` alone, without its paired block. A `confirmation` that the caller
+    /// already knows is not looked up.
+    pub(crate) fn enrich(
+        &mut self,
+        block: &NomAccountBlock,
+        confirmation: Option<AccountBlockConfirmationDetail>,
+    ) -> AccountBlock {
+        let confirmation_detail = confirmation.or_else(|| {
+            let height = self.store.get_block_confirmation_height(block.hash).ok()?;
+            self.confirmation_at(height)
+        });
+        AccountBlock {
+            block: block.copy(),
+            token_info: self.token(block.token_standard),
+            confirmation_detail,
             paired_account_block: None,
             data_is_null: false,
-        };
-        prefetch_token(store, &mut paired_rpc)?;
-        add_confirmation_info(store, &mut paired_rpc)?;
-        block.paired_account_block = Some(Box::new(paired_rpc));
+        }
     }
-    Ok(())
-}
 
-pub fn ledger_account_block_to_rpc_with_store(
-    chain: &Arc<Chain>,
-    store: &dyn LedgerReads,
-    l_ab: &NomAccountBlock,
-) -> Result<AccountBlock, RpcCallError> {
-    let mut rpc_block = AccountBlock {
-        block: l_ab.copy(),
-        token_info: None,
-        confirmation_detail: None,
-        paired_account_block: None,
-        data_is_null: false,
-    };
-    prefetch_paired(chain, store, &mut rpc_block)?;
-    prefetch_token(store, &mut rpc_block)?;
-    add_confirmation_info(store, &mut rpc_block)?;
-    Ok(rpc_block)
-}
-
-pub fn ledger_account_block_to_rpc(
-    chain: &Arc<Chain>,
-    l_ab: &NomAccountBlock,
-) -> Result<AccountBlock, RpcCallError> {
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-    ledger_account_block_to_rpc_with_store(chain, &store, l_ab)
-}
-
-pub fn ledger_account_blocks_to_rpc_with_store(
-    chain: &Arc<Chain>,
-    store: &dyn LedgerReads,
-    list: &[NomAccountBlock],
-) -> Result<Vec<AccountBlock>, RpcCallError> {
-    let mut blocks = Vec::with_capacity(list.len());
-    for block in list {
-        blocks.push(ledger_account_block_to_rpc_with_store(chain, store, block)?);
+    /// Wire form of `block`, with its paired block.
+    pub fn format(&mut self, block: &NomAccountBlock) -> AccountBlock {
+        self.format_confirmed(block, None)
     }
-    Ok(blocks)
+
+    /// [`Self::format`] for a block whose `confirmation` the caller already knows.
+    fn format_confirmed(
+        &mut self,
+        block: &NomAccountBlock,
+        confirmation: Option<AccountBlockConfirmationDetail>,
+    ) -> AccountBlock {
+        let mut out = self.enrich(block, confirmation);
+        out.paired_account_block = self.paired_block(block).map(Box::new);
+        out
+    }
 }
 
+/// Wire form of `blocks`, read at one frontier. Stops when the call of `ctx` ends.
 pub fn ledger_account_blocks_to_rpc(
-    chain: &Arc<Chain>,
-    list: &[NomAccountBlock],
+    ctx: &RpcContext,
+    store: &dyn LedgerReads,
+    blocks: &[NomAccountBlock],
 ) -> Result<Vec<AccountBlock>, RpcCallError> {
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-    ledger_account_blocks_to_rpc_with_store(chain, &store, list)
+    let mut formatter = BlockFormatter::new(store);
+    let mut list = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        ctx.check()?;
+        list.push(formatter.format(block));
+    }
+    Ok(list)
 }
 
-/// Builds a byte-budgeted [`DetailedMomentumList`] starting at `height`, reading one
-/// momentum and one account block at a time (1:1 port of Go `detailedMomentumsByHeight`).
-pub fn detailed_momentums_by_height(
-    chain: &Arc<Chain>,
-    height: u64,
-    count: u64,
-    byte_budget: usize,
-) -> Result<DetailedMomentumList, RpcCallError> {
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-    detailed_momentums_by_height_with(chain, &store, height, count, byte_budget)
-}
-
-/// [`detailed_momentums_by_height`] over explicit store reads.
-pub fn detailed_momentums_by_height_with(
-    chain: &Arc<Chain>,
+/// `count` momentums from `height` on.
+pub(crate) fn momentums_by_height(
+    ctx: &RpcContext,
     store: &dyn LedgerReads,
     height: u64,
     count: u64,
+) -> Result<MomentumList, RpcCallError> {
+    momentum_list(ctx, store, |total| (height..=total).take(count as usize))
+}
+
+/// One page of momentums, the newest first.
+pub(crate) fn momentums_by_page(
+    ctx: &RpcContext,
+    store: &dyn LedgerReads,
+    index: u32,
+    size: u32,
+) -> Result<MomentumList, RpcCallError> {
+    momentum_list(ctx, store, |total| newest_page(total, index, size).rev())
+}
+
+/// The momentums at the heights that `select` picks below the frontier, up to the first one that
+/// the store has lost.
+fn momentum_list<H: Iterator<Item = u64>>(
+    ctx: &RpcContext,
+    store: &dyn LedgerReads,
+    select: impl FnOnce(u64) -> H,
+) -> Result<MomentumList, RpcCallError> {
+    let frontier = store
+        .get_frontier_identifier()
+        .map_err(RpcCallError::from_display)?;
+    let mut list = Vec::new();
+    for height in select(frontier.height) {
+        ctx.check()?;
+        let momentum = store.get_momentum_by_height(height);
+        let Some(momentum) = momentum.map_err(RpcCallError::from_display)? else {
+            break;
+        };
+        list.push(ledger_momentum_to_rpc(momentum));
+    }
+    Ok(MomentumList {
+        list,
+        count: frontier.height as usize,
+    })
+}
+
+/// Bytes reserved for `{"list":[],"count":...,"more":true}` in the byte budget.
+pub const DETAILED_MOMENTUMS_ENVELOPE_BYTES: usize = 64;
+
+/// Builds a byte-budgeted [`DetailedMomentumList`] starting at `height`, reading one momentum
+/// and one account block at a time (go-zenon-v1 `getDetailedMomentumsByHeight`).
+pub fn detailed_momentums_by_height(
+    ctx: &RpcContext,
+    store: &dyn LedgerReads,
+    oversized: &OversizedMomentums<(DetailedMomentum, usize)>,
+    height: u64,
+    count: u64,
     byte_budget: usize,
 ) -> Result<DetailedMomentumList, RpcCallError> {
+    let mut formatter = BlockFormatter::new(store);
     let frontier = store
-        .get_frontier_momentum()
-        .map_err(RpcCallError::from_display)?
-        .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
+        .get_frontier_identifier()
+        .map_err(RpcCallError::from_display)?;
 
     let mut ans = DetailedMomentumList {
         count: frontier.height as usize,
         list: Vec::new(),
         more: false,
     };
-    let mut size = "[]".len();
+    let mut used = DETAILED_MOMENTUMS_ENVELOPE_BYTES;
 
     for i in 0..count {
-        let Some(target_h) = height.checked_add(i) else {
+        let Some(target) = height.checked_add(i).filter(|h| *h <= frontier.height) else {
             break;
         };
-        let momentums = store
-            .get_momentums_by_height(target_h, true, 1)
-            .map_err(RpcCallError::from_display)?;
-        let Some(nom_m) = momentums.into_iter().next() else {
+        ctx.check()?;
+        let Some(momentum) = store
+            .get_momentum_by_height(target)
+            .map_err(RpcCallError::from_display)?
+        else {
             break;
         };
-        let rpc_m = ledger_momentum_to_rpc(nom_m);
-        let separator = if ans.list.is_empty() { 0 } else { 1 };
-        let remaining = byte_budget.saturating_sub(size + separator);
-        match detailed_momentum_within(chain, store, rpc_m, remaining)? {
-            None => {
-                if ans.list.is_empty() {
-                    return Err(err_detailed_momentum_too_large().into());
-                }
-                ans.more = true;
-                break;
+        let scanned = oversized.scan(ctx, momentum.identifier(), frontier, || {
+            detailed_momentum_within(
+                ctx,
+                &mut formatter,
+                momentum,
+                byte_budget.saturating_sub(DETAILED_MOMENTUMS_ENVELOPE_BYTES),
+            )
+        })?;
+        let Some((detailed, encoded_len)) = scanned else {
+            if ans.list.is_empty() {
+                return Err(err_detailed_momentum_too_large().into());
             }
-            Some((detailed, encoded_size)) => {
-                ans.list.push(detailed);
-                size += separator + encoded_size;
-            }
+            ans.more = true;
+            break;
+        };
+        let comma = usize::from(!ans.list.is_empty());
+        if used + comma + encoded_len > byte_budget {
+            ans.more = true;
+            break;
         }
+        used += comma + encoded_len;
+        ans.list.push(detailed);
     }
 
     Ok(ans)
 }
 
+/// Reads the blocks `momentum` confirms, giving up with `None` at the first one that takes its
+/// encoding past `limit` bytes.
 fn detailed_momentum_within(
-    chain: &Arc<Chain>,
-    store: &dyn LedgerReads,
-    momentum: Momentum,
+    ctx: &RpcContext,
+    formatter: &mut BlockFormatter<'_>,
+    momentum: NomMomentum,
     limit: usize,
 ) -> Result<Option<(DetailedMomentum, usize)>, RpcCallError> {
-    let shell = serde_json::to_vec(&DetailedMomentum {
-        momentum: momentum.clone(),
+    ctx.check()?;
+    // The blocks were all confirmed by this momentum, so none needs its own lookup.
+    let confirmation = formatter.confirmation_by(&NomMomentumHeader {
+        hash: momentum.hash,
+        previous_hash: momentum.previous_hash,
+        height: momentum.height,
+        timestamp_unix: momentum.timestamp_unix,
+    });
+    let mut detailed = DetailedMomentum {
         account_blocks: Vec::new(),
-    })?;
-    let mut size = shell.len();
+        momentum: ledger_momentum_to_rpc(momentum),
+    };
+    let mut size = encoded_len(&detailed)?;
     if size > limit {
         return Ok(None);
     }
 
-    let mut account_blocks = Vec::with_capacity(momentum.inner.content.0.len());
-    for header in &momentum.inner.content.0 {
-        let block = store.get_account_block(*header).map_err(|e| {
-            RpcCallError::default_code(format!(
-                "error while prefetching account-blocks for insert-momentum event. {e}"
-            ))
-        })?;
-        let Some(block) = block else {
-            continue;
-        };
-        let rpc_block = ledger_account_block_to_rpc_with_store(chain, store, &block)?;
-        let encoded = serde_json::to_vec(&rpc_block)?;
-        size += encoded.len();
-        if !account_blocks.is_empty() {
-            size += 1; // comma
-        }
+    for header in &detailed.momentum.inner.content.0 {
+        ctx.check()?;
+        let block = formatter
+            .store
+            .get_account_block(*header)
+            .map_err(RpcCallError::from_display)?
+            .ok_or_else(|| {
+                RpcCallError::default_code(format!(
+                    "rpc: missing confirmed account block {}@{} ({})",
+                    header.address, header.hash_height.height, header.hash_height.hash
+                ))
+            })?;
+        let block = formatter.format_confirmed(&block, confirmation.clone());
+        size += encoded_len(&block)? + usize::from(!detailed.account_blocks.is_empty());
         if size > limit {
             return Ok(None);
         }
-        account_blocks.push(rpc_block);
+        detailed.account_blocks.push(block);
     }
 
-    Ok(Some((
-        DetailedMomentum {
-            momentum,
-            account_blocks,
-        },
-        size,
-    )))
+    Ok(Some((detailed, size)))
+}
+
+/// Length of `value` as encoded in a response, without building the text.
+fn encoded_len(value: &impl Serialize) -> Result<usize, RpcCallError> {
+    let mut counter = GoLenCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }

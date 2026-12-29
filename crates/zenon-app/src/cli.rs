@@ -1,672 +1,856 @@
 #![forbid(unsafe_code)]
 
-//! Top-level `znnd` CLI wiring, startup hooks, and embedded lifecycle controller.
-//!
-//! 1:1 behavioral port of Go `app/cli.go` (`urfave/cli/v2` execution order) and
-//! `app/run_with_config_test.go`.
+//! The `znnd` command line (go-zenon-v1 `cmd/znnd/main.go`).
 
-use std::env;
-use std::path::Path;
+use std::fmt;
+use std::io::{self, Write};
+use std::panic::catch_unwind;
+use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::Duration;
 
-use tokio::sync::Mutex;
-use zenon_common::logs::{format_log15_utc_timestamp, targets};
-use zenon_common::{metadata, zinfo};
-use zenon_node::node::Config;
-use zenon_node::zenon::NodeFatalPolicy;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::go_fmt::go_quote;
+use zenon_common::{logs, metadata};
+use zenon_node::node::{Node, NodeError};
 
-use crate::action_license::{license_action, LICENSE_COMMAND_NAME};
-use crate::action_version::{version_action, VERSION_COMMAND_NAME};
-use crate::config::init_process_logging;
-use crate::error::Result;
-use crate::flags::{
-    parse_root_flags, pprof_requested, subcommand_flag_set, HELP_FLAG, PPROF_ADDR_FLAG,
-    PPROF_PORT_FLAG, VERSION_FLAG,
-};
-use crate::goflag::{go_quote, ParsedFlags};
-use crate::manager::{Manager, ZNND_FATAL_POLICY};
-use crate::templates::{render_app_help, render_subcommand_help};
-use crate::{app_bail, app_err};
+use crate::action_license::LICENSE_TEXT;
+use crate::config::{make_config, password_warning};
+use crate::crash::{last_words, Crash, STOP_LIMIT};
+use crate::error::AppError;
+use crate::flags::{parse_root_flags, root_flag_set, HELP_FLAG, PPROF_FLAG, VERSION_FLAG};
+use crate::goflag::{process_args, FlagError, FlagSet, ParsedFlags};
+use crate::rollback;
+use crate::signals::shutdown_requested;
 
-/// Prints the startup banner matching Go `app/cli.go:beforeAction`.
-pub fn print_startup_banner() {
-    let max_cores = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
-    let ts = format_log15_utc_timestamp(SystemTime::now());
-    let formatted_time = ts.get(..19).unwrap_or(&ts).replace('T', " ");
-    println!("Starting znnd.");
-    println!("current time is {formatted_time}");
-    println!("version: {}", metadata::VERSION);
-    println!("git-commit-hash: {}", metadata::commit_hash());
-    println!("znnd will use at most {max_cores} cpu-cores");
+/// The commands, each of them also a topic of `help`.
+const COMMANDS: [&str; 5] = [ROLLBACK, "version", "license", "help", "h"];
+
+/// The only one with flags of its own.
+const ROLLBACK: &str = "rollback";
+
+/// What a command line asks for that is not answered at once.
+enum Task {
+    Node(ParsedFlags),
+    Rollback(Box<rollback::Request>),
 }
 
-/// Runs the pre-action hook matching Go `app/cli.go:beforeAction`.
-pub fn before_action(flags: &ParsedFlags) {
-    print_startup_banner();
-
-    if pprof_requested(flags) {
-        let listen_host = flags.string(PPROF_ADDR_FLAG);
-        let port = flags.int(PPROF_PORT_FLAG);
-        let address = format!("{listen_host}:{port}");
-        zinfo!(
-            target: targets::ZENON,
-            addr = format!("http://{address}/debug/pprof"),
-            "pprof server requested (Go net/http/pprof is not applicable in zenon-rs)"
-        );
-    }
+/// The last words of the program, and its exit code.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Answer {
+    code: u8,
+    stdout: String,
+    stderr: String,
 }
 
-/// Instantiable lifecycle controller guarding a single active [`Manager`].
-///
-/// Mirrors Go's `nodeManager` + `nodeManagerMu` in `app/cli.go` without using
-/// process-global mutable state, so parallel tests remain completely isolated.
-/// The C-FFI layer (`crate::libznn`) holds one `AppController` inside its
-/// `OnceLock` lifecycle slot per `OWNERSHIP.tsv`.
-///
-/// Every node it builds uses the controller's [`NodeFatalPolicy`]: [`AppController::new`]
-/// (`libznn`, tests) never exits the process, and only the `znnd` binary
-/// ([`run_async`]) builds one with [`ZNND_FATAL_POLICY`].
-#[derive(Default)]
-pub struct AppController {
-    manager: Mutex<Option<Arc<Manager>>>,
-    fatal_policy: NodeFatalPolicy,
-}
-
-impl AppController {
-    /// Creates an idle [`AppController`] whose nodes report fatal failures as errors
-    /// ([`NodeFatalPolicy::ReturnError`]).
-    pub fn new() -> Self {
-        Self::with_fatal_policy(NodeFatalPolicy::ReturnError)
-    }
-
-    /// Creates an idle [`AppController`] whose nodes use `fatal_policy`.
-    pub fn with_fatal_policy(fatal_policy: NodeFatalPolicy) -> Self {
+impl Answer {
+    pub(crate) fn text(stdout: String) -> Self {
         Self {
-            manager: Mutex::new(None),
-            fatal_policy,
+            stdout,
+            ..Self::default()
         }
     }
 
-    /// The [`NodeFatalPolicy`] of the nodes this controller builds.
-    pub fn fatal_policy(&self) -> NodeFatalPolicy {
-        self.fatal_policy
+    pub(crate) fn error(code: u8, stderr: fmt::Arguments<'_>) -> Self {
+        Self {
+            code,
+            stderr: format!("{stderr}\n"),
+            ..Self::default()
+        }
     }
 
-    /// Starts a node from an explicit [`Config`], bypassing CLI flag parsing
-    /// (`app.RunWithConfig`).
-    ///
-    /// Returns an error rather than exiting the process. A second call while a
-    /// node is already running returns `"node is already running"` and leaves
-    /// the first node's stop handle intact.
-    pub async fn run_with_config(&self, cfg: &mut Config) -> Result<()> {
-        let mut guard = self.manager.lock().await;
-        if guard.is_some() {
-            app_bail!("node is already running");
-        }
-
-        cfg.make_paths_absolute()?;
-        init_process_logging(&cfg.data_path, &cfg.log_level);
-
-        let m = Manager::from_config_with_fatal_policy(cfg, self.fatal_policy)?;
-        if let Err(err) = m.start_node().await {
-            let _ = m.stop().await;
-            return Err(err);
-        }
-
-        *guard = Some(Arc::new(m));
-        Ok(())
-    }
-
-    /// Runs the CLI command specified by `args` (`app.Run`), matching Go
-    /// `urfave/cli/v2` command/flag execution order:
-    ///
-    /// 1. Parse root flags with Go `flag.FlagSet` semantics. On error, print
-    ///    `Incorrect Usage: <err>\n\n<help>` to stdout and return `Err(err)`.
-    /// 2. If `--help` / `-h`, print app help and return `Ok(())` (before banner).
-    /// 3. If `--version` / `-v`, print `<name> version <ver>` and return `Ok(())` (before banner).
-    /// 4. Run `before_action` (prints startup banner and checks `--pprof`).
-    /// 5. Dispatch subcommands (`version`, `license`, `help`/`h`), reject any
-    ///    other positional argument with `invalid command: "<arg>"`, or start
-    ///    the node when no positional argument is given.
-    pub async fn run_args<I, S>(&self, args: I, non_blocking: bool) -> Result<()>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let argv: Vec<String> = args.into_iter().map(Into::into).collect();
-        let bin_name = argv
-            .first()
-            .and_then(|s| Path::new(s).file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("znnd")
-            .to_string();
-
-        let tail = argv.get(1..).unwrap_or(&[]);
-        let flags = match parse_root_flags(tail.iter().cloned()) {
-            Ok(f) => f,
-            Err(err) => {
-                println!("Incorrect Usage: {err}\n");
-                print!("{}", render_app_help(&bin_name));
-                return Err(app_err!("{err}"));
-            }
-        };
-
-        if flags.bool(HELP_FLAG) {
-            print!("{}", render_app_help(&bin_name));
-            return Ok(());
-        }
-
-        if flags.bool(VERSION_FLAG) {
-            println!("{bin_name} version {}", metadata::VERSION);
-            return Ok(());
-        }
-
-        before_action(&flags);
-
-        if let Some(sub_name) = flags.args().first().map(String::as_str) {
-            let sub_tail = &flags.args()[1..];
-            match sub_name {
-                VERSION_COMMAND_NAME => {
-                    let sub_help = render_subcommand_help(
-                        &bin_name,
-                        VERSION_COMMAND_NAME,
-                        "Print version numbers",
-                        " ",
-                    );
-                    let sub_flags = match subcommand_flag_set().parse(sub_tail.iter().cloned()) {
-                        Ok(f) => f,
-                        Err(err) => {
-                            println!("Incorrect Usage: {err}\n");
-                            print!("{sub_help}");
-                            return Err(app_err!("{err}"));
-                        }
-                    };
-                    if sub_flags.bool(HELP_FLAG) {
-                        print!("{sub_help}");
-                        return Ok(());
-                    }
-                    if matches!(
-                        sub_flags.args().first().map(String::as_str),
-                        Some("help" | "h")
-                    ) {
-                        if let Some(topic) = sub_flags.args().get(1) {
-                            app_bail!("No help topic for '{topic}'");
-                        }
-                        print!("{sub_help}");
-                        return Ok(());
-                    }
-                    version_action()?;
-                    return Ok(());
-                }
-                LICENSE_COMMAND_NAME => {
-                    let sub_help = render_subcommand_help(
-                        &bin_name,
-                        LICENSE_COMMAND_NAME,
-                        "Display license information",
-                        " ",
-                    );
-                    let sub_flags = match subcommand_flag_set().parse(sub_tail.iter().cloned()) {
-                        Ok(f) => f,
-                        Err(err) => {
-                            println!("Incorrect Usage: {err}\n");
-                            print!("{sub_help}");
-                            return Err(app_err!("{err}"));
-                        }
-                    };
-                    if sub_flags.bool(HELP_FLAG) {
-                        print!("{sub_help}");
-                        return Ok(());
-                    }
-                    if matches!(
-                        sub_flags.args().first().map(String::as_str),
-                        Some("help" | "h")
-                    ) {
-                        if let Some(topic) = sub_flags.args().get(1) {
-                            app_bail!("No help topic for '{topic}'");
-                        }
-                        print!("{sub_help}");
-                        return Ok(());
-                    }
-                    license_action()?;
-                    return Ok(());
-                }
-                "help" | "h" => {
-                    let sub_help = render_subcommand_help(
-                        "",
-                        "help",
-                        "Shows a list of commands or help for one command",
-                        "[command]",
-                    );
-                    let sub_flags = match subcommand_flag_set().parse(sub_tail.iter().cloned()) {
-                        Ok(f) => f,
-                        Err(err) => {
-                            println!("Incorrect Usage: {err}\n");
-                            print!("{sub_help}");
-                            return Err(app_err!("{err}"));
-                        }
-                    };
-                    if let Some(topic) = sub_flags.args().first().map(String::as_str) {
-                        match topic {
-                            VERSION_COMMAND_NAME => {
-                                print!(
-                                    "{}",
-                                    render_subcommand_help(
-                                        &bin_name,
-                                        VERSION_COMMAND_NAME,
-                                        "Print version numbers",
-                                        " "
-                                    )
-                                );
-                                return Ok(());
-                            }
-                            LICENSE_COMMAND_NAME => {
-                                print!(
-                                    "{}",
-                                    render_subcommand_help(
-                                        &bin_name,
-                                        LICENSE_COMMAND_NAME,
-                                        "Display license information",
-                                        " "
-                                    )
-                                );
-                                return Ok(());
-                            }
-                            "help" | "h" => {
-                                if let Some(inner_topic) = sub_flags.args().get(1) {
-                                    app_bail!("No help topic for '{inner_topic}'");
-                                }
-                                print!("{sub_help}");
-                                return Ok(());
-                            }
-                            other => app_bail!("No help topic for '{other}'"),
-                        }
-                    }
-                    print!("{}", render_app_help(&bin_name));
-                    return Ok(());
-                }
-                other => app_bail!("invalid command: {}", go_quote(other)),
-            }
-        }
-
-        if non_blocking {
-            let mut guard = self.manager.lock().await;
-            if guard.is_some() {
-                app_bail!("node is already running");
-            }
-            let m = Manager::new_with_fatal_policy(&flags, self.fatal_policy)?;
-            if let Err(err) = m.start_node().await {
-                let _ = m.stop().await;
-                return Err(err);
-            }
-            *guard = Some(Arc::new(m));
-        } else {
-            let m = {
-                let mut guard = self.manager.lock().await;
-                if guard.is_some() {
-                    app_bail!("node is already running");
-                }
-                let m = Arc::new(Manager::new_with_fatal_policy(&flags, self.fatal_policy)?);
-                *guard = Some(Arc::clone(&m));
-                m
-            };
-            let start_res = m.start().await;
-            let mut guard = self.manager.lock().await;
-            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &m)) {
-                *guard = None;
-            }
-            start_res?;
-        }
-
-        Ok(())
-    }
-
-    /// Stops the active [`Manager`], waits for shutdown, clears the slot, and
-    /// prints `"znnd successfully stopped"` (`app.Stop`).
-    ///
-    /// Safe no-op when called while no node is running.
-    pub async fn stop(&self) {
-        let mut guard = self.manager.lock().await;
-        let Some(m) = guard.take() else {
-            return;
-        };
-        let _ = m.stop().await;
-        m.wait().await;
-        println!("znnd successfully stopped");
-    }
-
-    /// Returns a clone of the currently active [`Manager`], if any.
-    pub async fn current_manager(&self) -> Option<Arc<Manager>> {
-        self.manager.lock().await.clone()
-    }
-
-    #[cfg(test)]
-    async fn set_manager_for_test(&self, manager: Option<Arc<Manager>>) {
-        *self.manager.lock().await = manager;
+    /// A command line that is wrong: `error` and then the help.
+    pub(crate) fn misuse(error: fmt::Arguments<'_>, usage: &str) -> Self {
+        let mut answer = Self::error(1, error);
+        answer.stderr.push_str(usage);
+        answer
     }
 }
 
-/// Parses `std::env::args()` and runs the `znnd` CLI application on the current
-/// Tokio runtime (`app.Run`), exiting the process with status 2 on a fatal canonical-state
-/// failure ([`ZNND_FATAL_POLICY`], Go `log.Crit` + `os.Exit(2)`).
-pub async fn run_async() -> Result<()> {
-    let controller = AppController::with_fatal_policy(ZNND_FATAL_POLICY);
-    controller.run_args(env::args(), false).await
+fn usage() -> String {
+    format!(
+        "Usage: znnd [global options] [command]\n\
+         \n\
+         Commands:\n\
+         \x20 rollback  Roll back local canonical chain (nom) offline to an earlier height\n\
+         \x20 version   Print version and commit information\n\
+         \x20 license   Print license text\n\
+         \x20 help      Show this help message\n\
+         \n\
+         Global Options:\n\
+         {}",
+        root_flag_set().print_defaults()
+    )
 }
 
-/// Synchronous entry point invoked by `src/bin/znnd.rs` (`app.Run`).
-///
-/// Builds a multi-threaded Tokio runtime, executes [`run_async`], and on error
-/// prints the error to stderr and exits with status 1.
-pub fn run() {
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+fn command_help(command: &str) -> String {
+    match command {
+        ROLLBACK => rollback::usage(),
+        "version" => "Usage: znnd version\nPrint version and commit information.\n".into(),
+        "license" => "Usage: znnd license\nPrint license text.\n".into(),
+        _ => usage(),
+    }
+}
+
+fn version() -> String {
+    let commit = match metadata::commit_hash() {
+        "" => "unknown",
+        commit => commit,
+    };
+    format!("znnd version {} (commit {commit})\n", metadata::VERSION)
+}
+
+/// Reads the command line, or answers it.
+fn parse(args: Vec<String>) -> Result<Task, Answer> {
+    let flags = parse_root_flags(args).map_err(|err| misuse(format_args!("{err}")))?;
+    let first = flags.args().first();
+    if flags.bool(HELP_FLAG) {
+        return Err(match first {
+            Some(arg) => misuse(format_args!(
+                "error: unexpected argument {} after --help",
+                go_quote(arg)
+            )),
+            None => Answer::text(usage()),
+        });
+    }
+    if flags.bool(VERSION_FLAG) {
+        return Err(Answer::text(version()));
+    }
+    match first.map(String::as_str) {
+        None => Ok(Task::Node(flags)),
+        Some(ROLLBACK) => {
+            let request = rollback::parse(&flags, &flags.args()[1..])?;
+            Ok(Task::Rollback(Box::new(request)))
+        }
+        Some(command) => Err(run_command(command, &flags.args()[1..])),
+    }
+}
+
+fn misuse(error: fmt::Arguments<'_>) -> Answer {
+    Answer::misuse(error, &usage())
+}
+
+fn run_command(command: &str, args: &[String]) -> Answer {
+    if !COMMANDS.contains(&command) {
+        return misuse(format_args!(
+            "error: unknown subcommand {}",
+            go_quote(command)
+        ));
+    }
+    // These commands have no flags of their own.
+    let flags = match FlagSet::new(Vec::new()).parse(args.iter().cloned()) {
+        Ok(flags) => flags,
+        Err(FlagError::Help) => return Answer::text(command_help(command)),
+        Err(err) => return misuse(format_args!("{err}")),
+    };
+    match (command, flags.args().first().map(String::as_str)) {
+        ("version", _) => Answer::text(version()),
+        ("license", _) => Answer::text(format!("{LICENSE_TEXT}\n")),
+        (_, None) => Answer::text(usage()),
+        (_, Some(topic)) if COMMANDS.contains(&topic) => Answer::text(command_help(topic)),
+        (_, Some(topic)) => Answer::error(3, format_args!("No help topic for '{topic}'")),
+    }
+}
+
+/// Runs the `znnd` program and returns its exit code.
+pub fn run() -> ExitCode {
+    // Without a thread for the log it panics, which Rust itself explains.
+    let answer = catch_unwind(|| answer(process_args(), STOP_LIMIT));
+    ExitCode::from(answer.unwrap_or(2))
+}
+
+/// Does what `args` ask for, says how that went, and returns the exit code. A panic that nobody
+/// recovers ends the process if the stop of the node takes longer than `limit`.
+fn answer(args: Result<Vec<String>, String>, limit: Duration) -> u8 {
+    let crash = Arc::new(Crash::default());
+    crash.end_process(limit);
+    let args = args.map_err(|err| Answer::error(1, format_args!("error: {err}")));
+    let answer = match args.and_then(parse) {
+        Ok(Task::Node(flags)) => run_node(&flags, &crash).err().unwrap_or_default(),
+        Ok(Task::Rollback(request)) => run_rollback(*request).unwrap_or_else(|failed| failed),
+        Err(answer) => answer,
+    };
+    last(&answer, &crash, logs::flush_logging)
+}
+
+/// Says how it went, and returns the exit code. `flush` writes the last words after the log. A panic
+/// that ends the process counts more, also one that comes as late as in the flush.
+fn last(answer: &Answer, crash: &Crash, flush: impl FnOnce(&str)) -> u8 {
+    crash.end_if_panicked();
+    // Whoever closed the output does not want it.
+    let _ = io::stdout().write_all(answer.stdout.as_bytes());
+    flush(&answer.stderr);
+    crash.end_if_panicked();
+    answer.code
+}
+
+/// `<what>: <err>`, with the exit code 2 for a chain with which no node can go on safely.
+fn failure(what: &str, err: impl Into<AppError>) -> Answer {
+    let err = err.into();
+    let code = if err.is_fatal_state() { 2 } else { 1 };
+    Answer::error(code, format_args!("{what}: {err}"))
+}
+
+/// Rolls the chain back, up to the end or to a signal.
+fn run_rollback(request: rollback::Request) -> Result<Answer, Answer> {
+    // It only waits for signals.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("failed to initialize async runtime: {err}");
-            std::process::exit(1);
+        .map_err(|err| failure("error", err))?;
+    let shutdown = runtime.block_on(async { shutdown_requested() });
+    let shutdown = shutdown.map_err(|err| failure("error", err))?;
+    Ok(rollback::run(&shutdown, request))
+}
+
+/// Runs a node until a signal or a failure stops it.
+fn run_node(flags: &ParsedFlags, crash: &Crash) -> Result<(), Answer> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| failure("error", err))?;
+    runtime.block_on(async {
+        // A node that is starting finishes that before it stops.
+        let shutdown = shutdown_requested().map_err(|err| failure("error", err))?;
+        let config = make_config(flags).map_err(|err| failure("error", err))?;
+        if let Some(warning) = password_warning(flags, &config) {
+            let _ = writeln!(logs::Stderr, "{warning}");
         }
-    };
-    if let Err(err) = rt.block_on(run_async()) {
-        eprintln!("{err}");
-        std::process::exit(1);
+        if flags.bool(PPROF_FLAG) {
+            // It would show the state of the Go runtime.
+            let _ = writeln!(
+                logs::Stderr,
+                "warning: --pprof has no effect, this node has no pprof server"
+            );
+        }
+        let node = Node::new(config).map_err(|err| failure("error", err))?;
+        let _watching = crash.watch_while(&node);
+        run_until(&node, &shutdown).await
+    })
+}
+
+/// Starts `node`, and stops it once `shutdown` is requested or the node cannot go on.
+async fn run_until(node: &Node, shutdown: &CancellationToken) -> Result<(), Answer> {
+    let started = node.start().await;
+    end(node, started, shutdown).await
+}
+
+/// The part of [`run_until`] after the start.
+async fn end(
+    node: &Node,
+    started: Result<(), NodeError>,
+    shutdown: &CancellationToken,
+) -> Result<(), Answer> {
+    let halted = node.halted();
+    if started.is_ok() {
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = halted.cancelled() => {}
+        }
     }
+    let stopped = node.stop().await;
+    // It counts whatever else ended the node, and also if it came as late as in the stop.
+    if halted.is_cancelled() {
+        let err = node.fatal_error().unwrap_or_default();
+        return Err(Answer {
+            code: 2,
+            stderr: last_words(&err),
+            ..Answer::default()
+        });
+    }
+    started.map_err(|err| failure("error", err))?;
+    stopped.map_err(|err| failure("shutdown error", err))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{exit, Command, Stdio};
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::Instant;
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use zenon_chain::ChainError;
     use zenon_common::fs_lock::ScratchDir;
-    use zenon_node::node::default_node_config;
+    use zenon_common::logs::{ChannelLogger, Level};
+    use zenon_common::task::{Task, TaskGroup};
+    use zenon_common::time::RealClock;
+    use zenon_common::types::Hash;
 
     use super::*;
-
-    // ------------------------------------------------------------------------
-    // 1:1 port of Go `app/run_with_config_test.go` (all 10 tests)
-    // ------------------------------------------------------------------------
-
-    #[test]
-    fn test_run_with_config_parses_explicit_options() {
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-        cfg.genesis_file = String::new();
-
-        // Must construct directly from explicit config without consulting os::args.
-        let res = Manager::from_config(&mut cfg);
-        assert!(res.is_ok(), "expected embedded genesis to succeed: {res:?}");
-    }
+    use crate::config::config_from_json;
+    use crate::controller::tests::{
+        add_momentum, is_failed_write, lose_chain, lose_disk, quiet_config, Loss,
+    };
 
     #[test]
-    fn test_run_with_config_invalid_options_returns_error() {
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-        cfg.genesis_file = data_dir
-            .path()
-            .join("nonexistent-genesis.json")
-            .to_string_lossy()
-            .into_owned();
-
-        let err = Manager::from_config(&mut cfg);
-        assert!(
-            err.is_err(),
-            "expected an error for a nonexistent genesis file, got Ok"
-        );
+    fn a_chain_that_is_not_safe_ends_with_2() {
+        let unknown_spork = ChainError::UnimplementedSporks {
+            hash: Hash::default(),
+            height: 2,
+            spork_ids: Vec::new(),
+            message: "unknown active spork".into(),
+        };
+        let answer = failure("error", NodeError::Zenon(unknown_spork.into()));
+        assert_eq!(answer.code, 2);
+        assert_eq!(answer.stderr, "error: unknown active spork\n");
+        assert_eq!(failure("error", NodeError::NodeStopped).code, 1);
     }
 
-    #[test]
-    fn test_run_with_config_process_args_have_no_effect() {
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-        cfg.genesis_file = data_dir
-            .path()
-            .join("nonexistent-genesis.json")
-            .to_string_lossy()
-            .into_owned();
+    /// Whenever the failure comes, also together with something else that ends the node. The end
+    /// after signals is in `tests/cli_smoke.rs`.
+    #[tokio::test]
+    async fn a_node_that_cannot_go_on_ends_with_2() {
+        let fatal = Err(Answer {
+            code: 2,
+            stdout: String::new(),
+            stderr: "fatal runtime error: \n".into(),
+        });
+        let dir = ScratchDir::new("zenon-app-cli").unwrap();
+        let config = config_from_json(&quiet_config(&dir)).unwrap();
+        let (never, now) = (CancellationToken::new(), CancellationToken::new());
+        now.cancel();
 
-        // Explicit-config path ignores process args completely and returns an error.
-        let err = Manager::from_config(&mut cfg);
-        assert!(
-            err.is_err(),
-            "expected an error for a nonexistent genesis file"
-        );
+        // While it runs, and while it stops after a signal.
+        for shutdown in [&never, &now] {
+            let node = Node::new(config.clone()).unwrap();
+            let started = node.start().await;
+            assert!(started.is_ok());
+            // Its turn comes when the other one waits for a signal, or for a step of the stop.
+            let failure = async { node.halted().cancel() };
+            let ended = tokio::join!(biased; end(&node, started, shutdown), failure);
+            assert_eq!(ended.0, fatal);
+            assert!(matches!(node.start().await, Err(NodeError::NodeStopped)));
+        }
+
+        // Together with a signal: which one is seen first is chance.
+        for _ in 0..8 {
+            let node = Node::new(config.clone()).unwrap();
+            node.halted().cancel();
+            assert_eq!(run_until(&node, &now).await, fatal);
+        }
+
+        // While it starts, which fails for another reason.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config;
+        config.net.listen_port = i64::from(taken.local_addr().unwrap().port());
+        let node = Node::new(config.clone()).unwrap();
+        assert_eq!(run_until(&node, &never).await.unwrap_err().code, 1);
+        drop(node);
+        let node = Node::new(config).unwrap();
+        node.halted().cancel();
+        assert_eq!(run_until(&node, &never).await, fatal);
     }
 
-    #[test]
-    fn test_new_node_manager_from_config_resolves_empty_wallet_path() {
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-        cfg.genesis_file = data_dir
-            .path()
-            .join("nonexistent-genesis.json")
-            .to_string_lossy()
-            .into_owned();
-        assert!(cfg.wallet_path.is_empty());
-
-        let err = Manager::from_config(&mut cfg);
-        assert!(
-            err.is_err(),
-            "expected an error for a nonexistent genesis file"
-        );
-
-        let want_wallet = PathBuf::from(data_dir.path())
-            .join("wallet")
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(
-            cfg.wallet_path, want_wallet,
-            "WalletPath should be resolved to <DataPath>/wallet by make_paths_absolute"
-        );
-    }
-
-    #[test]
-    fn test_new_node_manager_cli_context_still_works() {
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let flags = parse_root_flags(["--data", data_dir.path().to_str().unwrap()]).unwrap();
-
-        let res = Manager::new(&flags);
-        assert!(
-            res.is_ok(),
-            "Manager::new with valid temp --data should succeed: {res:?}"
-        );
+    /// Requests the stop of `node`, and calls `failure` once that waits for an RPC client, which has
+    /// a second to finish its request. Returns whether that was not over before.
+    async fn while_it_stops(
+        node: &Node,
+        shutdown: &CancellationToken,
+        failure: impl FnOnce(),
+    ) -> bool {
+        while node.http_endpoint().ends_with(":0") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let address = node.http_endpoint();
+        let mut client = TcpStream::connect(&address).await.unwrap();
+        let request = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Expect: 100-continue\r\nContent-Length: 9\r\n\r\n";
+        client.write_all(request.as_bytes()).await.unwrap();
+        // The stop does not wait for a connection that the server has not taken yet.
+        let mut go_on = [0; 25];
+        client.read_exact(&mut go_on).await.unwrap();
+        assert_eq!(&go_on, b"HTTP/1.1 100 Continue\r\n\r\n");
+        shutdown.cancel();
+        while TcpStream::connect(&address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        failure();
+        let still_open = client.try_read(&mut [0; 1]);
+        still_open.is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
     }
 
     #[tokio::test]
-    async fn test_run_with_config_already_running_returns_error() {
-        let controller = AppController::new();
-        controller
-            .set_manager_for_test(Some(Arc::new(Manager::empty())))
-            .await;
-
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-
-        let err = controller
-            .run_with_config(&mut cfg)
-            .await
-            .expect_err("expected error for second run_with_config while running");
-        assert_eq!(err.to_string(), "node is already running");
-        assert!(
-            controller.current_manager().await.is_some(),
-            "nodeManager was cleared by failed second run_with_config"
-        );
+    async fn a_failure_while_the_stop_waits_for_rpc_ends_with_2() {
+        // Once more if the second was over before the failure came.
+        for _ in 0..5 {
+            let dir = ScratchDir::new("zenon-app-cli").unwrap();
+            let mut config = config_from_json(&quiet_config(&dir)).unwrap();
+            config.rpc.enable_http = true;
+            (config.rpc.http_host, config.rpc.http_port) = ("127.0.0.1".into(), 0);
+            let node = Node::new(config).unwrap();
+            let shutdown = CancellationToken::new();
+            let failure = while_it_stops(&node, &shutdown, || node.halted().cancel());
+            let (ended, in_time) = tokio::join!(run_until(&node, &shutdown), failure);
+            if in_time {
+                assert_eq!(ended.unwrap_err().code, 2);
+                return;
+            }
+        }
+        panic!("the failure never came in time");
     }
 
+    /// A pillar that loses its chain ends its node, also one that is stopping. That chain does not
+    /// keep the node from stopping, nor from starting again.
     #[tokio::test]
-    async fn test_run_with_config_failed_start_leaves_node_manager_none() {
-        let controller = AppController::new();
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-        cfg.genesis_file = data_dir
-            .path()
-            .join("nonexistent-genesis.json")
-            .to_string_lossy()
-            .into_owned();
-
-        let err = controller.run_with_config(&mut cfg).await;
-        assert!(err.is_err());
-        assert!(
-            controller.current_manager().await.is_none(),
-            "nodeManager should be None after failed run_with_config"
-        );
+    async fn a_halted_chain_ends_the_node_with_2() {
+        let dir = ScratchDir::new("zenon-app-cli").unwrap();
+        let config = config_from_json(&quiet_config(&dir)).unwrap();
+        let (never, now) = (CancellationToken::new(), CancellationToken::new());
+        now.cancel();
+        for how in [Loss::NotCached, Loss::FailedImport] {
+            for shutdown in [&never, &now] {
+                let node = Node::new(config.clone()).unwrap();
+                let started = node.start().await;
+                // Its turn comes when the other one waits for a signal, or for a step of the stop.
+                let failure = async { lose_chain(&node, how) };
+                let (ended, why) = tokio::join!(biased; end(&node, started, shutdown), failure);
+                let ended = ended.unwrap_err();
+                assert_eq!(ended.code, 2);
+                assert_eq!(ended.stderr, format!("fatal runtime error: {why}\n"));
+            }
+        }
+        let node = Node::new(config).unwrap();
+        assert!(run_until(&node, &now).await.is_ok());
     }
 
+    /// A momentum gets into the chain before it is on disk. If it can't be written the node ends
+    /// with that error, whether it finds out while it runs or only in the stop. If it can, a stop
+    /// is a stop.
     #[tokio::test]
-    async fn test_stop_clears_node_manager() {
-        let controller = AppController::new();
-        controller
-            .set_manager_for_test(Some(Arc::new(Manager::empty())))
-            .await;
+    async fn a_failed_write_ends_the_node_with_2() {
+        let (never, now) = (CancellationToken::new(), CancellationToken::new());
+        now.cancel();
+        for (disk_fails, shutdown) in [(true, &never), (true, &now), (false, &now)] {
+            let dir = ScratchDir::new("zenon-app-cli").unwrap();
+            let config = config_from_json(&quiet_config(&dir)).unwrap();
+            let node = Node::new(config.clone()).unwrap();
+            let started = node.start().await;
+            assert!(started.is_ok());
+            let added = add_momentum(&node);
+            if disk_fails {
+                lose_disk(&dir, true);
+            }
+            let ended = end(&node, started, shutdown);
+            let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+            let ended = ended.expect("the node goes on");
+            drop(node);
 
-        controller.stop().await;
-        assert!(
-            controller.current_manager().await.is_none(),
-            "stop did not clear nodeManager"
-        );
+            if disk_fails {
+                let ended = ended.unwrap_err();
+                assert_eq!(ended.code, 2);
+                let why = ended.stderr.strip_prefix("fatal runtime error: ");
+                assert!(why.is_some_and(is_failed_write), "{}", ended.stderr);
+                lose_disk(&dir, false);
+            } else {
+                assert_eq!(ended, Ok(()));
+            }
+            let again = Node::new(config).unwrap();
+            let chain = again.zenon().unwrap().chain();
+            let stored = chain.get_frontier_momentum_store().unwrap().identifier();
+            assert_eq!(stored.unwrap() == added, !disk_fails);
+        }
     }
 
-    #[tokio::test]
-    async fn test_run_with_config_start_does_not_block() {
-        let controller = AppController::new();
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
+    /// The configuration of the process that [`crashing`] starts.
+    const CONFIG: &str = "ZENON_TEST_CRASH_CONFIG";
+    /// What happens in it.
+    const HOW: &str = "ZENON_TEST_CRASH_HOW";
 
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-        cfg.genesis_file = String::new();
-        cfg.producer = None;
-        cfg.rpc.enable_http = false;
-        cfg.rpc.enable_ws = false;
-        cfg.net.listen_port = 0;
-
-        let res = tokio::time::timeout(
-            Duration::from_secs(30),
-            controller.run_with_config(&mut cfg),
-        )
-        .await
-        .expect("run_with_config blocked for 30 seconds; it should call non-blocking start_node");
-
-        res.expect("run_with_config returned unexpected error");
-        assert!(controller.current_manager().await.is_some());
-
-        controller.stop().await;
-        assert!(controller.current_manager().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_run_with_config_second_start_preserves_first_node() {
-        let controller = AppController::new();
-        let dummy = Arc::new(Manager::empty());
-        controller
-            .set_manager_for_test(Some(Arc::clone(&dummy)))
-            .await;
-
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-
-        let err = controller
-            .run_with_config(&mut cfg)
-            .await
-            .expect_err("expected error for second run_with_config");
-        assert_eq!(err.to_string(), "node is already running");
-
-        let current = controller
-            .current_manager()
-            .await
-            .expect("nodeManager must still be set");
-        assert!(
-            Arc::ptr_eq(&current, &dummy),
-            "nodeManager was replaced by failed second run_with_config"
-        );
-    }
-
-    #[test]
-    fn only_the_znnd_binary_builds_nodes_that_exit_the_process() {
-        assert_eq!(
-            AppController::new().fatal_policy(),
-            NodeFatalPolicy::ReturnError
-        );
-        assert_eq!(
-            AppController::default().fatal_policy(),
-            NodeFatalPolicy::ReturnError
-        );
-        assert_eq!(
-            AppController::with_fatal_policy(ZNND_FATAL_POLICY).fatal_policy(),
-            NodeFatalPolicy::ExitProcess(2)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_run_with_config_builds_a_node_with_the_controller_policy() {
-        let controller = AppController::new();
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let mut cfg = default_node_config();
-        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
-        cfg.genesis_file = String::new();
-        cfg.producer = None;
-        cfg.rpc.enable_http = false;
-        cfg.rpc.enable_ws = false;
-        cfg.net.listen_port = 0;
-
-        controller.run_with_config(&mut cfg).await.unwrap();
-        let manager = controller.current_manager().await.expect("running manager");
-        assert_eq!(manager.fatal_policy(), NodeFatalPolicy::ReturnError);
-        controller.stop().await;
-    }
-
-    #[tokio::test]
-    async fn test_cli_subcommands_version_and_license() {
-        let controller = AppController::new();
-        controller
-            .run_args(["znnd", "version"], true)
-            .await
+    /// Runs the test `name` once more as [`crash_of_a_process`], in which `how` happens once the
+    /// node says `when`. Returns its exit code and what it said.
+    fn crashing(name: &str, how: &str, when: &str) -> (Option<i32>, String) {
+        let dir = ScratchDir::new("zenon-app-cli").unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, quiet_config(&dir)).unwrap();
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("cli::tests::{name}"), "--nocapture"])
+            .envs([(CONFIG, config.as_os_str()), (HOW, how.as_ref())])
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        controller
-            .run_args(["znnd", "license"], true)
-            .await
-            .unwrap();
-        controller.run_args(["znnd", "-v"], true).await.unwrap();
-        controller
-            .run_args(["znnd", "--version"], true)
-            .await
-            .unwrap();
-        let err = controller
-            .run_args(["znnd", "bogus"], true)
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "invalid command: \"bogus\"");
+        let mut stderr = String::new();
+        let mut pipe = BufReader::new(process.stderr.take().unwrap());
+        while !stderr.contains(when) {
+            assert_ne!(pipe.read_line(&mut stderr).unwrap(), 0, "{how}: {stderr}");
+        }
+        drop(process.stdin.take());
+        pipe.read_to_string(&mut stderr).unwrap();
+        (process.wait().unwrap().code(), stderr)
     }
 
-    #[tokio::test]
-    async fn test_run_args_already_running_preserves_first_manager() {
-        let controller = AppController::new();
-        let dummy = Arc::new(Manager::empty());
-        controller
-            .set_manager_for_test(Some(Arc::clone(&dummy)))
-            .await;
+    /// Whether this is the process in which something happens, and what.
+    fn crash_of_a_process() -> Option<String> {
+        std::env::var(HOW).ok()
+    }
 
-        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
-        let err = controller
-            .run_args(["znnd", "--data", data_dir.path().to_str().unwrap()], true)
-            .await
-            .expect_err("expected error when node is already running");
-        assert_eq!(err.to_string(), "node is already running");
+    /// Runs `znnd` in this process, and `crash` when [`crashing`] says so.
+    fn run_and(crash: impl FnOnce() + Send + 'static, limit: Duration) -> ! {
+        let told = thread::spawn(|| {
+            let _ = io::stdin().read(&mut [0]);
+            crash();
+        });
+        let config = std::env::var(CONFIG).unwrap();
+        let code = answer(Ok(vec!["--config".into(), config]), limit);
+        let _ = told.join();
+        exit(code.into())
+    }
 
-        let current = controller
-            .current_manager()
-            .await
-            .expect("existing manager must be preserved");
-        assert!(Arc::ptr_eq(&current, &dummy));
+    /// The last words of the process name one panic, whose reason ends with `reason`. Its line, and no
+    /// other one, says how it came to that.
+    fn assert_last_words(how: &str, stderr: &str, reason: &str) {
+        let last = stderr.lines().last().unwrap();
+        let words = last.strip_prefix("fatal runtime error: panic: ");
+        let words = words.and_then(|words| words.split_once(concat!(" (at ", file!(), ":")));
+        let named = words.map_or("", |(named, _)| named);
+        assert!(
+            !named.is_empty() && named.ends_with(reason),
+            "{how}: {stderr}"
+        );
+        assert_eq!(stderr.matches("fatal runtime error: ").count(), 1, "{how}");
+        let traces = stderr.lines().filter(|line| line.contains(" backtrace="));
+        let traces: Vec<&str> = traces.collect();
+        assert_eq!(traces.len(), 1, "{how}: {stderr}");
+        let named = format!(" reason=\"{named}\" ");
+        assert!(traces[0].contains(&named), "{how}: {stderr}");
+        assert!(traces[0].contains(" level=crit "), "{how}: {stderr}");
+    }
+
+    /// Whatever kind of task it is in, and whoever catches it: a panic stops the node.
+    #[test]
+    fn a_panic_in_a_task_ends_a_running_node_with_2() {
+        let name = "a_panic_in_a_task_ends_a_running_node_with_2";
+        if let Some(how) = crash_of_a_process() {
+            let crash = move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let _entered = runtime.enter();
+                let gone = match &*how {
+                    "plain spawn" => {
+                        let task = tokio::spawn(async { panic!("in a plain spawn") });
+                        runtime.block_on(task).is_err()
+                    }
+                    "join set" => runtime.block_on(async {
+                        let mut tasks = tokio::task::JoinSet::new();
+                        tasks.spawn(async { panic!("in a join set") });
+                        tasks.join_next().await.unwrap().is_err()
+                    }),
+                    "spawn blocking" => {
+                        let task = tokio::task::spawn_blocking(|| panic!("in a spawn blocking"));
+                        runtime.block_on(task).is_err()
+                    }
+                    "thread" => thread::spawn(|| panic!("in a thread")).join().is_err(),
+                    "group async" => {
+                        let tasks = TaskGroup::new();
+                        tasks.spawn_async(|_| async { panic!("in a group async") });
+                        runtime.block_on(tasks.cancel_and_join_all()).is_err()
+                    }
+                    "group thread" => {
+                        let tasks = TaskGroup::new();
+                        let started =
+                            tasks.spawn_os_thread("worker", |_| panic!("in a group thread"));
+                        started.is_ok() && tasks.cancel_and_join_all_blocking().is_err()
+                    }
+                    "task" => {
+                        let task = Task::spawn_blocking(|_| panic!("in a task"));
+                        runtime.block_on(task.finished_token().cancelled());
+                        true
+                    }
+                    how => unreachable!("{how}"),
+                };
+                assert!(gone);
+            };
+            run_and(crash, STOP_LIMIT);
+        }
+        let hows = [
+            "plain spawn",
+            "join set",
+            "spawn blocking",
+            "thread",
+            "group async",
+            "group thread",
+            "task",
+        ];
+        thread::scope(|all| {
+            for how in hows {
+                all.spawn(move || {
+                    let (code, stderr) = crashing(name, how, "zenon node started");
+                    assert_eq!(code, Some(2), "{how}: {stderr}");
+                    assert_last_words(how, &stderr, &format!("in a {how}"));
+                    // It has stopped like any other node.
+                    assert!(stderr.contains("releasing dataDir lock"), "{how}: {stderr}");
+                });
+            }
+        });
+    }
+
+    /// Panics on a thread that nobody asks how it ended.
+    fn panic_elsewhere(reason: &'static str) {
+        let ended = thread::spawn(move || panic!("{reason}")).join();
+        assert!(ended.is_err());
+    }
+
+    struct Panics;
+
+    impl zenon_chain::MomentumEventListener for Panics {
+        fn insert_momentum(&self, _: &zenon_nom::DetailedMomentum) {
+            panic!("in the middle of an import");
+        }
+
+        fn delete_momentum(&self, _: &zenon_nom::DetailedMomentum) {}
+    }
+
+    /// Lets `how` happen to a node, and ends like `znnd` does then.
+    async fn crash_at_some_time(how: &str) -> ! {
+        logs::init_logging("info");
+        let crash = Arc::new(Crash::default());
+        let limit = match how {
+            "a stop without an end" => Duration::from_millis(50),
+            _ => STOP_LIMIT,
+        };
+        let (first_is_told, other_is_written) = (Barrier::new(2), Barrier::new(2));
+        let turns = Arc::new((first_is_told, other_is_written));
+        if how == "the first one last" {
+            let (crash, turns) = (Arc::clone(&crash), Arc::clone(&turns));
+            logs::log_panics(move |why, write| {
+                let write = |is_first: bool| {
+                    if thread::current().name() == Some("the first one") {
+                        turns.0.wait();
+                        turns.1.wait();
+                    }
+                    write(is_first);
+                };
+                crash.end_for(why, limit, &write);
+            });
+        } else {
+            crash.end_process(limit);
+        }
+        if how == "no node yet" {
+            panic_elsewhere("no node yet");
+            exit(0);
+        }
+        let config = std::fs::read(std::env::var(CONFIG).unwrap()).unwrap();
+        let mut config = config_from_json(&config).unwrap();
+        config.rpc.enable_http = true;
+        (config.rpc.http_host, config.rpc.http_port) = ("127.0.0.1".into(), 0);
+        let node = Node::new(config).unwrap();
+        crash.watch(&node);
+        let shutdown = CancellationToken::new();
+        let ended = match how {
+            "a start" => {
+                panic_elsewhere("a start");
+                run_until(&node, &shutdown).await
+            }
+            "a stop" | "a stop without an end" => {
+                let failure = async {
+                    let reason = if how == "a stop" { "a stop" } else { "no end" };
+                    let fail = || panic_elsewhere(reason);
+                    if !while_it_stops(&node, &shutdown, fail).await {
+                        exit(NOT_IN_TIME);
+                    }
+                    if how != "a stop" {
+                        // Like a task that never ends.
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                };
+                tokio::join!(run_until(&node, &shutdown), failure).0
+            }
+            "the main thread" => {
+                node.start().await.unwrap();
+                panic!("the main thread");
+            }
+            "an import" => {
+                node.start().await.unwrap();
+                node.zenon().unwrap().chain().register(Arc::new(Panics));
+                thread::scope(|import| {
+                    let import = import.spawn(|| add_momentum(&node));
+                    assert!(import.join().is_err());
+                });
+                end(&node, Ok(()), &shutdown).await
+            }
+            "many at once" => {
+                node.start().await.unwrap();
+                let now = Arc::new(Barrier::new(16));
+                let panic = |n: u8, now: Arc<Barrier>| {
+                    move || {
+                        now.wait();
+                        panic!("number {n} of many")
+                    }
+                };
+                let all: Vec<_> = (0..16)
+                    .map(|n| thread::spawn(panic(n, Arc::clone(&now))))
+                    .collect();
+                for one in all {
+                    assert!(one.join().is_err());
+                }
+                end(&node, Ok(()), &shutdown).await
+            }
+            "the first one last" => {
+                node.start().await.unwrap();
+                let first = thread::Builder::new().name("the first one".into());
+                let first = first.spawn(|| panic!("the first one last")).unwrap();
+                turns.0.wait();
+                panic_elsewhere("another one");
+                turns.1.wait();
+                assert!(first.join().is_err());
+                end(&node, Ok(()), &shutdown).await
+            }
+            "after the stop" => {
+                shutdown.cancel();
+                let ended = run_until(&node, &shutdown).await;
+                assert_eq!(ended, Ok(()));
+                panic_elsewhere("after the stop");
+                ended
+            }
+            how => unreachable!("{how}"),
+        };
+        drop(node);
+        let answer = ended.err().unwrap_or_default();
+        exit(last(&answer, &crash, logs::flush_logging).into())
+    }
+
+    /// The panic came when the stop was over.
+    const NOT_IN_TIME: i32 = 99;
+
+    /// Whenever a panic comes, and also if the stop after it never ends. The node is stopped if there
+    /// is one, unless that is up to the thread that panics.
+    #[test]
+    fn a_panic_ends_the_process_with_2_at_any_time() {
+        let name = "a_panic_ends_the_process_with_2_at_any_time";
+        if let Some(how) = crash_of_a_process() {
+            // The node of `znnd` starts and stops on a thread of this name.
+            let main = thread::Builder::new().name("main".into());
+            let main = main.spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                runtime.block_on(crash_at_some_time(&how))
+            });
+            main.unwrap().join().unwrap();
+        }
+        let hows = [
+            ("no node yet", "no node yet", false),
+            ("a start", "a start", true),
+            ("a stop", "a stop", true),
+            ("a stop without an end", "no end", false),
+            ("the main thread", "the main thread", false),
+            ("an import", "in the middle of an import", true),
+            ("many at once", " of many", true),
+            ("the first one last", "the first one last", true),
+            ("after the stop", "after the stop", true),
+        ];
+        thread::scope(|all| {
+            for (how, reason, stops) in hows {
+                all.spawn(move || {
+                    let start = Instant::now();
+                    let mut ended = crashing(name, how, "");
+                    for _ in 0..4 {
+                        if ended.0 == Some(NOT_IN_TIME) {
+                            ended = crashing(name, how, "");
+                        }
+                    }
+                    let (code, stderr) = ended;
+                    assert_eq!(code, Some(2), "{how}: {stderr}");
+                    assert_last_words(how, &stderr, reason);
+                    let stopped = stderr.contains("releasing dataDir lock");
+                    assert_eq!(stopped, stops, "{how}: {stderr}");
+                    assert!(
+                        start.elapsed() < STOP_LIMIT,
+                        "{how} takes as long as it may"
+                    );
+                });
+            }
+        });
+    }
+
+    /// Runs a node that has no port to listen on, and ends like `znnd` with the exit code `code`.
+    /// Something panics while the last lines are written.
+    fn crash_in_the_last_flush(how: &str, code: u8) -> ! {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+                Ok(text.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("the log thread");
+            }
+        }
+
+        logs::init_logging("info");
+        let crash = Arc::new(Crash::default());
+        let told = Arc::new(Barrier::new(2));
+        if how == "a slow thread" {
+            let (crash, told) = (Arc::clone(&crash), Arc::clone(&told));
+            logs::log_panics(move |why, write| {
+                let write = |is_first: bool| {
+                    told.wait();
+                    // The flush ends before the thread does anything more.
+                    thread::sleep(Duration::from_millis(500));
+                    write(is_first);
+                };
+                crash.end_for(why, STOP_LIMIT, &write);
+            });
+        } else {
+            crash.end_process(STOP_LIMIT);
+        }
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port().to_string();
+        let args = ["--config", &std::env::var(CONFIG).unwrap(), "--port", &port];
+        let flags = parse_root_flags(args.map(String::from)).unwrap();
+        let mut answer = run_node(&flags, &crash).unwrap_err();
+        assert_eq!(answer.code, 1);
+        if code == 0 {
+            answer = Answer::default();
+        }
+        let flush = |text: &str| {
+            logs::flush_logging(text);
+            match how {
+                "the log thread" => {
+                    ChannelLogger::with_writer(Level::Info, Arc::new(RealClock), Broken).flush()
+                }
+                "another thread" => panic_elsewhere("another thread"),
+                "a slow thread" => {
+                    thread::spawn(|| panic!("a slow thread"));
+                    told.wait();
+                    return;
+                }
+                how => unreachable!("{how}"),
+            }
+            // Nobody is left to stop a node, so the thread that panics ends the process.
+            exit(NOT_AT_ONCE)
+        };
+        exit(last(&answer, &crash, flush).into())
+    }
+
+    /// The panic has not ended the process.
+    const NOT_AT_ONCE: i32 = 98;
+
+    /// `znnd` has stopped its node then, and knows its exit code.
+    #[test]
+    fn a_panic_in_the_last_flush_ends_the_process_with_2() {
+        let name = "a_panic_in_the_last_flush_ends_the_process_with_2";
+        if let Some(how) = crash_of_a_process() {
+            let (how, code) = how.split_once(", ").unwrap();
+            crash_in_the_last_flush(how, code.parse().unwrap());
+        }
+        thread::scope(|all| {
+            for how in ["the log thread", "another thread", "a slow thread"] {
+                for code in 0..=1 {
+                    all.spawn(move || {
+                        let what = format!("{how}, {code}");
+                        let (ended, stderr) = crashing(name, &what, "");
+                        assert_eq!(ended, Some(2), "{what}: {stderr}");
+                        assert_last_words(&what, &stderr, how);
+                        let failed = stderr.lines().any(|line| line.starts_with("error: "));
+                        assert_eq!(failed, code == 1, "{what}: {stderr}");
+                    });
+                }
+            }
+        });
     }
 }

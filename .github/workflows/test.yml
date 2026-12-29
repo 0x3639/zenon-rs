@@ -3,10 +3,9 @@ name: Test
 # Runs workspace lint, format, fault-hook-free source, test, golden-vector,
 # security audit, and release-script checks.
 #
-# NOTE: Pull requests targeting `develop` or `dev` intentionally do NOT trigger
-# builds. PRs and pushes to `main`, `testnet`, `release/**`, and `refactor/**`
+# PRs and pushes to `main`, `dev`, `testnet`, `release/**`, and `refactor/**`
 # (plus manual workflow_dispatch) trigger CI.
-# On `main`, `testnet`, and `release/**`, full-workspace checks ALWAYS run.
+# On `main`, `dev`, `testnet`, and `release/**`, full-workspace checks ALWAYS run.
 # On `refactor/**` during Phases 0-6, `PHASE_CRATES` below named the migrated
 # crate prefix (e.g. "zenon-testkit zenon-common zenon-abi zenon-nom zenon-wallet");
 # it is empty at Commit 0 and from Phase 7 on (all 16 crates migrated), so every
@@ -17,12 +16,14 @@ on:
   pull_request:
     branches:
       - main
+      - dev
       - testnet
       - "release/**"
       - "refactor/**"
   push:
     branches:
       - main
+      - dev
       - testnet
       - "release/**"
       - "refactor/**"
@@ -38,7 +39,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Empty = full workspace (always enforced on main/testnet/release/**, Commit 0,
+  # Empty = full workspace (always enforced on main/dev/testnet/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** set this to the migrated L0..Lk prefix.
   # Phase 7 migrated the last crates (zenon-pillar, zenon-node, zenon-app): full workspace.
   PHASE_CRATES: ""
@@ -84,6 +85,9 @@ jobs:
           cargo metadata --no-deps --locked --format-version 1 > /dev/null
           python3 scripts/check_dag.py --phase "${PHASE_NUM}"
           python3 scripts/loc_audit.py --self-test
+      - name: Verify the golden vectors belong to their generator
+        # Hashes only. Making the vectors again needs Go and a go-zenon-v1 checkout.
+        run: tools/go-oracle/run.sh --check-sums
       - name: Check workspace / phase-prefix targets
         run: |
           set -euo pipefail
@@ -102,6 +106,10 @@ jobs:
           else
             cargo check --locked --workspace --all-targets
           fi
+      - name: Lint the execution differential's Rust node
+        # A workspace of its own that uses the crates of this one, so the steps above and below leave
+        # it out. It needs no go-zenon-v1 checkout.
+        run: tools/go-oracle/execdiff/rsnode.sh clippy --all-targets -- -D warnings
       - name: Verify crates/** carry no fault-injection hooks & the overlay fault catalog
         # Phase 8 (docs/ARCHITECTURE_UPGRADE_PLAN.md §8.2): the 48 Bend node faults live only in
         # test/bend/node_faults.py as transient source-overlay mutations; `--check` verifies the
@@ -192,6 +200,7 @@ jobs:
                   cargo test --locked -p "$pkg"
                   ;;
               esac
+              [ "$pkg" != zenon-node ] || cargo test --locked -p "$pkg" --example mixed_testnet_fuzzer
             done
           else
             cargo test --locked --workspace --exclude zenon-common --exclude zenon-store --exclude zenon-abi --exclude zenon-chain --exclude zenon-consensus --exclude zenon-vm --exclude zenon-protocol --exclude zenon-pillar --exclude zenon-node
@@ -204,7 +213,15 @@ jobs:
             run_pkg_without_bend_tests zenon-protocol
             run_pkg_without_bend_tests zenon-pillar
             run_pkg_without_bend_tests zenon-node
+            cargo test --locked -p zenon-node --example mixed_testnet_fuzzer
           fi
+      - name: Run the wildcard listener tests where the system keeps IPv4 off `[::]`
+        # As Windows and FreeBSD do by default. Go listens for IPv4 there too, but for libp2p at `/ip6/::` it never does.
+        run: |
+          set -euo pipefail
+          sudo sysctl -w net.ipv6.bindv6only=1
+          cargo test --locked -p zenon-p2p --lib -- wildcard_tcp_listener wildcard_udp_listener a_listener_at_any_ipv6_address | tee /dev/stderr | grep "ok. 3 passed"
+          cargo test --locked -p zenon-node --lib -- test_listener_takes_the_addresses | tee /dev/stderr | grep "ok. 1 passed"
       - name: Verify source-overlay mutation harness (mutate_check.py)
         run: python3 scripts/mutate_check.py --self-test
 
@@ -222,8 +239,7 @@ jobs:
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit
-      - name: Run cargo audit
-        continue-on-error: true
+      - name: Run cargo audit (exceptions are in .cargo/audit.toml)
         run: cargo audit
 
   version_script_test:

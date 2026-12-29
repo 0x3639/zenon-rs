@@ -235,25 +235,27 @@ impl SporkIndex {
         height: u64,
         params: &ProtocolParams,
     ) -> (Option<Spork>, Vec<Spork>) {
-        if height == 0 {
-            return (None, Vec::new());
+        check_entries_implemented(self.table.read().sporks.values(), height, params)
+    }
+
+    /// Runs [`Self::check_active_sporks_implemented`] against the table as it would be after
+    /// applying `patch` at `height`, without changing the index. Lets the momentum pool reject a
+    /// momentum before publishing it (`validateSingleSporkBeforeCommitLocked`).
+    pub fn probe_patch(
+        &self,
+        height: u64,
+        patch: &Patch,
+        params: &ProtocolParams,
+    ) -> Result<(Option<Spork>, Vec<Spork>), ChainError> {
+        let parsed = parse_spork_patch(patch)?;
+        if parsed.is_empty() {
+            return Ok(self.check_active_sporks_implemented(height, params));
         }
-        let guard = self.table.read();
-        let mut entries: Vec<&SporkEntry> = guard.sporks.values().collect();
-        entries.sort_by(|a, b| a.spork.id.bytes().cmp(b.spork.id.bytes()));
-        let (mut just_now, mut unimplemented) = (None, Vec::new());
-        for entry in entries {
-            let s = &entry.spork;
-            if s.activated && entry.cache_active_height <= height {
-                if s.enforcement_height <= height && !params.is_spork_implemented(&s.id) {
-                    unimplemented.push(s.clone());
-                }
-                if s.enforcement_height == height {
-                    just_now = Some(s.clone());
-                }
-            }
+        let mut sporks = self.table.read().sporks.clone();
+        for (key_id, next) in parsed {
+            merge_spork_entry(&mut sporks, key_id, next, height);
         }
-        (just_now, unimplemented)
+        Ok(check_entries_implemented(sporks.values(), height, params))
     }
 
     /// Rebuilds the index from `view` at `frontier_height` (recovering `cache_active_height` from
@@ -281,7 +283,7 @@ impl SporkIndex {
             else {
                 continue;
             };
-            let spork = try_parse_spork_info(&val)?;
+            let spork = parse_spork_record(&key_id, &val)?;
             let cache_active_height = if spork.activated {
                 find_cache_active_height(view, &key_id, frontier_height)?
             } else {
@@ -313,45 +315,14 @@ impl SporkIndex {
 
     /// Incrementally applies momentum `height`'s `NomState` [`Patch`] atomically.
     pub fn apply_patch(&self, height: u64, patch: &Patch) -> Result<(), ChainError> {
-        let mut parsed = Vec::new();
-        for (key, val) in patch.iter() {
-            if let Some(key_id) = parse_spork_storage_key(key) {
-                let spork = match val {
-                    Some(bytes) if !bytes.is_empty() => Some(try_parse_spork_info(bytes)?),
-                    _ => None,
-                };
-                parsed.push((key_id, spork));
-            }
-        }
+        let parsed = parse_spork_patch(patch)?;
 
         let new_mask = {
             let mut guard = self.table.write();
             let prev_frontier_height = guard.frontier_height;
             let mut changes = Vec::with_capacity(parsed.len());
             for (key_id, next_spork) in parsed {
-                let prev = guard.sporks.get(&key_id).cloned();
-                match next_spork {
-                    Some(spork) => {
-                        let cache_active_height = if spork.activated {
-                            match &prev {
-                                Some(p) if p.spork.activated => p.cache_active_height.min(height),
-                                _ => height,
-                            }
-                        } else {
-                            u64::MAX
-                        };
-                        guard.sporks.insert(
-                            key_id,
-                            SporkEntry {
-                                spork,
-                                cache_active_height,
-                            },
-                        );
-                    }
-                    None => {
-                        guard.sporks.remove(&key_id);
-                    }
-                }
+                let prev = merge_spork_entry(&mut guard.sporks, key_id, next_spork, height);
                 changes.push((key_id, prev));
             }
             guard.frontier_height = height;
@@ -460,6 +431,85 @@ fn parse_spork_storage_key(key: &[u8]) -> Option<Hash> {
     (rest.len() == HASH_SIZE)
         .then(|| Hash::from_bytes(rest).ok())
         .flatten()
+}
+
+/// Decodes every spork write in a `NomState` patch (`None` = the entry is deleted).
+fn parse_spork_patch(patch: &Patch) -> Result<Vec<(Hash, Option<Spork>)>, ChainError> {
+    let mut parsed = Vec::new();
+    for (key, val) in patch.iter() {
+        if let Some(key_id) = parse_spork_storage_key(key) {
+            let spork = match val {
+                Some(bytes) if !bytes.is_empty() => Some(parse_spork_record(&key_id, bytes)?),
+                _ => None,
+            };
+            parsed.push((key_id, spork));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Applies one spork write made at `height`, returning the entry it replaced.
+fn merge_spork_entry(
+    sporks: &mut HashMap<Hash, SporkEntry>,
+    key_id: Hash,
+    next: Option<Spork>,
+    height: u64,
+) -> Option<SporkEntry> {
+    let Some(spork) = next else {
+        return sporks.remove(&key_id);
+    };
+    let cache_active_height = if spork.activated {
+        match sporks.get(&key_id) {
+            Some(prev) if prev.spork.activated => prev.cache_active_height.min(height),
+            _ => height,
+        }
+    } else {
+        u64::MAX
+    };
+    sporks.insert(
+        key_id,
+        SporkEntry {
+            spork,
+            cache_active_height,
+        },
+    )
+}
+
+fn check_entries_implemented<'a>(
+    entries: impl Iterator<Item = &'a SporkEntry>,
+    height: u64,
+    params: &ProtocolParams,
+) -> (Option<Spork>, Vec<Spork>) {
+    if height == 0 {
+        return (None, Vec::new());
+    }
+    let mut entries: Vec<&SporkEntry> = entries.collect();
+    entries.sort_by(|a, b| a.spork.id.bytes().cmp(b.spork.id.bytes()));
+    let (mut just_now, mut unimplemented) = (None, Vec::new());
+    for entry in entries {
+        let s = &entry.spork;
+        if s.activated && entry.cache_active_height <= height {
+            if s.enforcement_height <= height && !params.is_spork_implemented(&s.id) {
+                unimplemented.push(s.clone());
+            }
+            if s.enforcement_height == height {
+                just_now = Some(s.clone());
+            }
+        }
+    }
+    (just_now, unimplemented)
+}
+
+/// Decodes the spork stored under `key_id`, which has to be its own id.
+fn parse_spork_record(key_id: &Hash, data: &[u8]) -> Result<Spork, ChainError> {
+    let spork = try_parse_spork_info(data)?;
+    if spork.id != *key_id {
+        return Err(ChainError::Other(format!(
+            "chain: invalid spork record encoding: key id {key_id} != payload id {}",
+            spork.id
+        )));
+    }
+    Ok(spork)
 }
 
 fn try_parse_spork_info(data: &[u8]) -> Result<Spork, ChainError> {
@@ -578,6 +628,39 @@ mod tests {
         assert!(!idx.is_spork_active(&htlc, 94));
         assert!(idx.is_spork_active(&htlc, 95));
         assert!(idx.is_spork_active(&htlc, 100));
+    }
+
+    #[test]
+    fn spork_stored_under_another_id_is_refused() {
+        let (key, id) = (HTLC_SPORK.spork_id, DYNAMIC_PLASMA_SPORK.spork_id);
+        let refused =
+            format!("chain: invalid spork record encoding: key id {key} != payload id {id}");
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(key), &make_spork(id, true, 0).data());
+
+        let idx = SporkIndex::default();
+        idx.apply_patch(1, &Patch::new()).unwrap();
+        assert_eq!(idx.apply_patch(2, &patch).unwrap_err().to_string(), refused);
+        assert_eq!(idx.frontier_height(), 1);
+        assert!(idx.enforced_spork_ids_at(2).is_empty());
+
+        let mut ts = TestStore::open();
+        ts.store
+            .stage_momentum(MomentumCommitInput {
+                identifier: HashHeight::new(Hash::new(b"m1"), 1),
+                momentum_proto: vec![],
+                nom_patch: patch,
+                chain_cache_patch: Patch::new(),
+                consensus_ops: vec![],
+                meta_ops: vec![],
+            })
+            .unwrap();
+        ts.store.drain().unwrap();
+        let view = ts.store.frontier_view();
+        assert_eq!(
+            idx.bootstrap_from_view(&view, 1).unwrap_err().to_string(),
+            refused
+        );
     }
 
     #[test]

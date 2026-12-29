@@ -1,44 +1,84 @@
 ---
 id: mixed-testnet-fuzzing
-title: 6-Node Mixed-Validator Fuzzing
+title: Go and Rust Nodes in One Network
 sidebar_position: 3
 ---
 
-# 6-Node Mixed-Validator Adversarial Fuzzing
+# Go and Rust Nodes in One Network
 
-To stress-test real cross-implementation consensus before mainnet Pillar deployment, we built a reproducible **6-node mixed-validator adversarial testbed** (`3 go-zenon + 3 zenon-rs` Pillars + 2 cold cross-sync nodes + a rogue P2P attacker) in `crates/zenon-node/examples/mixed_testnet_fuzzer/`. Full details are in `docs/MIXED_TESTNET_FUZZING.md`.
+Three pillars of [`go-zenon-v1`](https://github.com/zenon-network/go-zenon-v1) and three of `zenon-rs` make one chain in a network of their own, and a suite tries to make them disagree: `crates/zenon-node/examples/mixed_testnet_fuzzer/`. Everything about it is in `docs/MIXED_TESTNET_FUZZING.md`.
 
-## Architecture & Topology
+## What It Compares
 
-- **Validators:** `go1`, `go2`, `go3` (`go-zenon/dev 175f305`) + `rs1`, `rs2`, `rs3` (`zenon-rs` `znnd` built from this tree) co-producing momentums on Chain ID `69`. The Rust nodes run the v2 stack: `zenon-store` on `redb`, legacy DevP2P until `Libp2pSpork` and P2P-A after it, and the pure-Tokio HTTP/WebSocket RPC server.
-- **Harness:** The fuzzer itself is a `zenon-node` example. It talks to every node through the in-tree `zenon_node::rpc::transport` HTTP and WebSocket clients, and its Phase 6 attacker is a `zenon_p2p::modern::backend::ModernBackend` (P2P-A) peer.
-- **Watchdog:** After every phase, compares every momentum (`hash`, `previousHash`, `changesHash`, `version`, `nextFusionPrice`, `nextWorkPrice`, producer) and full embedded RPC state across all running nodes.
-- **Deterministic & Isolated:** Uses a devnet-only mnemonic, isolated `--work-dir`, and `--seed` PRNG; never touches `~/.znn` or `~/Library/znn`.
+- **Every answer, byte for byte.** After every phase all six nodes get the same few thousand questions: every momentum, every account chain, everything that the read-only RPC methods say about all twelve contracts, and all 82 methods with odd parameters.
+- **The whole state, entry by entry,** whenever nodes are down.
+- **Refusals** with their code and text, **subscriptions** over WebSocket with every message, and every byte that a node sends to a **hostile peer**.
+- **The same chain made three times:** six Go pillars, six Rust pillars, and three and three, with the same keys and the same user blocks. All three chains have to be the same to the last byte.
+- **When a pillar begins to produce:** started in its own slot, or far behind the chain, a Rust pillar has to make the same slots as a Go one.
+- **Lost slots:** while all six pillars run and know each other, none may miss its slot. The suite counts them for each kind.
 
-## Running the 10-Phase Suite
+## Phases
+
+| Phase | What happens |
+|---:|---|
+| **1** | Start over legacy devp2p, rules before the sporks |
+| **2** | Five sporks are activated while the network runs; nodes restart during the switch to libp2p |
+| **3** | All twelve contracts, good calls and refused ones |
+| **4** | Blocks that break a rule, broken contract calls, broken RPC requests |
+| **5** | Two spends of the same height at once, a burst of large blocks |
+| **6** | A hostile peer: 187 attacks on a node of each kind |
+| **7** | `SIGKILL`, a halt of all nodes, only two nodes left, `znnd rollback` |
+| **8** | A Go fork against a Rust fork, both with contract receives; each side has to give way once |
+| **9** | The same chain three times, over the first `Update()` with rewards |
+| **10** | Each kind takes the whole chain from only the other kind, over both P2P stacks and after a rollback |
+| **11** | An unknown spork stops all nodes at the same height |
+
+## Running It
 
 ```bash
-# 1. Build reference go-zenon binary
-git clone https://github.com/zenon-network/go-zenon.git /tmp/go-zenon-ref
-(cd /tmp/go-zenon-ref && git checkout 175f30560fa7347880f0c98cabb1ad27ba849f06 && go build -o /tmp/go-znnd ./cmd/znnd)
+git clone https://github.com/zenon-network/go-zenon-v1.git /tmp/go-zenon-v1
+git -C /tmp/go-zenon-v1 fetch origin pull/239/head
+tools/go-v1-mixed-testnet/build.sh /tmp/go-zenon-v1 /tmp/v1
 
-# 2. Build zenon-rs binary & fuzzer
-cargo build --release --locked -p zenon-app --bin znnd
+ZENON_GIT_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p zenon-app --bin znnd
 cargo build --release --locked -p zenon-node --example mixed_testnet_fuzzer
 
-# 3. Run all 10 adversarial phases
-cargo run --release --locked -p zenon-node --example mixed_testnet_fuzzer -- \
-  --go-znnd /tmp/go-znnd \
+./target/release/examples/mixed_testnet_fuzzer \
+  --go-znnd /tmp/v1/bin/znnd --go-statedump /tmp/v1/bin/statedump \
   --rs-znnd ./target/release/znnd \
-  --work-dir /tmp/zenon-mixed-fuzz \
-  --seed 1337 \
-  --abi-fuzz-rounds 240
+  --work-dir /tmp/zenon-mixed --base-port 41000 --seed 1337
 ```
 
-## Summary of All 10 Phases
+A run takes about 80 minutes. It uses only `127.0.0.1`, a genesis of its own and its work directory.
+
+## Results
+
+Against `go-zenon-v1` `0839de28` (`dev` with pull request #239) on 2026-12-29, all eleven phases, **no finding**:
+
+- 107,651 questions were asked in 20 comparisons, and none was answered differently;
+- the whole state was compared 13 times, up to 6,438 entries, and was always equal;
+- all 187 attacks of the hostile peer went as `go-zenon-v1` does it;
+- `rs1` undid 18 momentums while it ran, and then `go1` 18, and all six had the same chain again;
+- Go, Rust and mixed pillars made the same chain;
+- while the net was whole, no pillar lost a slot: Go made 145, Rust 134.
+
+That was seed 2390. The seeds 1618, 31415 and 4242, against `5bc3368` and with 171 attacks, had no finding either, nor had five runs with earlier, less strict versions of the suite.
+
+The suite found two differences, which are fixed.
+
+- An empty momentum with a wrong changes hash and a producer that does not have the slot was refused for the producer, and `go-zenon-v1` refuses it for the changes hash. So `zenon-rs` held it against another peer, and did not remember the momentum.
+- A Rust pillar left some of its own slots empty that a Go pillar makes. That happened when it was started in its own slot, when it started behind the chain, and when the clock of the machine was corrected. Blocks, state and answers were the same.
+
+One difference is kept, for momentums with account blocks: `zenon-rs` asks for the hash, the signature and the producer before it executes the blocks, and `go-zenon-v1` after that. If such a momentum has a second fault, the logs name different ones. Both refuse it.
+
+The suite of `go-zenon-v1` itself, with two nodes each of `go-zenon`, `go-zenon-v1` and `zenon-rs`, passed all ten phases without a finding as well.
+
+## History: Runs Against `go-zenon`
+
+Before 2026-12-28 the reference was `go-zenon` `175f305`, and the suite had ten phases and compared a choice of fields.
 
 :::note Recorded v1 Baseline & v2 Phase 8 Runs
-The table below summarizes the original 10-phase run of `zenon-rs` v1 (commit `64eb6a7`, `--seed 1337`) against `go-zenon` `175f305`. Phase 8 v2 results across both the in-tree `3 go-zenon/dev + 3 zenon-rs v2` harness and the 3-way `2 go-zenon/dev + 2 go-zenon-v1 + 2 zenon-rs v2` harness (`0` chain splits and `0` state divergences, plus the open Phase 10 transient RPC visibility note and Go-side liveness timeouts) are recorded in `docs/BASELINE_MANIFEST.md` §8.4 and `docs/MIXED_TESTNET_FUZZING.md` §6.
+The table below summarizes the original 10-phase run of `zenon-rs` v1 (commit `64eb6a7`, `--seed 1337`) against `go-zenon` `175f305`. Phase 8 v2 results across both the in-tree `3 go-zenon/dev + 3 zenon-rs v2` harness and the 3-way `2 go-zenon/dev + 2 go-zenon-v1 + 2 zenon-rs v2` harness (`0` chain splits and `0` state divergences, plus the open Phase 10 transient RPC visibility note and Go-side liveness timeouts) are recorded in `docs/BASELINE_MANIFEST.md` §8.4 and `docs/MIXED_TESTNET_FUZZING.md` §7.
 :::
 
 | Phase | Adversarial Scenario | Empirical Outcome (v1) |
@@ -54,7 +94,7 @@ The table below summarizes the original 10-phase run of `zenon-rs` v1 (commit `6
 | **9** | Cold 7th-node cross-implementation genesis sync (`rs-cold ← go1`, `go-cold ← rs1`) with `"P2PBackend": "libp2p"` | Both synced `1..412` bit-for-bit across all 8 sporks + reorged history |
 | **10** | Unknown spork emergency halt & S-4c post-halt restart refusal | All 6 validators halted identically at `h = 420` (`enforcementHeight = 421`) |
 
-## Discovered & Fixed Issues
+### Issues Found Then
 
 Across **420+ mixed momentums** (`Go = 202`, `Rust = 209`) in the v1 baseline run, **zero consensus splits or state divergences** occurred. Two non-consensus DoS/hygiene issues matching post-`175f305` upstream `go-zenon` PRs were identified and fixed:
 

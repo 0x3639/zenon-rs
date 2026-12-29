@@ -21,7 +21,7 @@ use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::is_embedded_address;
 use zenon_nom::{AccountBlock, DetailedMomentum};
 use zenon_pow::pow;
-use zenon_vm::verifier::{PreverifiedFlags, PreverifiedMomentum};
+use zenon_vm::verifier::{blocks_match_content, PreverifiedFlags, PreverifiedMomentum};
 
 /// Default per-thread raw-32B `VerifyingKey` LRU capacity.
 pub const DEFAULT_VK_CACHE_CAP: usize = 4096;
@@ -135,6 +135,9 @@ pub struct PreverifyChecks {
 }
 
 /// Computes the stateless Stage-2 checks for `detailed` (hash, Ed25519 seal, per-block flags).
+///
+/// The blocks of a momentum that is refused whatever they are do not get checked: its hash or
+/// seal is invalid, or they are not the ones it lists.
 #[must_use]
 pub fn preverify_checks_cached(
     detailed: &DetailedMomentum,
@@ -151,11 +154,18 @@ pub fn preverify_checks_cached(
         } else {
             (false, false)
         };
-    let block_flags = detailed
-        .account_blocks
-        .iter()
-        .map(|b| preverify_account_block_cached(b, vk_cache))
-        .collect();
+    let block_flags = if mom_hash_valid
+        && mom_sig_valid
+        && blocks_match_content(&mom.content, &detailed.account_blocks).is_ok()
+    {
+        detailed
+            .account_blocks
+            .iter()
+            .map(|b| preverify_account_block_cached(b, vk_cache))
+            .collect()
+    } else {
+        vec![PreverifiedFlags::empty(); detailed.account_blocks.len()]
+    };
     PreverifyChecks {
         mom_hash_valid,
         mom_sig_checked,
@@ -279,19 +289,17 @@ impl PreverifyPool {
                         let Ok(work) = item else {
                             break;
                         };
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            checks(&work.detailed, &mut vk_cache)
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                checks(&work.detailed, &mut vk_cache)
+                            }));
                         let preverified = match outcome {
                             Ok(c) => with_checks(work.detailed, c),
                             Err(_) => {
-                                // The cache may hold a half-updated entry: start a fresh one.
+                                // The node stops now, as go-zenon-v1 does. Until it has, whoever
+                                // waits for this momentum gets it. The cache may hold a
+                                // half-updated entry: start a fresh one.
                                 vk_cache = VerifyingKeyCache::new(vk_cache_cap);
-                                zenon_common::zwarn!(
-                                    target: zenon_common::logs::targets::PROTOCOL,
-                                    seq = work.seq,
-                                    "Stage-2 pre-verification panicked; Stage 4 re-verifies the momentum"
-                                );
                                 unchecked(work.detailed)
                             }
                         };

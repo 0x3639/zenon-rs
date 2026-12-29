@@ -4,34 +4,34 @@ pub mod config;
 pub(crate) mod config_json;
 pub mod defaults;
 pub mod errors;
+pub(crate) mod ip_limit;
 #[allow(clippy::module_inception)]
 pub mod node;
+pub mod rollback;
 pub mod rpc;
 pub mod rpc_exposure;
 pub mod rpcstack;
 
 #[cfg(test)]
+mod flood_tests;
+#[cfg(test)]
 mod tests;
 
 pub use config::{
-    join_host_port, normalize_listen_host, Config, NetConfig, NodeConfig, ProducerConfig,
-    RPCConfig, Secret, REDACTED_MARKER,
+    join_host_port, Config, NetConfig, NodeConfig, ProducerConfig, RPCConfig, Secret,
+    REDACTED_MARKER,
 };
 pub use defaults::{
-    default_data_dir, default_node_config, replace_home_variable, DEFAULT_HTTP_HOST,
+    default_data_dir, default_node_config, expand_path, DEFAULT_HTTP_HOST,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS, DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_SUBSCRIPTIONS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_WALLET_DIR,
     DEFAULT_WS_HOST,
 };
-pub use errors::{convert_dir_lock_error, convert_file_lock_error, NodeError};
+pub use errors::NodeError;
 pub use node::Node;
-pub use rpc_exposure::{
-    compute_rpc_exposure_warnings, cors_pattern_wildcards_host, ListenerExposure,
-    RpcExposureWarning,
-};
+pub use rpc_exposure::{compute_rpc_exposure_warnings, ListenerExposure, RpcExposureWarning};
 pub use rpcstack::{
-    check_module_availability, check_path, check_timeouts, effective_max_connections,
-    effective_max_http_connections, effective_max_ws_connections, register_apis_from_whitelist,
-    validate_prefix, ws_remote_ip, CorsPolicy, HttpConfig, HttpRpcHandler, HttpServer, VHostPolicy,
-    WsConfig, WsConnLimiter, WsRpcHandler, DEFAULT_SHUTDOWN_TIMEOUT,
+    check_timeouts, effective_max_connections, effective_max_http_connections,
+    effective_max_ws_connections, register_apis_from_whitelist, CorsPolicy, HttpConfig,
+    HttpRpcHandler, HttpServer, VHostPolicy, WsConfig, WsRpcHandler, DEFAULT_SHUTDOWN_TIMEOUT,
 };

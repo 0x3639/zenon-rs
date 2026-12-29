@@ -52,50 +52,32 @@ pub enum TypeError {
     InvalidZtsSize(usize),
     InvalidZtsPrefix(String),
     Bech32(String),
-    DeProtoNil(String),
-    DeProtoWrongSize {
-        kind: &'static str,
-        expected: usize,
-        got: usize,
-    },
-    InvalidAccountHeaderAddress(Box<TypeError>),
+    /// The named protobuf message lacks a field or holds one of the wrong length.
+    InvalidProto(&'static str),
     Protobuf(String),
 }
 
 impl std::fmt::Display for TypeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidHashSize(n) => write!(f, "error hash size {n}"),
-            Self::InvalidHexHashSize(n) => write!(f, "error hex hash size {n}"),
-            Self::InvalidHex(s) => write!(f, "invalid hex: {s}"),
-            Self::InvalidAddressSize(n) => write!(f, "error address size {n}"),
-            Self::InvalidAddressPrefix(s) => write!(f, "invalid address prefix {s}"),
-            Self::InvalidZtsSize(n) => write!(f, "invalid ZTS size error {n}"),
-            Self::InvalidZtsPrefix(s) => write!(f, "invalid ZTS String prefix {s}"),
-            Self::Bech32(s) => write!(f, "invalid bech32: {s}"),
-            Self::DeProtoNil(s) => write!(f, "invalid DeProto - nil {s} proto"),
-            Self::DeProtoWrongSize {
-                kind,
-                expected,
-                got,
-            } => write!(
-                f,
-                "invalid DeProto - wanted {kind} size {expected} but got {got}"
-            ),
-            Self::InvalidAccountHeaderAddress(e) => write!(f, "invalid address: {e}"),
+            Self::InvalidHashSize(_) => f.write_str("types: invalid hash byte length"),
+            // What parsing a hash, an address or a token standard reports: go-zenon-v1's texts,
+            // which its RPC server passes on to clients.
+            Self::InvalidHexHashSize(_) | Self::InvalidHex(_) => {
+                f.write_str("types: invalid 64-character hex hash")
+            }
+            Self::InvalidAddressSize(_) => f.write_str("types: invalid address byte length"),
+            Self::InvalidAddressPrefix(_) => f.write_str("types: invalid address Bech32 HRP"),
+            Self::InvalidZtsSize(_) => f.write_str("types: invalid token standard byte length"),
+            Self::InvalidZtsPrefix(_) => f.write_str("types: invalid token standard Bech32 HRP"),
+            Self::Bech32(s) => f.write_str(s),
+            Self::InvalidProto(message) => write!(f, "nom: invalid {message}"),
             Self::Protobuf(s) => write!(f, "protobuf decode error: {s}"),
         }
     }
 }
 
-impl std::error::Error for TypeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidAccountHeaderAddress(e) => Some(e.as_ref()),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for TypeError {}
 
 #[cfg(test)]
 mod json_tests {

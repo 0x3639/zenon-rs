@@ -24,7 +24,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT"
-repository = "https://github.com/zenon-network/go-zenon"
 
 [workspace.dependencies]
 # Internal workspace crates (strictly acyclic DAG; see PORTING.md)
@@ -71,3 +70,8 @@ redb = "5"
 
 # Async runtime & networking
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"] }
+
+# On x86-64 with AVX2 this crate takes its vector code, which needs about 10 ms for a signature if it is
+# not optimised. That was almost half of what the tests compute.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3

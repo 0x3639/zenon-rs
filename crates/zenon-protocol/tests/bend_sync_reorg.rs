@@ -1,5 +1,5 @@
 //! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
-//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 14 witnessed mutants)
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 24 Lean-verified laws, 49 witnessed mutants)
 //! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
 //! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
 //!
@@ -15,10 +15,14 @@
 //!    `RejectedCandidates`: strict `< j` ordering, within-height wait before `PostProducerInvalid`,
 //!    exact `>= i` rewind, explicit **alternate-valid-signature** `Content.len() > 0`
 //!    `Momentum.ChangesHash` -> non-poisoning `UncommittedBody`, `Content.is_empty()` -> poisoning
-//!    `SideChainRejected`, `VmRunPanic` non-quarantine, and `ImportDeferred` non-blocking commit.
+//!    `SideChainRejected`, a panicking account-block -> `UncommittedBody`, a verdict on the header
+//!    whose hash is remembered, a wrong signature or producer whose hash is not (the node's own
+//!    verifier and election judge the spoilt momentums), an internal failure without a penalty,
+//!    and `ImportDeferred` non-blocking commit.
 //! 3. `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets`:
-//!    Real `validation_failure`, `rememberable`, `is_uncommitted_body_error`, `RejectedCandidates`,
-//!    and `PeerQuarantine` (with `SteppedClock`) across all 8 failure categories and exact TTL
+//!    Real `account_block_failure`, `validation_failure`, `reject_if_validation_with`,
+//!    `RejectedCandidates`, and `PeerQuarantine` (with `SteppedClock`) across every failure
+//!    category (a missing parent under genuine and under forged bytes) and exact TTL
 //!    expiry (`now + ttl - 1` active vs `now + ttl` expired).
 //! 4. `bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred`:
 //!    Real `ChainBridgeImpl::insert_chain` verifying exact `depth == 30` allowed vs `depth == 31`
@@ -27,9 +31,14 @@
 //!    (`committed > removed_len`), and non-blocking `ImportDeferred` via `Stage4bBatchTracker` +
 //!    `DeferSyncSchedule`.
 //! 5. `bend_sync_reorg_s5_request_budget_8x_miss_penalty`:
-//!    Real `TokenBucket` & `RequestBudget` (`REQUEST_LOOKUP_RATE = 8192`,
-//!    `REQUEST_LOOKUP_BURST = 32768`, `REQUEST_MISS_COST = 8.0`) with `SteppedClock` verifying 8x
-//!    miss cost, immediate-admit boundaries (`7` vs `8`), and burst-cap clamping.
+//!    Real `RequestBudget` on a stepped clock: `8x` miss cost, waits of up to 4 s to the
+//!    nanosecond, service on debt beyond them, and refusals, which are charged as well and
+//!    stop at the largest debt.
+//! 6. `bend_sync_reorg_s6_relayed_momentums`:
+//!    Real `ProtocolManager`, `Fetcher` and `ChainBridgeImpl` with a peer at the other end of a
+//!    pipe, which passes a momentum on or serves it when asked: whom a forged, an early and an
+//!    invalid momentum is held against, and whether its hash is remembered. And the real `Peer` and
+//!    `Downloader`: what passed-on momentums say about the chain of a peer.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +47,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -47,6 +57,7 @@ use zenon_chain::{Chain, Genesis};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
+use zenon_common::rand::WyRand;
 use zenon_common::ticker::{new_ticker, Ticker};
 use zenon_common::time::{unix_secs_to_system_time, MockClock};
 use zenon_common::types::{
@@ -55,35 +66,50 @@ use zenon_common::types::{
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
-    Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
-    PillarReader,
+    Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, PillarReader,
+    ProducerEvent,
 };
-use zenon_genesis::mock::{embedded_genesis, PILLAR1, USER1, USER2};
+use zenon_genesis::mock::{embedded_genesis, MockKeyPair, PILLAR1, PILLAR2, PILLAR3, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
-    AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction, Nonce,
-    BLOCK_TYPE_USER_SEND,
+    encode_detailed_momentum, encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum,
+    MomentumContent, MomentumTransaction, Nonce, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+};
+use zenon_p2p::discover::NodeId;
+use zenon_p2p::{
+    msg_pipe, Cap, DiscReason, Msg, MsgPipeRw, MsgReader, MsgWriter, Peer as P2pPeer, RemoteAddr,
 };
 use zenon_pow::pow;
-use zenon_protocol::chain_bridge::new_chain_bridge_with_clock;
-use zenon_protocol::clock::{FatalHandler, SteppedClock};
+use zenon_protocol::chain_bridge::{
+    new_chain_bridge_with_clock, reject_if_validation_with, ChainBridgeImpl,
+};
+use zenon_protocol::clock::{tokio_now, FatalHandler, SteppedClock};
+use zenon_protocol::downloader::{Downloader, DownloaderConfig, SyncPeer};
 use zenon_protocol::error::ProtocolError;
-use zenon_protocol::interfaces::ChainManager;
+use zenon_protocol::handler::ProtocolManager;
+use zenon_protocol::interfaces::{ChainManager, SyncState};
+use zenon_protocol::peer::Peer;
 use zenon_protocol::pipeline::{
     preverify_account_block_cached, ChangesHashKind, ChangesHashTask, DeferSyncSchedule,
     PipelineControl, PreverifyPool, Stage4ItemOutcome, Stage4bBatchTracker, VerifyingKeyCache,
 };
+use zenon_protocol::protocol::{
+    decode_hash_list, encode_hash_list, StatusData, BLOCKS_MSG, GET_BLOCKS_MSG,
+    NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, PROTOCOL_VERSIONS, STATUS_MSG,
+};
 use zenon_protocol::quarantine::PeerQuarantine;
 use zenon_protocol::request_budget::{
-    TokenBucket, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
+    BudgetConfig, RequestBudget, WaitFn, MAX_PACE_WAIT, REQUEST_LOOKUP_BURST,
+    REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
 };
 use zenon_protocol::sidechain_rejection::{
-    candidate_key, is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
+    account_block_failure, validation_failure, RejectedCandidates,
 };
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::{
     momentum_static, momentum_static_with_preverified, new_account_block_verifier_with_params,
-    new_verifier_with_params, AccountBlockVerifier, PreverifiedFlags, VerifierError,
+    new_verifier_with_params, AccountBlockVerifier, MomentumVerifier, PreverifiedFlags,
+    VerifierError, VerifierImpl,
 };
 use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, VmError, VmExecError,
@@ -235,6 +261,15 @@ fn run_bend_queries(name: &str, query_exprs: &[String]) -> Vec<String> {
     lines
 }
 
+/// As `Bool.show` prints it.
+fn bend_show(b: bool) -> &'static str {
+    if b {
+        "True"
+    } else {
+        "False"
+    }
+}
+
 fn bend_bool(b: bool) -> &'static str {
     if b {
         "True{}"
@@ -261,6 +296,8 @@ fn assert_traces_match(suite: &str, bend_queries: &[String], rust_lines: &[Strin
 
 struct Pillar1Consensus {
     ticker: Arc<dyn Ticker>,
+    /// It can't tell who is elected.
+    down: AtomicBool,
 }
 
 impl Pillar1Consensus {
@@ -270,7 +307,15 @@ impl Pillar1Consensus {
                 unix_secs_to_system_time(0),
                 params.epoch_duration,
             )),
+            down: AtomicBool::new(false),
         })
+    }
+
+    fn elected(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err(ConsensusError::NoMomentumStore);
+        }
+        Ok(momentum.public_key == PILLAR1.public.as_slice())
     }
 }
 
@@ -297,7 +342,7 @@ impl PillarReader for Pillar1Consensus {
 
 impl ConsensusVerifier for Pillar1Consensus {
     fn verify_momentum_producer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
-        Ok(momentum.public_key == PILLAR1.public.as_slice())
+        self.elected(momentum)
     }
 
     fn verify_momentum_producer_at(
@@ -305,13 +350,8 @@ impl ConsensusVerifier for Pillar1Consensus {
         _frontier: HashHeight,
         momentum: &Momentum,
     ) -> Result<bool, ConsensusError> {
-        Ok(momentum.public_key == PILLAR1.public.as_slice())
+        self.elected(momentum)
     }
-}
-
-impl EventManager for Pillar1Consensus {
-    fn register(&self, _callback: Arc<dyn EventListener>) {}
-    fn unregister(&self, _callback: &Arc<dyn EventListener>) {}
 }
 
 impl Consensus for Pillar1Consensus {
@@ -327,9 +367,13 @@ impl Consensus for Pillar1Consensus {
     fn get_momentum_producer(&self, _time: SystemTime) -> Result<Address, ConsensusError> {
         Ok(PILLAR1.address)
     }
+    fn slot_at(&self, _time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        Ok(None)
+    }
     fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
         Arc::new(Self {
             ticker: Arc::clone(&self.ticker),
+            down: AtomicBool::new(self.down.load(Ordering::Relaxed)),
         })
     }
     fn fixed_pillar_reader(&self, _identifier: HashHeight) -> Arc<dyn PillarReader> {
@@ -492,6 +536,101 @@ fn make_signed_momentum(
     m.signature = PILLAR1.sign(m.hash.bytes()).to_vec();
     m.public_key = PILLAR1.public.to_vec();
     m
+}
+
+fn node_verifier(
+    chain: &Arc<Chain>,
+    consensus: Arc<dyn Consensus>,
+    params: &Arc<ProtocolParams>,
+) -> VerifierImpl {
+    let base_plasma_params = Arc::clone(params);
+    new_verifier_with_params(
+        Arc::clone(chain),
+        Some(consensus),
+        Arc::new(move |chain, block| {
+            let params = Arc::clone(&base_plasma_params);
+            canonical_base_plasma_with_params(chain.expect("chain present"), block, params)
+                .map_err(VmExecError::into_verifier_error)
+        }),
+        Arc::clone(params),
+    )
+}
+
+/// A bridge on a chain of `frontier_h` momentums. Its clock for what it remembers stands still.
+fn open_test_bridge(
+    tag: &str,
+    frontier_h: u64,
+) -> (
+    ScratchDir,
+    Arc<Chain>,
+    Arc<Pillar1Consensus>,
+    Arc<ChainBridgeImpl>,
+) {
+    let (dir, chain, params) = open_test_chain(tag, frontier_h, false);
+    let consensus = Pillar1Consensus::new(&params);
+    let consensus_dyn: Arc<dyn Consensus> = consensus.clone();
+    let supervisor = new_supervisor_with_params(
+        Some(Arc::clone(&chain)),
+        Some(Arc::clone(&consensus_dyn)),
+        Arc::clone(&params),
+    );
+    let verifier = node_verifier(&chain, consensus_dyn, &params);
+    let fatal: FatalHandler =
+        Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}"));
+    chain.on_halt(|msg, err| panic!("the chain is halted: {msg}: {err}"));
+    let bridge = new_chain_bridge_with_clock(
+        Arc::clone(&chain),
+        consensus.clone(),
+        Arc::new(verifier),
+        Arc::new(supervisor),
+        fatal,
+        SteppedClock::new().now_fn(),
+    );
+    (dir, chain, consensus, Arc::new(bridge))
+}
+
+/// What the node says to the momentums that extend `chain`: its verifier and its election.
+struct NodeVerdicts {
+    verifier: VerifierImpl,
+    consensus: Arc<ConsensusImpl>,
+}
+
+impl NodeVerdicts {
+    fn new(chain: &Arc<Chain>, params: &Arc<ProtocolParams>) -> Self {
+        let consensus =
+            ConsensusImpl::from_chain_with_params(Arc::clone(chain), Arc::clone(params));
+        Self {
+            verifier: node_verifier(chain, consensus.clone(), params),
+            consensus,
+        }
+    }
+
+    /// The pillar that is elected for `timestamp_unix`, or one that is not.
+    fn pillar(&self, timestamp_unix: u64, elected: bool) -> &'static MockKeyPair {
+        let time = unix_secs_to_system_time(timestamp_unix as i64);
+        let producer = self.consensus.get_momentum_producer(time).unwrap();
+        [&*PILLAR1, &*PILLAR2, &*PILLAR3]
+            .into_iter()
+            .find(|pillar| (pillar.address == producer) == elected)
+            .expect("a pillar of the genesis")
+    }
+
+    /// The verdict before any account-block is executed.
+    fn before_execution(&self, detailed: &DetailedMomentum) -> Option<VerifierError> {
+        self.verifier
+            .momentum(detailed)
+            .and_then(|()| momentum_static(Some(&detailed.momentum)))
+            .err()
+    }
+
+    /// The verdict on who produced it.
+    fn on_producer(&self, momentum: &Momentum) -> Option<VerifierError> {
+        let elected = self
+            .consensus
+            .verify_momentum_producer_at(momentum.previous(), momentum)
+            .unwrap();
+        (!elected).then_some(VerifierError::MProducerInvalid)
+    }
 }
 
 fn fmt_mom_static_res(res: Result<(), VerifierError>) -> &'static str {
@@ -894,13 +1033,18 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
     #[derive(Clone, Copy)]
     enum SpecPre {
         None,
+        /// Its timestamp is the one of its parent.
+        HeaderInvalid,
+        /// One byte of its signature is another.
         StaticInvalid,
         VmRunPanic,
+        Internal,
         ImportDeferred(u64),
     }
     #[derive(Clone, Copy)]
     enum SpecPost {
         None,
+        /// Signed by a pillar that is not elected for its time.
         ProducerInvalid,
     }
     #[derive(Clone, Copy)]
@@ -911,7 +1055,53 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         mom_ch_ok: bool,
         post: SpecPost,
     }
+    impl SpecItem {
+        /// What the node has to refuse the momentum itself for, before and after its execution.
+        fn verdicts(&self) -> [Option<VerifierError>; 2] {
+            let before = match self.pre {
+                SpecPre::HeaderInvalid => Some(VerifierError::MTimestampNotIncreasing),
+                SpecPre::StaticInvalid => Some(VerifierError::MSignatureInvalid),
+                _ => None,
+            };
+            let after = match self.post {
+                SpecPost::ProducerInvalid => Some(VerifierError::MProducerInvalid),
+                SpecPost::None => None,
+            };
+            [before, after]
+        }
+    }
+    let new_memory = |clock: &Arc<SteppedClock>| {
+        RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn())
+    };
+    // What the chain bridge makes of `verdict`. It remembers the hash in `memory` or not.
+    let refuse = |memory: &RejectedCandidates, detailed: &DetailedMomentum, verdict| {
+        let verdict = validation_failure(ProtocolError::from(verdict));
+        reject_if_validation_with(memory, detailed, verdict)
+    };
 
+    // What stops the import of a momentum for something else than a verdict on it.
+    let stopped = |id, pre, now| {
+        let failed = |cause| Some(account_block_failure(id, BLOCK_TYPE_USER_SEND, cause));
+        match pre {
+            SpecPre::VmRunPanic => failed(ProtocolError::from(VmError::VmRunPanic)),
+            SpecPre::Internal => failed(ProtocolError::from(VerifierError::Internal(
+                "disk io".into(),
+            ))),
+            SpecPre::ImportDeferred(secs) => Some(ProtocolError::import_deferred(
+                now + Duration::from_secs(secs),
+                None,
+            )),
+            SpecPre::None | SpecPre::HeaderInvalid | SpecPre::StaticInvalid => None,
+        }
+    };
+
+    let clean = SpecItem {
+        content_len: 1,
+        pre: SpecPre::None,
+        ab_ch_ok: true,
+        mom_ch_ok: true,
+        post: SpecPost::None,
+    };
     let batches: Vec<Vec<SpecItem>> = vec![
         // 1. Clean 3-momentum batch -> commits all 3!
         vec![
@@ -1004,7 +1194,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             mom_ch_ok: false,
             post: SpecPost::None,
         }],
-        // 7. Mid-batch VmRunPanic at i=1 -> commits 0..1, nopenalty (no poison, no quarantine)!
+        // 7. Mid-batch VmRunPanic at i=1 -> commits 0..1, UncommittedBody!
         vec![
             SpecItem {
                 content_len: 0,
@@ -1016,6 +1206,23 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             SpecItem {
                 content_len: 1,
                 pre: SpecPre::VmRunPanic,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+        ],
+        // 7b. Mid-batch internal failure at i=1 -> commits 0..1, no poison, no quarantine!
+        vec![
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::Internal,
                 ab_ch_ok: true,
                 mom_ch_ok: true,
                 post: SpecPost::None,
@@ -1038,16 +1245,45 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 post: SpecPost::None,
             },
         ],
+        // 9. A wrong producer at i=1 whose ChangesHash is right -> commits 0..1, the peer is
+        //    quarantined, the hash is not remembered!
+        vec![
+            clean,
+            SpecItem {
+                post: SpecPost::ProducerInvalid,
+                ..clean
+            },
+        ],
+        // 10. A wrong signature at i=1 -> the same!
+        vec![
+            clean,
+            SpecItem {
+                pre: SpecPre::StaticInvalid,
+                ..clean
+            },
+        ],
+        // 11. A verdict on the header at i=1 -> commits 0..1, quarantined AND remembered!
+        vec![
+            clean,
+            SpecItem {
+                pre: SpecPre::HeaderInvalid,
+                ..clean
+            },
+        ],
     ];
 
     let mut bend_queries = Vec::new();
     let mut rust_lines = Vec::new();
 
     for (b_idx, batch) in batches.iter().enumerate() {
-        let (_dir, chain, _params) = open_test_chain(&format!("s2_{b_idx}"), 3, true);
+        // The node judges every momentum of a batch in which it has to refuse one. These are of
+        // version 1, which it takes only without dynamic plasma.
+        let judged = batch.iter().any(|item| item.verdicts() != [None, None]);
+        let (_dir, chain, params) = open_test_chain(&format!("s2_{b_idx}"), 3, !judged);
+        let node = NodeVerdicts::new(&chain, &params);
         let clock = SteppedClock::new();
         let base_instant = clock.now();
-        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn());
+        let rejected = new_memory(&clock);
 
         let base_frontier = chain
             .get_frontier_momentum_store()
@@ -1074,8 +1310,10 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             let h = base_frontier.height + 1 + i as u64;
             let pre_b = match item.pre {
                 SpecPre::None => "M.PreNone{}".to_string(),
+                SpecPre::HeaderInvalid => "M.PreHeaderInvalid{}".to_string(),
                 SpecPre::StaticInvalid => "M.PreStaticInvalid{}".to_string(),
                 SpecPre::VmRunPanic => "M.PreVmRunPanic{}".to_string(),
+                SpecPre::Internal => "M.PreInternal{}".to_string(),
                 SpecPre::ImportDeferred(u) => format!("M.PreImportDeferred{{{u}n}}"),
             };
             let post_b = match item.post {
@@ -1150,14 +1388,25 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             } else {
                 Hash::new(b"alt-sig-mismatched-mom-changes-hash")
             };
-            let m = make_signed_momentum(
+            let timestamp = match item.pre {
+                SpecPre::HeaderInvalid => prev_ts,
+                _ => prev_ts + 10,
+            };
+            let mut m = make_signed_momentum(
                 chain.chain_identifier(),
                 h,
                 prev_hash,
-                prev_ts + 10,
+                timestamp,
                 headers,
                 expected_mom_ch,
             );
+            let elected = !matches!(item.post, SpecPost::ProducerInvalid);
+            let pillar = node.pillar(timestamp, elected);
+            m.signature = pillar.sign(m.hash.bytes()).to_vec();
+            m.public_key = pillar.public.to_vec();
+            if matches!(item.pre, SpecPre::StaticInvalid) {
+                m.signature[0] ^= 1;
+            }
             let detailed = DetailedMomentum {
                 momentum: m.clone(),
                 account_blocks: blocks,
@@ -1183,26 +1432,25 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                 continue;
             }
 
-            let outcome = match item.pre {
-                SpecPre::StaticInvalid => {
+            let verdicts = if judged {
+                [node.before_execution(&detailed), node.on_producer(&m)]
+            } else {
+                [None, None]
+            };
+            assert_eq!(verdicts, item.verdicts(), "batch #{b_idx}, item #{i}");
+            let [before, after] = verdicts;
+            // The tracker has a memory of its own to fill.
+            let refused = |verdict| refuse(&new_memory(&clock), &detailed, verdict);
+
+            let stop = before
+                .map(refused)
+                .or_else(|| stopped(m.identifier(), item.pre, base_instant));
+            let outcome = match stop {
+                Some(err) => {
                     stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::side_chain_rejected(
-                        m.identifier(),
-                        ProtocolError::from(VerifierError::MSignatureInvalid),
-                    ))
+                    Stage4ItemOutcome::PreChangesHashErr(err)
                 }
-                SpecPre::VmRunPanic => {
-                    stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::from(VmError::VmRunPanic))
-                }
-                SpecPre::ImportDeferred(u) => {
-                    stop_staging = true;
-                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::import_deferred(
-                        base_instant + Duration::from_secs(u),
-                        None,
-                    ))
-                }
-                SpecPre::None => {
+                None => {
                     chain
                         .add_momentum_transaction(
                             &insert,
@@ -1235,16 +1483,11 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
                         })
                         .unwrap();
 
-                    match item.post {
-                        SpecPost::None => Stage4ItemOutcome::Staged,
-                        SpecPost::ProducerInvalid => {
+                    match after {
+                        None => Stage4ItemOutcome::Staged,
+                        Some(verdict) => {
                             stop_staging = true;
-                            Stage4ItemOutcome::PostChangesHashErr(
-                                ProtocolError::side_chain_rejected(
-                                    m.identifier(),
-                                    ProtocolError::from(VerifierError::MProducerInvalid),
-                                ),
-                            )
+                            Stage4ItemOutcome::PostChangesHashErr(refused(verdict))
                         }
                     }
                 }
@@ -1272,52 +1515,38 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
         // Independent real serial reference execution on a fresh concrete `Chain`:
         // verifies pre -> synchronous AB ChangesHash -> synchronous Momentum ChangesHash ->
         // post -> commit in strict height order without speculative staging or Stage-4b offload.
-        let (_ser_dir, ser_chain, _ser_params) =
-            open_test_chain(&format!("s2_ser_{b_idx}"), 3, true);
-        let ser_rejected = RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn());
+        let (_ser_dir, ser_chain, ser_params) =
+            open_test_chain(&format!("s2_ser_{b_idx}"), 3, !judged);
+        let ser_node = NodeVerdicts::new(&ser_chain, &ser_params);
+        let ser_rejected = new_memory(&clock);
         let ser_insert = ser_chain.acquire_insert("bend_sync_reorg s2 serial ref");
         let mut ser_committed = 0usize;
-        let mut ser_failed: Option<(usize, String)> = None;
+        let mut ser_failed: Option<(usize, ProtocolError)> = None;
         for (i, (detailed, ab_patch, mom_patch, exp_ab_ch, exp_mom_ch, spec)) in
             serial_inputs.iter().enumerate()
         {
-            match spec.pre {
-                SpecPre::StaticInvalid => {
-                    let key = candidate_key(detailed).unwrap();
-                    ser_rejected.add(key);
-                    ser_failed = Some((i, "poison".to_string()));
-                    break;
-                }
-                SpecPre::VmRunPanic => {
-                    ser_failed = Some((i, "nopenalty".to_string()));
-                    break;
-                }
-                SpecPre::ImportDeferred(u) => {
-                    ser_failed = Some((i, format!("defer:{u}")));
-                    break;
-                }
-                SpecPre::None => {}
-            }
-            if ab_patch.hash() != *exp_ab_ch {
-                ser_failed = Some((i, "uncommitted".to_string()));
-                break;
-            }
-            if mom_patch.hash() != *exp_mom_ch {
-                let raw =
-                    validation_failure(ProtocolError::from(VerifierError::MChangesHashInvalid));
-                if is_uncommitted_body_error(detailed, &raw) {
-                    ser_failed = Some((i, "uncommitted".to_string()));
+            let id = detailed.momentum.identifier();
+            let ser_refuse = |verdict| refuse(&ser_rejected, detailed, verdict);
+            let refused = if judged {
+                ser_node.before_execution(detailed).map(ser_refuse)
+            } else {
+                None
+            };
+            let failed = refused.or_else(|| stopped(id, spec.pre, base_instant));
+            let failed = failed.or_else(|| {
+                if ab_patch.hash() != *exp_ab_ch {
+                    let cause = ProtocolError::from(VmError::AutoReceiveChangesHashMismatch);
+                    Some(ProtocolError::uncommitted_body(id, cause))
+                } else if mom_patch.hash() != *exp_mom_ch {
+                    Some(ser_refuse(VerifierError::MChangesHashInvalid))
+                } else if judged {
+                    ser_node.on_producer(&detailed.momentum).map(ser_refuse)
                 } else {
-                    let key = candidate_key(detailed).unwrap();
-                    ser_rejected.add(key);
-                    ser_failed = Some((i, "poison".to_string()));
+                    None
                 }
-                break;
-            }
-            if matches!(spec.post, SpecPost::ProducerInvalid) {
-                let key = candidate_key(detailed).unwrap();
-                ser_rejected.add(key);
-                ser_failed = Some((i, "poison".to_string()));
+            });
+            if let Some(err) = failed {
+                ser_failed = Some((i, err));
                 break;
             }
             ser_chain
@@ -1341,9 +1570,30 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             .height;
         let ser_indexes_len = (ser_final_h - base_frontier.height) as usize;
         assert_eq!(ser_indexes_len, ser_committed);
-        let ser_str = match ser_failed {
-            None => format!("{ser_committed}:{ser_indexes_len}:False:0:ok"),
-            Some((fi, disp)) => format!("{ser_committed}:{ser_indexes_len}:True:{fi}:{disp}"),
+        // What a failure means for the memory of refused hashes and for the peer.
+        let disposition = |err: &ProtocolError, remembered: bool, blamed: bool| {
+            let name = if let Some(until) = err.import_deferred_until() {
+                format!("defer:{}", until.duration_since(base_instant).as_secs())
+            } else if err.verifier_error().is_some_and(VerifierError::is_internal) {
+                "nopenalty".to_string()
+            } else if err.is_uncommitted_body() {
+                "uncommitted".to_string()
+            } else if remembered {
+                "poison".to_string()
+            } else {
+                "quarantine".to_string()
+            };
+            let (pois, quar) = (bend_show(remembered), bend_show(blamed));
+            format!("{name} pois {pois} quar {quar}")
+        };
+        let no_failure = "False:0:ok pois False quar False";
+        let ser_out = match &ser_failed {
+            None => no_failure.to_string(),
+            Some((fi, err)) => {
+                let remembered = ser_rejected.has(serial_inputs[*fi].0.momentum.hash);
+                let disp = disposition(err, remembered, err.quarantines_peer());
+                format!("True:{fi}:{disp}")
+            }
         };
 
         let final_h = chain
@@ -1354,80 +1604,45 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
             .unwrap()
             .height;
         let indexes_len = (final_h - base_frontier.height) as usize;
-        assert_eq!(indexes_len, out.committed_prefix);
+        assert_eq!(
+            indexes_len, out.committed_prefix,
+            "batch #{b_idx}: what is left on the chain is not the committed prefix"
+        );
         assert_eq!(
             final_h, ser_final_h,
             "Stage-4b final height must match independent serial Chain run on batch #{b_idx}"
         );
 
-        let disp_str = match &out.error {
-            None => {
+        let par_out = match (&out.error, out.failed_index) {
+            (None, None) => {
                 assert!(out.control.is_none());
-                "ok".to_string()
+                no_failure.to_string()
             }
-            Some(err) => {
-                let fail_idx = out.failed_index.unwrap();
-                let key = candidate_key(&items_for_reconcile[fail_idx].1).unwrap();
-                if let Some(until) = err.import_deferred_until() {
-                    assert!(!rejected.has(key));
-                    assert!(!ser_rejected.has(key));
-                    assert!(matches!(
-                        out.control,
-                        Some(PipelineControl::DeferSync { .. })
-                    ));
-                    let secs = until.duration_since(base_instant).as_secs();
-                    format!("defer:{secs}")
-                } else if err.is_vm_run_panic() {
-                    assert!(!rejected.has(key));
-                    assert!(!ser_rejected.has(key));
-                    assert!(out.control.is_none());
-                    "nopenalty".to_string()
-                } else if err.is_uncommitted_body() {
-                    assert!(!err.poisons_candidate_hash());
-                    assert!(err.quarantines_peer());
-                    assert!(
-                        !rejected.has(key),
-                        "UncommittedBody MUST NOT poison rejected_candidates!"
-                    );
-                    assert!(!ser_rejected.has(key));
-                    assert!(matches!(
-                        out.control,
-                        Some(PipelineControl::QuarantinePeer {
-                            poisons_candidate_hash: false,
-                            ..
-                        })
-                    ));
-                    "uncommitted".to_string()
-                } else {
-                    assert!(err.poisons_candidate_hash());
-                    assert!(err.quarantines_peer());
-                    assert!(
-                        rejected.has(key),
-                        "Poisoning failure MUST record candidate in rejected_candidates!"
-                    );
-                    assert!(ser_rejected.has(key));
-                    assert!(matches!(
-                        out.control,
-                        Some(PipelineControl::QuarantinePeer {
-                            poisons_candidate_hash: true,
-                            ..
-                        })
-                    ));
-                    "poison".to_string()
-                }
+            (Some(err), Some(fi)) => {
+                let key = items_for_reconcile[fi].1.momentum.hash;
+                let remembered = rejected.has(key);
+                assert_eq!(err.poisons_candidate_hash(), remembered);
+                assert_eq!(ser_rejected.has(key), remembered);
+                let blamed = match &out.control {
+                    Some(PipelineControl::QuarantinePeer {
+                        poisons_candidate_hash,
+                        ..
+                    }) => {
+                        assert_eq!(*poisons_candidate_hash, remembered);
+                        true
+                    }
+                    Some(PipelineControl::DeferSync { .. }) | None => {
+                        assert_eq!(out.control.is_some(), err.is_import_deferred());
+                        false
+                    }
+                };
+                assert_eq!(err.quarantines_peer(), blamed);
+                format!("True:{fi}:{}", disposition(err, remembered, blamed))
             }
+            (error, index) => panic!("batch #{b_idx}: {error:?} at {index:?}"),
         };
-
-        let failed_flag = if out.failed_index.is_some() {
-            "True"
-        } else {
-            "False"
-        };
-        let fi_num = out.failed_index.unwrap_or(0);
-        let par_str = format!(
-            "{}:{}:{}:{}:{}",
-            out.committed_prefix, indexes_len, failed_flag, fi_num, disp_str
-        );
+        let ser_str = format!("{ser_committed}:{ser_indexes_len}:{ser_out}");
+        let par_str = format!("{}:{indexes_len}:{par_out}", out.committed_prefix);
 
         bend_queries.push(format!("T.QStage4b{{[{}]}}", bend_items.join(", ")));
         rust_lines.push(format!("s4b ser {ser_str} par {par_str}"));
@@ -1437,7 +1652,7 @@ fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
 }
 
 // =============================================================================
-// S3: UncommittedBody Anti-Poisoning, VmRunPanic Non-Quarantine & TTL Expiry
+// S3: Who Is Penalised, What Is Remembered & TTL Expiry
 // =============================================================================
 
 #[test]
@@ -1455,84 +1670,168 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
         address: USER1.address,
         hash_height: HashHeight::new(Hash::new(b"blk1"), 1),
     }]);
+    nonempty_mom.hash = nonempty_mom.compute_hash();
     let detailed_nonempty = DetailedMomentum {
         momentum: nonempty_mom,
         account_blocks: Vec::new(),
     };
+    let mut detailed_forged = detailed_empty.clone();
+    detailed_forged.momentum.previous_hash = Hash::new(b"unknown");
 
+    // An account-block that fails with `cause`, as the bridge reports it.
+    let block_failed = |cause: ProtocolError| {
+        let id = detailed_nonempty.momentum.identifier();
+        account_block_failure(id, BLOCK_TYPE_USER_SEND, cause)
+    };
+    let tagged = |cause: VerifierError| validation_failure(ProtocolError::from(cause));
+    let shape = || ProtocolError::msg("shape");
     let ttl_secs = 3600u64;
-    let clock_base_cases: Vec<(&str, &DetailedMomentum, ProtocolError, u64)> = vec![
+    let cases: Vec<(&str, &DetailedMomentum, ProtocolError, u64)> = vec![
         // 1. Committed consensus failure (empty MChangesHashInvalid) -> active at ttl-1, expired at ttl!
         (
             "M.FailCommittedConsensus{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3599,
         ),
         (
             "M.FailCommittedConsensus{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3600,
         ),
         // 2. UncommittedBody (non-empty MChangesHashInvalid: alt-sig!) -> quarantines peer, NEVER poisons!
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3599,
         ),
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            tagged(VerifierError::MChangesHashInvalid),
             3600,
         ),
         // 3. UncommittedBody (AccountBlock signature invalid, unhashed field!) -> quarantines, NEVER poisons!
         (
             "M.FailUncommittedBody{}",
             &detailed_nonempty,
-            ProtocolError::from(VerifierError::AbSignatureInvalid),
+            block_failed(VerifierError::AbSignatureInvalid.into()),
             100,
         ),
-        // 4. VmRunPanic -> NEVER poisons, NEVER quarantines!
+        // 4. An account-block panics the VM -> quarantines, NEVER poisons!
         (
             "M.FailVmRunPanic{}",
-            &detailed_empty,
-            ProtocolError::from(VmError::VmRunPanic),
-            100,
+            &detailed_nonempty,
+            block_failed(VmError::VmRunPanic.into()),
+            3599,
+        ),
+        (
+            "M.FailVmRunPanic{}",
+            &detailed_nonempty,
+            block_failed(VmError::VmRunPanic.into()),
+            3600,
         ),
         // 5. Internal / store error -> NEVER poisons, NEVER quarantines!
         (
             "M.FailInternalOrStore{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::Internal("disk io".into())),
+            tagged(VerifierError::Internal("disk io".into())),
             100,
         ),
-        // 6. Clock-dependent (MTimestampInTheFuture) -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailInternalOrStore{}",
+            &detailed_nonempty,
+            block_failed(ProtocolError::msg("redb: closed")),
+            100,
+        ),
+        // A contract receive is executed by this node, so its panic is one as well.
+        (
+            "M.FailInternalOrStore{}",
+            &detailed_nonempty,
+            account_block_failure(
+                detailed_nonempty.momentum.identifier(),
+                BLOCK_TYPE_CONTRACT_RECEIVE,
+                VmError::VmRunPanic.into(),
+            ),
+            100,
+        ),
+        // 6. Clock-dependent (MTimestampInTheFuture) -> quarantines, NEVER poisons!
         (
             "M.FailClockDependent{}",
             &detailed_empty,
-            ProtocolError::from(VerifierError::MTimestampInTheFuture),
+            tagged(VerifierError::MTimestampInTheFuture),
             100,
         ),
-        // 7. Context verdict (MPreviousMissing) -> NEVER poisons, NEVER quarantines!
+        // 7. Context verdicts on an account-block -> quarantine, NEVER poison!
         (
             "M.FailContextVerdict{}",
-            &detailed_empty,
-            ProtocolError::from(VerifierError::MPreviousMissing),
+            &detailed_nonempty,
+            block_failed(VerifierError::AbPreviousMissing.into()),
             100,
         ),
-        // 8. Batch shape verdict (BatchMisplaced) -> NEVER poisons, NEVER quarantines!
         (
-            "M.FailBatchShape{}",
+            "M.FailContextVerdict{}",
+            &detailed_nonempty,
+            block_failed(VerifierError::AbMaMissing.into()),
+            100,
+        ),
+        (
+            "M.FailContextVerdict{}",
+            &detailed_nonempty,
+            block_failed(VerifierError::AbFromBlockMissing.into()),
+            100,
+        ),
+        // 8. Missing parent -> quarantines, and poisons only a hash its bytes have!
+        (
+            "M.FailMissingParent{True{}}",
             &detailed_empty,
-            ProtocolError::batch_misplaced(ProtocolError::msg("too deep")),
+            tagged(VerifierError::MPreviousMissing),
+            100,
+        ),
+        (
+            "M.FailMissingParent{False{}}",
+            &detailed_forged,
+            tagged(VerifierError::MPreviousMissing),
+            100,
+        ),
+        // 9. Batch shape verdicts -> NEVER poison, and only one that does not chain quarantines!
+        (
+            "M.FailBatchNonContiguous{}",
+            &detailed_empty,
+            ProtocolError::batch_rejected(shape()),
+            100,
+        ),
+        (
+            "M.FailBatchMisplaced{}",
+            &detailed_empty,
+            ProtocolError::batch_misplaced(shape()),
+            100,
+        ),
+        (
+            "M.FailBatchInconclusive{}",
+            &detailed_empty,
+            ProtocolError::batch_inconclusive(shape()),
+            100,
+        ),
+        // 10. Signed by the elected producer, but ahead of the clock -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailMomentumEarly{}",
+            &detailed_empty,
+            ProtocolError::MomentumEarly,
+            100,
+        ),
+        // 11. Deferred import -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailImportDeferred{30n}",
+            &detailed_nonempty,
+            ProtocolError::import_deferred(tokio::time::Instant::now(), None),
             100,
         ),
     ];
 
-    for (bend_kind, detailed, raw_err, probe_offset) in clock_base_cases {
+    for (bend_kind, detailed, err, probe_offset) in cases {
         bend_queries.push(format!(
             "T.QGuard{{{}, 42n, 7n, 100n, {}n, {}n}}",
             bend_kind,
@@ -1544,25 +1843,14 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
         let rejected = RejectedCandidates::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
         let quarantine = PeerQuarantine::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
 
-        let tagged = validation_failure(raw_err);
-        let final_err = if tagged.is_validation_tagged() {
-            if !rememberable(&tagged) {
-                tagged
-            } else if is_uncommitted_body_error(detailed, &tagged) {
-                ProtocolError::uncommitted_body(detailed.momentum.identifier(), tagged)
-            } else {
-                ProtocolError::side_chain_rejected(detailed.momentum.identifier(), tagged)
-            }
-        } else {
-            tagged
-        };
+        let final_err = reject_if_validation_with(&rejected, detailed, err);
 
-        let key = candidate_key(detailed).unwrap();
-        let poisons = final_err.poisons_candidate_hash();
+        let key = detailed.momentum.hash;
+        let poisons = rejected.has(key);
+        // The error alone cannot tell forged bytes.
+        let forged = detailed.momentum.compute_hash() != detailed.momentum.hash;
+        assert_eq!(poisons, !forged && final_err.poisons_candidate_hash());
         let quarantines = final_err.quarantines_peer();
-        if poisons {
-            rejected.add(key);
-        }
         if quarantines {
             quarantine.add("peer-7");
         }
@@ -1596,42 +1884,6 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
 fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
     let mut bend_queries = Vec::new();
     let mut rust_lines = Vec::new();
-
-    let make_bridge = |tag: &str, frontier_h: u64| {
-        let (dir, chain, params) = open_test_chain(tag, frontier_h, false);
-        let consensus = Pillar1Consensus::new(&params);
-        let consensus_dyn: Arc<dyn Consensus> = consensus.clone();
-        let consensus_ver: Arc<dyn ConsensusVerifier> = consensus;
-        let supervisor = new_supervisor_with_params(
-            Some(Arc::clone(&chain)),
-            Some(Arc::clone(&consensus_dyn)),
-            Arc::clone(&params),
-        );
-        let verifier = new_verifier_with_params(
-            Arc::clone(&chain),
-            Some(consensus_dyn),
-            Arc::new({
-                let p = Arc::clone(&params);
-                move |c, b| {
-                    canonical_base_plasma_with_params(c.expect("chain present"), b, Arc::clone(&p))
-                        .map_err(|e| VerifierError::Other(e.to_string()))
-                }
-            }),
-            Arc::clone(&params),
-        );
-        let clock = SteppedClock::new();
-        let fatal: FatalHandler =
-            Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}"));
-        let bridge = new_chain_bridge_with_clock(
-            Arc::clone(&chain),
-            consensus_ver,
-            Arc::new(verifier),
-            Arc::new(supervisor),
-            fatal,
-            clock.now_fn(),
-        );
-        (dir, chain, bridge)
-    };
 
     let build_side_chain = |chain: &Chain,
                             target_h: u64,
@@ -1773,7 +2025,7 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
             committed_probe,
         ));
 
-        let (_dir, chain, bridge) = make_bridge(c.tag, c.frontier_h);
+        let (_dir, chain, _consensus, bridge) = open_test_bridge(c.tag, c.frontier_h);
         let prev_override = if !c.target_exists || !c.target_hash_eq {
             Some(Hash::new(b"non-matching-prev-hash"))
         } else {
@@ -1925,7 +2177,7 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
         let err = out.error.as_ref().unwrap();
         let pois = err.poisons_candidate_hash();
         let quar = err.quarantines_peer();
-        let key = candidate_key(&def_detailed).unwrap();
+        let key = def_detailed.momentum.hash;
         assert!(!rejected.has(key));
 
         let sched = DeferSyncSchedule::new(clock.now_fn());
@@ -1956,91 +2208,524 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
 }
 
 // =============================================================================
-// S5: Inbound Per-Peer Dual Token Bucket (8x DB-Miss Cost Penalty)
+// S5: Inbound Per-Peer Token Bucket (8x DB-Miss Cost, 4 s Pacing, Bounded Debt)
 // =============================================================================
 
-#[test]
-fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
-    assert_eq!(REQUEST_LOOKUP_RATE, 8192.0);
-    assert_eq!(REQUEST_LOOKUP_BURST, 32768.0);
-    assert_eq!(REQUEST_MISS_COST, 8.0);
+/// `idle` nanoseconds after the step before.
+#[derive(Clone, Copy)]
+enum BudgetStep {
+    /// A request for `cost` lookups. Its wait, if any, ends `late` nanoseconds after its time.
+    Admit { idle: u64, cost: u64, late: u64 },
+    /// `misses` hashes of an admitted request turned out to be unknown.
+    Misses { idle: u64, misses: u64 },
+}
 
-    let cases: Vec<(u64, u64, u64, u64, bool)> = vec![
-        // (initial_tokens, elapsed_secs, rate, cap, is_miss)
-        (0, 1, 8192, 32768, false),
-        (0, 1, 8192, 32768, true),
-        (0, 10, 8192, 32768, true), // burst clamp to 32768!
-        (7, 0, 8192, 32768, false), // hit immediate (7 -> 6)
-        (7, 0, 8192, 32768, true),  // miss paces into negative debt (7 -> -1, debt 1)!
-        (0, 0, 8192, 32768, true),  // empty bucket paces into negative debt (0 -> -8, debt 8)!
-        (8, 0, 8192, 32768, true),  // exact immediate miss boundary (8 -> 0)
-        (4, 0, 8192, 4, true),      // cost (8) > burst (4) -> refused, balance unchanged (4)
-        (7, 0, 0, 32768, true),     // deficit with rate == 0 -> refused, balance unchanged (7)
-        (100, 1, 8192, 32768, true),
+/// Lookup rate, burst and largest debt.
+type LookupLimits = (u64, u64, u64);
+
+/// A Bend literal goes up to `u32::MAX`.
+fn bend_big_nat(n: u64) -> String {
+    let billion = 1_000_000_000;
+    if n <= u64::from(u32::MAX) {
+        return format!("{n}n");
+    }
+    format!(
+        "Nat.add(Nat.mul({}n, {billion}n), {}n)",
+        n / billion,
+        n % billion
+    )
+}
+
+fn budget_query((rate, burst, max_debt): LookupLimits, steps: &[BudgetStep]) -> String {
+    let steps: Vec<String> = steps
+        .iter()
+        .map(|step| match *step {
+            BudgetStep::Admit { idle, cost, late } => format!(
+                "T.BudgetAdmit{{{}, {cost}n, {}}}",
+                bend_big_nat(idle),
+                bend_big_nat(late)
+            ),
+            BudgetStep::Misses { idle, misses } => {
+                format!("T.BudgetMisses{{{}, {misses}n}}", bend_big_nat(idle))
+            }
+        })
+        .collect();
+    format!(
+        "T.QBudget{{{rate}n, {burst}n, {max_debt}n, 1000000000n, [{}]}}",
+        steps.join(", ")
+    )
+}
+
+/// What the real budget makes of `steps`, starting full. The clock moves only between the steps
+/// and by what a request waits.
+async fn budget_trace((rate, burst, max_debt): LookupLimits, steps: &[BudgetStep]) -> String {
+    let clock = SteppedClock::new();
+    let waited = Arc::new(AtomicU64::new(0));
+    let late = Arc::new(AtomicU64::new(0));
+    let wait: WaitFn = {
+        let (clock, waited, late) = (Arc::clone(&clock), Arc::clone(&waited), Arc::clone(&late));
+        Arc::new(move |wait| {
+            waited.fetch_add(wait.as_nanos() as u64, Ordering::Relaxed);
+            clock.advance(wait + Duration::from_nanos(late.load(Ordering::Relaxed)));
+            Box::pin(async { Ok(()) })
+        })
+    };
+    let config = BudgetConfig {
+        lookup_rate: rate,
+        lookup_burst: burst,
+        lookup_max_debt: max_debt,
+        ..BudgetConfig::default()
+    };
+    let budget = RequestBudget::new("peer", config, Some(clock.now_fn()), wait);
+
+    let mut trace = String::from("budget");
+    for step in steps {
+        waited.store(0, Ordering::Relaxed);
+        let (result, done, failed) = match *step {
+            BudgetStep::Admit {
+                idle,
+                cost,
+                late: by,
+            } => {
+                clock.advance(Duration::from_nanos(idle));
+                late.store(by, Ordering::Relaxed);
+                let result = budget.admit_or_pace(cost, 0).await;
+                let waited = waited.load(Ordering::Relaxed);
+                (result, format!("served:{waited}"), "refused")
+            }
+            BudgetStep::Misses { idle, misses } => {
+                clock.advance(Duration::from_nanos(idle));
+                // As the handler does: the lookup itself is paid already.
+                let more = (REQUEST_MISS_COST - 1) * misses;
+                let result = budget.settle_post_work(more, 0).await;
+                assert_eq!(waited.load(Ordering::Relaxed), 0, "misses never wait");
+                (result, "settled".to_string(), "exceeded")
+            }
+        };
+        let outcome = match result {
+            Ok(()) => done,
+            Err(err) => {
+                assert!(err.is_request_budget_exceeded(), "{err}");
+                failed.to_string()
+            }
+        };
+        trace.push_str(&format!(" {outcome}:{}", budget.lookup_tokens()));
+    }
+    trace
+}
+
+/// `count` steps that visit every outcome often. The same ones each time.
+fn random_budget_steps(seed: u64, (_, burst, _): LookupLimits, count: usize) -> Vec<BudgetStep> {
+    let mut state = seed;
+    let mut up_to = move |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % (n + 1)
+    };
+    (0..count)
+        .map(|_| {
+            let longest = [0, 0, 400_000, 2_500_000_000][up_to(3) as usize];
+            let idle = up_to(longest);
+            if up_to(3) == 0 {
+                let misses = 1 + up_to(burst / 16);
+                return BudgetStep::Misses { idle, misses };
+            }
+            let most = [burst / 8, burst / 2, burst, burst + 1][up_to(3) as usize];
+            let cost = up_to(most);
+            let late = up_to(1) * up_to(40_000_000);
+            BudgetStep::Admit { idle, cost, late }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
+    // The law has 8 and 4 seconds in it. go-zenon-v1 sets the others.
+    assert_eq!(REQUEST_MISS_COST, 8);
+    assert_eq!(MAX_PACE_WAIT, Duration::from_secs(4));
+    assert_eq!(REQUEST_LOOKUP_RATE, 8192);
+    assert_eq!(REQUEST_LOOKUP_BURST, 32_768);
+    assert_eq!(REQUEST_LOOKUP_MAX_DEBT, 32_768);
+
+    let admit = |cost| BudgetStep::Admit {
+        idle: 0,
+        cost,
+        late: 0,
+    };
+    let after = |idle, cost, late| BudgetStep::Admit { idle, cost, late };
+    let misses = |misses| BudgetStep::Misses { idle: 0, misses };
+    let second = 1_000_000_000;
+
+    let limits = (
+        REQUEST_LOOKUP_RATE,
+        REQUEST_LOOKUP_BURST,
+        REQUEST_LOOKUP_MAX_DEBT,
+    );
+    let more_debt = (REQUEST_LOOKUP_RATE, REQUEST_LOOKUP_BURST, 65_536);
+    let mut cases: Vec<(LookupLimits, Vec<BudgetStep>)> = vec![
+        // A hit, and a miss with and without the tokens for it. The next request waits for them.
+        (limits, vec![admit(32_761), admit(1)]),
+        (limits, vec![admit(32_760), admit(1), misses(1)]),
+        (limits, vec![admit(32_761), admit(1), misses(1), admit(1)]),
+        (limits, vec![admit(32_768), admit(1), misses(1), admit(8)]),
+        // The refill of one second, and of ten, which is more than the burst.
+        (limits, vec![admit(32_768), after(second, 1, 0), misses(1)]),
+        (limits, vec![admit(32_668), after(second, 8, 0)]),
+        (limits, vec![admit(32_768), after(10 * second, 8, 0)]),
+        // Half a token twice is one.
+        (
+            limits,
+            vec![admit(32_768), after(61_036, 0, 0), after(61_036, 1, 0)],
+        ),
+        // Exactly four seconds, also when the wait ends late, and one token more.
+        (limits, vec![admit(32_768), admit(32_768), admit(1)]),
+        (
+            limits,
+            vec![admit(32_768), after(0, 32_768, 1_000_000), admit(1)],
+        ),
+        (
+            limits,
+            vec![admit(32_767), admit(2), misses(1), admit(32_762)],
+        ),
+        // Down to the largest debt and one below it. Both refusals leave the bucket there.
+        (limits, vec![admit(32_768), misses(4_681), misses(1)]),
+        (
+            limits,
+            vec![admit(32_767), misses(4_681), admit(1), admit(1)],
+        ),
+        // More than the bucket ever holds is refused, however little debt it makes.
+        (limits, vec![admit(32_769), admit(1)]),
+        // With more debt allowed than four seconds refill, a request runs into it.
+        (
+            more_debt,
+            vec![admit(32_768), misses(1), admit(32_762), admit(32_767)],
+        ),
+        (more_debt, vec![admit(32_768), misses(4_682), admit(32_763)]),
+        // A burst below the cost of a miss, and no refill at all.
+        ((8192, 4, 4), vec![admit(8), admit(1)]),
+        ((0, 32_768, 32_768), vec![admit(32_761), admit(8), admit(0)]),
     ];
+    let small = [(3, 40, 25), (3, 40, 11), (0, 40, 25), (1_000, 40, 5_000)];
+    for (seed, limits) in [limits, more_debt].into_iter().chain(small).enumerate() {
+        for round in 0..4 {
+            let steps = random_budget_steps(100 * seed as u64 + round, limits, 14);
+            cases.push((limits, steps));
+        }
+    }
 
     let mut bend_queries = Vec::new();
     let mut rust_lines = Vec::new();
-
-    for (init_tokens, elapsed, rate, cap, is_miss) in cases {
-        bend_queries.push(format!(
-            "T.QBudget{{{}n, {}n, {}n, {}n, {}}}",
-            init_tokens,
-            elapsed,
-            rate,
-            cap,
-            bend_bool(is_miss),
-        ));
-
-        let clock = SteppedClock::new();
-        let mut bucket = TokenBucket::new(rate as f64, cap as f64, Some(clock.now_fn()));
-        let drain = cap - init_tokens;
-        if drain > 0 {
-            assert_eq!(bucket.reserve(drain as f64), Some(Duration::ZERO));
-        }
-        if elapsed > 0 {
-            clock.advance(Duration::from_secs(elapsed));
-            assert_eq!(bucket.reserve(0.0), Some(Duration::ZERO));
-        }
-        let refilled = bucket.tokens().round() as u64;
-        let cost = if is_miss {
-            REQUEST_MISS_COST as u64
-        } else {
-            1u64
-        };
-        let reserved = bucket.reserve(cost as f64);
-        // Observe the ACTUAL post-reserve signed balance from `TokenBucket::tokens()`!
-        let post_balance = bucket.tokens().round() as i64;
-        let out_str = match reserved {
-            None => {
-                assert_eq!(
-                    post_balance, refilled as i64,
-                    "refused reserve must leave token balance unchanged"
-                );
-                format!("refused:{post_balance}")
-            }
-            Some(wait) if wait.is_zero() => {
-                assert!(
-                    post_balance >= 0,
-                    "immediate reserve must leave non-negative balance"
-                );
-                format!("imm:{post_balance}")
-            }
-            Some(wait) => {
-                assert!(
-                    post_balance < 0,
-                    "paced reserve must deduct into negative debt, got {post_balance}"
-                );
-                let debt = (-post_balance) as u64;
-                let expected_nanos = (debt as f64 / rate as f64 * 1e9) as u64;
-                assert_eq!(wait, Duration::from_nanos(expected_nanos));
-                format!("paced:{debt}")
-            }
-        };
-        rust_lines.push(format!(
-            "budget refilled {refilled} cost {cost} out {out_str}"
-        ));
+    for (limits, steps) in &cases {
+        bend_queries.push(budget_query(*limits, steps));
+        rust_lines.push(budget_trace(*limits, steps).await);
     }
-
     assert_traces_match("s5_budget", &bend_queries, &rust_lines);
+    let seen = rust_lines.join(" ");
+    for outcome in ["served:0:-", "served:4000000000:", "refused:", "exceeded:"] {
+        assert!(seen.contains(outcome), "no step ends as {outcome}");
+    }
+}
+
+// =============================================================================
+// S6: Relayed Momentums & Momentums Ahead Of The Clock
+// =============================================================================
+
+#[derive(Debug)]
+struct RemoteStub(NodeId);
+
+impl std::fmt::Display for RemoteStub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl P2pPeer for RemoteStub {
+    fn id(&self) -> NodeId {
+        self.0
+    }
+    fn name(&self) -> String {
+        "stub".into()
+    }
+    fn caps(&self) -> Vec<Cap> {
+        Vec::new()
+    }
+    fn remote_addr(&self) -> RemoteAddr {
+        RemoteAddr::Custom {
+            network: "tcp".into(),
+            addr: "0.0.0.0:0".into(),
+        }
+    }
+    fn disconnect(&self, _: DiscReason) {}
+}
+
+/// How the peer hands over the momentum.
+#[derive(Clone, Copy, PartialEq)]
+enum Arrival {
+    OnRequest,
+    PassedOn,
+}
+
+/// What is wrong with the momentum.
+#[derive(Clone, Copy, PartialEq)]
+enum Flaw {
+    /// It is ahead of the clock, and signed by the elected producer or not. `Undecided`: the node
+    /// can't tell who is elected.
+    Early,
+    EarlyBySomeoneElse,
+    EarlyAndAltered,
+    EarlyUndecided,
+    /// It is due, but its changes hash is not that of an empty momentum.
+    ChangesHash,
+    /// Nothing, but the node can't tell who is elected.
+    Undecided,
+}
+
+const FLAWS: [(Flaw, &str); 6] = [
+    (Flaw::Early, "M.Early.failure(M.MadeByElected{})"),
+    (Flaw::EarlyBySomeoneElse, "M.Early.failure(M.Forged{})"),
+    (Flaw::EarlyAndAltered, "M.Early.failure(M.Forged{})"),
+    (Flaw::EarlyUndecided, "M.Early.failure(M.Undecided{})"),
+    (Flaw::ChangesHash, "M.FailCommittedConsensus{}"),
+    (Flaw::Undecided, "M.FailInternalOrStore{}"),
+];
+
+/// The next momentum of `chain`, with the flaw.
+fn flawed_momentum(chain: &Chain, flaw: Flaw) -> DetailedMomentum {
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let head = store.get_frontier_momentum().unwrap().unwrap();
+    let due = matches!(flaw, Flaw::ChangesHash | Flaw::Undecided);
+    let timestamp = if due {
+        head.timestamp_unix + 10
+    } else {
+        chain.params().clock.now_unix() as u64 + 30
+    };
+    let changes_hash = if flaw == Flaw::ChangesHash {
+        Hash::new(b"other")
+    } else {
+        Patch::new().hash()
+    };
+    let mut momentum = make_signed_momentum(
+        chain.chain_identifier(),
+        head.height + 1,
+        head.hash,
+        timestamp,
+        Vec::new(),
+        changes_hash,
+    );
+    match flaw {
+        Flaw::EarlyBySomeoneElse => {
+            momentum.signature = PILLAR2.sign(momentum.hash.bytes()).to_vec();
+            momentum.public_key = PILLAR2.public.to_vec();
+        }
+        Flaw::EarlyAndAltered => momentum.signature[0] ^= 1,
+        _ => {}
+    }
+    DetailedMomentum {
+        momentum,
+        account_blocks: Vec::new(),
+    }
+}
+
+/// The next message with this code.
+async fn receive(remote: &MsgPipeRw, code: u64) -> Vec<u8> {
+    loop {
+        let mut msg = remote.read_msg().await.expect("the connection is open");
+        let raw = msg.read_all();
+        if msg.code == code {
+            return raw;
+        }
+    }
+}
+
+/// Whether a real node remembers the hash of the momentum, and whether it quarantines the peer.
+async fn receive_trace(tag: &str, how: Arrival, flaw: Flaw) -> String {
+    let (_dir, chain, consensus, bridge) = open_test_bridge(tag, 5);
+    let detailed = flawed_momentum(&chain, flaw);
+    let undecided = matches!(flaw, Flaw::EarlyUndecided | Flaw::Undecided);
+    consensus.down.store(undecided, Ordering::Relaxed);
+
+    let pm = ProtocolManager::new(1, 1, bridge.clone());
+    pm.fetcher().start();
+    let (remote, net) = msg_pipe();
+    let stub = Arc::new(RemoteStub(NodeId([7; 64])));
+    let peer = pm.new_peer(u64::from(PROTOCOL_VERSIONS[0]), 1, stub, net);
+    let handled = tokio::spawn({
+        let (pm, peer) = (Arc::clone(&pm), Arc::clone(&peer));
+        async move { pm.handle(peer).await }
+    });
+    let (td, current_block, genesis_block) = bridge.status().unwrap();
+    let status = StatusData {
+        protocol_version: PROTOCOL_VERSIONS[0],
+        network_id: 1,
+        td,
+        current_block,
+        genesis_block,
+    };
+    receive(&remote, STATUS_MSG).await;
+    let send = |code, raw| remote.write_msg(Msg::from_bytes(code, raw));
+    send(STATUS_MSG, status.rlp_encode()).await.unwrap();
+
+    let hash = detailed.momentum.hash;
+    if how == Arrival::OnRequest {
+        let announced = encode_hash_list(&[hash]);
+        send(NEW_BLOCK_HASHES_MSG, announced).await.unwrap();
+        let asked = receive(&remote, GET_BLOCKS_MSG).await;
+        assert_eq!(decode_hash_list(&asked, 1).unwrap(), [hash]);
+        let reply = encode_detailed_momentums(std::slice::from_ref(&detailed)).unwrap();
+        send(BLOCKS_MSG, reply).await.unwrap();
+    } else {
+        let raw = encode_detailed_momentum(&detailed).unwrap();
+        send(NEW_BLOCK_MSG, raw).await.unwrap();
+    }
+    // The time of the runtime stands still as long as anything is left to do.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let quarantined = pm.quarantined(&peer.id);
+    let dropped = pm.peers().peer(&peer.id).is_none();
+    assert_eq!(dropped, quarantined, "only then it is dropped");
+    pm.stop().await;
+    handled.abort();
+
+    let (_, refused) = bridge.insert_chain(&[Arc::new(detailed)]);
+    let refused = refused.expect("it is as bad as before");
+    format!(
+        "recv rej {} quar {}",
+        bend_show(refused.is_side_chain_known_invalid()),
+        bend_show(quarantined),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum HeadStep {
+    /// The peer passes on a momentum on top of one at this height.
+    Relay(u64),
+    /// A momentum of this height that it passed on was not imported.
+    LeftOut(u64),
+}
+
+/// Local heights the head of a peer is looked at from.
+const LOCAL_HEIGHTS: std::ops::Range<u64> = 0..8;
+
+fn head_query(held: u64, steps: &[HeadStep]) -> String {
+    let steps: Vec<String> = steps
+        .iter()
+        .map(|step| match step {
+            HeadStep::Relay(parent) => format!("T.HeadRelay{{{parent}n}}"),
+            HeadStep::LeftOut(height) => format!("T.HeadLeftOut{{{height}n}}"),
+        })
+        .collect();
+    let locals: Vec<String> = LOCAL_HEIGHTS.map(|local| format!("{local}n")).collect();
+    format!(
+        "T.QHead{{{held}n, [{}], [{}]}}",
+        locals.join(", "),
+        steps.join(", ")
+    )
+}
+
+/// What a real node that knows only this peer makes of it at each of the local heights.
+fn head_trace(held: u64, steps: &[HeadStep]) -> String {
+    let (_remote, net) = msg_pipe();
+    let version = u64::from(PROTOCOL_VERSIONS[0]);
+    let stub = Arc::new(RemoteStub(NodeId([7; 64])));
+    let peer = Arc::new(Peer::new(version, 1, stub, net));
+    peer.advance_head(Hash::new(b"held"), held);
+
+    let local = Arc::new(AtomicU64::new(0));
+    let height = Arc::clone(&local);
+    let downloader = Downloader::new(DownloaderConfig {
+        height: Arc::new(move || height.load(Ordering::Relaxed)),
+        has_momentum: Arc::new(|_| false),
+        import: Arc::new(|_, _| unreachable!("no session is started")),
+        quarantine: Arc::new(PeerQuarantine::new(Duration::from_secs(1), 1, tokio_now())),
+        spill_dir: None,
+        min_peers: 1,
+        drop_peer: Arc::new(|id| panic!("{id} is dropped")),
+        reject_peer: Arc::new(|id, err| panic!("{id} is refused: {err}")),
+        fatal: Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}")),
+        now: tokio_now(),
+    });
+    downloader.register_peer(Arc::clone(&peer) as Arc<dyn SyncPeer>);
+
+    let mut trace = String::from("head");
+    for step in steps {
+        match *step {
+            HeadStep::Relay(parent) => {
+                let previous = Hash::new(&parent.to_be_bytes());
+                let height = parent + 1;
+                let relayed =
+                    make_signed_momentum(1, height, previous, height, Vec::new(), Hash::ZERO);
+                peer.set_relayed(&relayed);
+            }
+            HeadStep::LeftOut(height) => peer.set_relayed_unimported(height),
+        }
+        trace.push(' ');
+        for height in LOCAL_HEIGHTS {
+            local.store(height, Ordering::Relaxed);
+            let behind = match downloader.sync_info().state {
+                SyncState::Syncing => true,
+                SyncState::SyncDone => false,
+                other => panic!("unexpected state {other:?}"),
+            };
+            let has_goal = downloader.select_sync_peer().is_some();
+            trace.push(match (behind, has_goal) {
+                (true, true) => 'b',
+                (false, true) => 's',
+                (false, false) => '-',
+                (true, false) => panic!("behind a peer that is not asked"),
+            });
+        }
+    }
+    trace
+}
+
+#[tokio::test(start_paused = true)]
+async fn bend_sync_reorg_s6_relayed_momentums() {
+    let mut bend_queries = Vec::new();
+    let mut rust_lines = Vec::new();
+    for (how, bend_how) in [
+        (Arrival::OnRequest, "M.OnRequest{}"),
+        (Arrival::PassedOn, "M.PassedOn{}"),
+    ] {
+        for (n, (flaw, bend_fail)) in FLAWS.into_iter().enumerate() {
+            bend_queries.push(format!(
+                "T.QReceive{{{bend_how}, {bend_fail}, 42n, 7n, 100n, 3600n}}"
+            ));
+            let tag = format!("s6_{}_{n}", u8::from(how == Arrival::PassedOn));
+            rust_lines.push(receive_trace(&tag, how, flaw).await);
+        }
+    }
+    assert_traces_match("s6_receive", &bend_queries, &rust_lines);
+
+    let every_step = || (0..6).flat_map(|h| [HeadStep::Relay(h), HeadStep::LeftOut(h + 1)]);
+    let mut cases = Vec::new();
+    for first in every_step() {
+        for second in every_step() {
+            cases.push((0, vec![first, second, HeadStep::LeftOut(4)]));
+            cases.push((3, vec![first, second, HeadStep::Relay(2)]));
+        }
+    }
+    let mut rng = WyRand::from_seed(6);
+    for _ in 0..40 {
+        let steps: Vec<HeadStep> = (0..12)
+            .map(|_| {
+                let height = rng.range_u64(0, 5);
+                if rng.range_u64(0, 1) == 0 {
+                    HeadStep::Relay(height)
+                } else {
+                    HeadStep::LeftOut(height + 1)
+                }
+            })
+            .collect();
+        cases.push((rng.range_u64(0, 3), steps));
+    }
+    let bend_queries: Vec<String> = cases
+        .iter()
+        .map(|(held, steps)| head_query(*held, steps))
+        .collect();
+    let rust_lines: Vec<String> = cases
+        .iter()
+        .map(|(held, steps)| head_trace(*held, steps))
+        .collect();
+    assert_traces_match("s6_head", &bend_queries, &rust_lines);
+    assert!(rust_lines.iter().any(|line| line.contains("bs-")));
 }

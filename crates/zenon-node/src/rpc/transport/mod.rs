@@ -4,18 +4,22 @@
 //! - [`http`]: buffered request/response types.
 //! - [`conn`]: HTTP/1.1 server connection loop (keep-alive, chunked bodies, read/idle/write
 //!   timeouts, graceful and forced shutdown, `101` upgrades) and a small path [`conn::Router`].
-//! - [`ws`]: RFC 6455 framing (masking, fragmentation, control frames, size limits, UTF-8
-//!   checks), server handshake and client `connect`.
+//! - [`ws`]: RFC 6455 framing (masking, fragmentation, control frames, size limits,
+//!   read deadlines), server handshake and client `connect`.
 //! - [`client`]: localhost HTTP/1.1 client used by the JSON-RPC client, tests and the fuzzer.
 //! - [`gzip`]: RFC 1952 gzip encoder (RFC 1951 fixed-Huffman deflate with LZ77).
+//! - `read_ahead`: what a connection has sent and nobody has used yet.
 //! - [`sha1`]: FIPS 180-4 SHA-1 for the WebSocket accept key only.
+//! - `text`: bytes that need not be UTF-8, read as Go does.
 //! - [`url`]: `http://` / `ws://` endpoint parser.
 
 pub mod client;
 pub mod conn;
 pub mod gzip;
 pub mod http;
+mod read_ahead;
 pub mod sha1;
+pub(crate) mod text;
 pub mod url;
 pub mod ws;
 

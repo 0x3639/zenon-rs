@@ -2,8 +2,8 @@
   {
     "name": "p8a_yamux_window_grant_lossless_when_ctrl_full",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "                {\n                    let mut pending = self.pending_grants.lock();\n                    let slot = pending.entry(stream_id).or_insert(0);\n                    *slot = slot.saturating_add(delta);\n                }\n                self.grant_notify.notify_one();",
-    "replace": "                let _ = delta;",
+    "find": "        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
+    "replace": "        if self.ctrl_tx.capacity() == 0 {\n            return;\n        }\n        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_window_grant_is_lossless_when_control_queue_full"
@@ -11,8 +11,8 @@
   {
     "name": "p8a_yamux_writer_moves_deferred_fins",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "            shared.wake_data_waiters();\n            shared.flush_deferred_fins();",
-    "replace": "            shared.wake_data_waiters();",
+    "find": "        self.wake_data_waiters();\n        self.flush_deferred_fins();",
+    "replace": "        self.wake_data_waiters();",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_drop_outside_runtime_defers_fin_without_panic"
@@ -29,28 +29,26 @@
   {
     "name": "p8a_yamux_open_stream_rechecks_go_away_after_reserve",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "        if self.shared.go_away_received.load(Ordering::Acquire) {\n            return Err(YamuxError::GoAway(0));\n        }\n",
-    "replace": "",
+    "find": "            .map_err(|_| YamuxError::Closed)?;\n\n        if self.shared.go_away_received.load(Ordering::Acquire) {\n            return Err(YamuxError::GoAway(0));\n        }\n",
+    "replace": "            .map_err(|_| YamuxError::Closed)?;\n\n",
     "package": "zenon-p2p",
     "lib": true,
-    "occurrence": 2,
     "test": "modern::yamux::tests::yamux_open_stream_rechecks_go_away_and_closed_after_reserve"
   },
   {
     "name": "p8a_yamux_open_stream_rechecks_closed_after_reserve",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "        if self.shared.closed.load(Ordering::Acquire) {\n            return Err(YamuxError::Closed);\n        }\n",
-    "replace": "",
+    "find": "        if self.shared.closed.load(Ordering::Acquire) {\n            return Err(YamuxError::Closed);\n        }\n\n        let inner = Arc::new(Mutex::with_rank(StreamInner::new()",
+    "replace": "\n        let inner = Arc::new(Mutex::with_rank(StreamInner::new()",
     "package": "zenon-p2p",
     "lib": true,
-    "occurrence": 2,
     "test": "modern::yamux::tests::yamux_open_stream_rechecks_go_away_and_closed_after_reserve"
   },
   {
     "name": "p8a_yamux_outbound_stream_cap",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "        if streams.len() >= MAX_ACTIVE_STREAMS {\n            return Err(YamuxError::TooManyStreams);",
-    "replace": "        if streams.len() > MAX_ACTIVE_STREAMS {\n            return Err(YamuxError::TooManyStreams);",
+    "find": "            if streams.len() >= MAX_ACTIVE_STREAMS {\n                return Err(YamuxError::TooManyStreams);",
+    "replace": "            if streams.len() > MAX_ACTIVE_STREAMS {\n                return Err(YamuxError::TooManyStreams);",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_outbound_stream_cap_is_256"
@@ -74,19 +72,19 @@
     "test": "modern::tests::half_closed_peer_session_is_closed_cleanly"
   },
   {
-    "name": "p8a_dial_evicts_oldest_displaced_session",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            while list.len() > MAX_SESSIONS_PER_PEER {",
-    "replace": "            while list.len() > MAX_SESSIONS_PER_PEER + 8 {",
+    "name": "p8a_sessions_per_peer_cap",
+    "file": "crates/zenon-p2p/src/modern/conn_limiter.rs",
+    "find": "            if *open >= MAX_SESSIONS_PER_PEER {",
+    "replace": "            if *open > MAX_SESSIONS_PER_PEER {",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::tests::dial_enforces_max_peers_and_closes_displaced_session"
+    "test": "modern::tests::dial_enforces_max_peers_and_connections_per_peer"
   },
   {
     "name": "p8a_inbound_per_ip_cap",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "cur >= shared.config.max_inbound_per_ip",
-    "replace": "cur > shared.config.max_inbound_per_ip",
+    "file": "crates/zenon-p2p/src/modern/net_limits.rs",
+    "find": "open(net) >= limit.open",
+    "replace": "open(net) > limit.open",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::inbound_per_ip_cap_drops_excess_concurrent_handshakes"
@@ -103,20 +101,20 @@
   {
     "name": "p8a_identify_gates_kad_insertion",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)\n",
-    "replace": "",
+    "find": "        if known.kad {\n",
+    "replace": "        if true {\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::backend::server::tests::dht_discovery_connects_indirect_peer"
+    "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
   },
   {
     "name": "p8a_kad_routing_table_cap",
     "file": "crates/zenon-p2p/src/modern/protocols.rs",
-    "find": "self.peers.len() >= MAX_KAD_PEERS",
-    "replace": "self.peers.len() >= MAX_KAD_PEERS + 100",
+    "find": "        if self.alike(common_bits).count() < KAD_K_VALUE {\n",
+    "replace": "        if self.alike(common_bits).count() < KAD_K_VALUE + 100 {\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::tests::kademlia_table_is_capped_at_256_and_find_node_returns_k"
+    "test": "modern::tests::the_kademlia_table_takes_who_go_libp2p_kbucket_takes"
   },
   {
     "name": "p8a_eth_progressive_allocation",
@@ -157,8 +155,8 @@
   {
     "name": "p8a_idle_tick_synchronising_guard",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "if !self.downloader.synchronising() && !self.downloader.import_pending() {",
-    "replace": "if !self.downloader.import_pending() {",
+    "find": "if !self.downloader.synchronising() && !self.drain_storage().await {",
+    "replace": "if !self.drain_storage().await {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::syncer_idle_tick_skips_drain_while_synchronising"
@@ -166,8 +164,8 @@
   {
     "name": "p8a_memory_free_refresh_is_detached",
     "file": "crates/zenon-node/src/os_info.rs",
-    "find": "        let refresh = tokio::spawn(async move {\n            let sampled = tokio::task::spawn_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        });\n        match refresh.await {",
-    "replace": "        let refresh = async move {\n            let sampled = tokio::task::spawn_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        };\n        match Ok::<_, tokio::task::JoinError>(refresh.await) {",
+    "find": "        let refresh = tokio::spawn(async move {\n            let sampled = recover_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        });\n        match refresh.await {",
+    "replace": "        let refresh = async move {\n            let sampled = recover_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        };\n        match Ok::<_, tokio::task::JoinError>(refresh.await) {",
     "package": "zenon-node",
     "lib": true,
     "test": "os_info::tests::cancelled_callers_never_lose_the_sample_or_refresh_twice"
@@ -175,8 +173,8 @@
   {
     "name": "p8a_host_info_query_on_blocking_pool",
     "file": "crates/zenon-node/src/os_info.rs",
-    "find": "    match tokio::task::spawn_blocking(move || cell.get_or_init(query)).await {",
-    "replace": "    match Ok::<_, tokio::task::JoinError>(cell.get_or_init(query)) {",
+    "find": "    match recover_blocking(ask).await {",
+    "replace": "    match Ok::<_, tokio::task::JoinError>(ask()) {",
     "package": "zenon-node",
     "lib": true,
     "test": "os_info::tests::samplers_never_run_on_a_tokio_worker_thread"
@@ -184,8 +182,8 @@
   {
     "name": "p8a_http_authority_strips_userinfo",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "        let host = full.rsplit_once('@').map_or(full, |(_, h)| h);",
-    "replace": "        let host = full;",
+    "find": "    let host = parse_host(scheme, host)?;\n    if !userinfo",
+    "replace": "    let host = parse_host(scheme, host)?;\n    let host = if userinfo.is_empty() { host } else { String::from_utf8_lossy(userinfo).into_owned() };\n    if !userinfo",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
@@ -193,17 +191,17 @@
   {
     "name": "p8a_http_rejects_hash_in_authority",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "            if full.contains('#') {",
-    "replace": "            if full.contains(\"##\") {",
+    "find": "b\"-_.~!$&'()*+,;=:[]<>\\\"\".contains(&b)",
+    "replace": "b\"-_.~!$&'()*+,;=:[]<>\\\"#\".contains(&b)",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
   },
   {
     "name": "p8a_http_absolute_form_requires_host",
-    "file": "crates/zenon-node/src/node/rpcstack.rs",
-    "find": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT {",
-    "replace": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT && false {",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "        None if needs_host => return",
+    "replace": "        None if needs_host && !head.target.as_str().contains(\"://\") => return",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
@@ -211,8 +209,8 @@
   {
     "name": "p8a_http_duplicate_content_length_textual",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            Some(first) if first != s => return Err(ReadErr::Bad(\"bad Content-Length\")),",
-    "replace": "            Some(first) if first.parse::<u64>().ok() != s.parse::<u64>().ok() => {\n                return Err(ReadErr::Bad(\"bad Content-Length\"))\n            }",
+    "find": "            Some(first) if first != s => return Err(ReadErr::Bad),",
+    "replace": "            Some(first) if first.parse::<u64>().ok() != s.parse::<u64>().ok() => {\n                return Err(ReadErr::Bad)\n            }",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::duplicate_content_length_fields_must_match_textually"
@@ -220,8 +218,8 @@
   {
     "name": "p8a_http_chunk_data_crlf",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            if self.read_exact_body(2).await? != b\"\\r\\n\" {",
-    "replace": "            if self.read_exact_body(2).await?.is_empty() {",
+    "find": "        if !self.ahead.unread().starts_with(b\"\\r\\n\") {",
+    "replace": "        if self.ahead.unread().is_empty() {",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::chunk_data_must_be_followed_by_crlf"
@@ -238,8 +236,8 @@
   {
     "name": "p8a_http_chunked_drops_content_length",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "        head.headers.remove(header::CONTENT_LENGTH);\n        return Ok(BodyPlan::Chunked);",
-    "replace": "        return Ok(BodyPlan::Chunked);",
+    "find": "        head.headers.remove(header::CONTENT_LENGTH);\n        take_trailer_names(head)?;",
+    "replace": "        take_trailer_names(head)?;",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::chunked_requests_drop_content_length_before_the_handler"
@@ -247,8 +245,8 @@
   {
     "name": "p8a_http_read_head_resume_offset",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            scan_from = self.buf.len().saturating_sub(3);",
-    "replace": "            scan_from = self.buf.len() + 1;",
+    "find": "            seen = unread.len();\n            if seen >= until.limit {",
+    "replace": "            seen = unread.len() + 1;\n            if seen >= until.limit {",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::read_head_finds_terminators_split_across_reads"
@@ -256,25 +254,16 @@
   {
     "name": "p8a_http_half_closed_client_is_served",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
-    "replace": "                    ClientEnd::HalfClosed => return,",
+    "find": "                    let resp = fut.await;\n                    if reset {",
+    "replace": "                    if !reset {\n                        return;\n                    }\n                    let resp = fut.await;\n                    if reset {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_half_closed_clients_get_complete_single_and_batch_responses"
   },
   {
-    "name": "p8a_zenon_start_attaches_spork_listener",
-    "file": "crates/zenon-node/src/zenon/zenon.rs",
-    "find": "            attach_spork_listener(&self.chain, &listener);",
-    "replace": "            let _ = &listener;",
-    "package": "zenon-node",
-    "lib": true,
-    "test": "zenon::zenon::tests::start_attaches_and_stop_detaches_the_spork_activation_listener"
-  },
-  {
     "name": "p8a_process_supervised_passes_event_loop_token",
     "file": "crates/zenon-pillar/src/manager.rs",
-    "find": "supervise_slot(&task, deadline, &event_loop.token())",
+    "find": "supervise_slot(&task, deadline, &scheduler.token())",
     "replace": "supervise_slot(&task, deadline, &zenon_common::cancel::CancellationToken::new())",
     "package": "zenon-pillar",
     "lib": true,
@@ -310,8 +299,8 @@
   {
     "name": "p8c_height_log_first_momentum_cache_disabled",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "        if height != 1 {\n            return Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum);\n        }",
-    "replace": "        if height != 1 || expected_epoch != Some(u64::MAX) {\n            return Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum);\n        }",
+    "find": "            if height != 1 {\n                return Ok(self.read_record_unchecked(height)?.momentum);",
+    "replace": "            if height > 0 {\n                return Ok(self.read_record_unchecked(height)?.momentum);",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::first_momentum_is_read_once_per_reorg_epoch"
@@ -319,8 +308,8 @@
   {
     "name": "p8c_height_log_first_momentum_ignores_epoch",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "            .filter(|(epoch, _)| *epoch == e1)",
-    "replace": "            .filter(|(epoch, _)| *epoch == e1 || *epoch != e1)",
+    "find": "        if target_height == 0 {\n            *self.first_momentum",
+    "replace": "        if target_height > tip {\n            *self.first_momentum",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::first_momentum_is_read_once_per_reorg_epoch"
@@ -355,11 +344,11 @@
   {
     "name": "p8d_kad_decode_caps_closer_peers",
     "file": "crates/zenon-p2p/src/modern/protocols.rs",
-    "find": "                    if msg.closer_peers.len() < KAD_K_VALUE {\n                        msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);\n                    }",
-    "replace": "                    msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);",
+    "find": "                    if closer && msg.closer_peers.len() < MAX_KAD_CLOSER_PEERS {",
+    "replace": "                    if closer {",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::protocols::tests::kad_decode_and_upsert_cap_peers_and_addrs"
+    "test": "modern::protocols::tests::kad_decode_caps_peers_and_addrs"
   },
   {
     "name": "p8d_kad_decode_caps_addrs_per_peer",
@@ -368,34 +357,25 @@
     "replace": "                    addrs.push(raw.to_vec());",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::protocols::tests::kad_decode_and_upsert_cap_peers_and_addrs"
-  },
-  {
-    "name": "p8d_refresh_kad_does_not_leak_identified_addrs",
-    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "        let _ = self.server.kad_lookup(&random_kad_key()).await;",
-    "replace": "        let found = self.server.kad_lookup(&random_kad_key()).await;\n        let mut identified = self.identified_addrs.write();\n        for kp in found {\n            let addrs: Vec<Multiaddr> = kp.addrs.iter().filter_map(|raw| Multiaddr::from_bytes(raw).ok()).collect();\n            if !addrs.is_empty() {\n                identified.entry(kp.peer_id).or_insert(addrs);\n            }\n        }",
-    "package": "zenon-p2p",
-    "lib": true,
-    "test": "modern::backend::server::tests::refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs"
+    "test": "modern::protocols::tests::kad_decode_caps_peers_and_addrs"
   },
   {
     "name": "p8d_http_fin_cancels_request_context",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
-    "replace": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        fut.await\n                    }",
+    "find": "                    client_cancel.cancel();\n                    let resp = fut.await;",
+    "replace": "                    if reset {\n                        client_cancel.cancel();\n                    }\n                    let resp = fut.await;",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::server::tests_phase6::test_http_batch_stops_when_client_is_gone"
   },
   {
     "name": "p8e_late_identified_ignored_when_disconnected",
-    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "        if !self.peer_origins.read().contains_key(peer_id) {\n            return false;\n        }",
-    "replace": "        if false && !self.peer_origins.read().contains_key(peer_id) {\n            return false;\n        }",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            let connected = peers.contains_key(&session.remote_peer_id);\n",
+    "replace": "            let connected = true || peers.contains_key(&session.remote_peer_id);\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
+    "test": "modern::tests::a_late_identify_is_not_kept_for_ever"
   },
   {
     "name": "p8e_kad_decode_caps_addr_bytes",
@@ -416,21 +396,1317 @@
     "test": "modern::protocols::tests::identify_and_kad_decode_cap_addr_bytes_and_protocol_count"
   },
   {
-    "name": "p8f_admit_session_emits_connected_before_eviction_close",
+    "name": "p8f_admit_session_emits_connected_under_the_table_lock",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "                self.emit(ModernEvent::Connected {\n                    peer_id: session.remote_peer_id.clone(),\n                    remote_addr: session.remote_addr,\n                    local_addr: session.local_addr,\n                    inbound: session.inbound,\n                    first,\n                });\n                Ok(evicted)\n            }\n        };\n        let evicted = match admitted {\n            Ok(list) => list,\n            Err(err) => {\n                session.close().await;\n                return Err(err);\n            }\n        };\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        for old in evicted {\n            old.close().await;\n        }",
-    "replace": "                let _ = first;\n                Ok(evicted)\n            }\n        };\n        let evicted = match admitted {\n            Ok(list) => list,\n            Err(err) => {\n                session.close().await;\n                return Err(err);\n            }\n        };\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        for old in evicted {\n            old.close().await;\n        }\n        self.emit(ModernEvent::Connected {\n            peer_id: session.remote_peer_id.clone(),\n            remote_addr: session.remote_addr,\n            local_addr: session.local_addr,\n            inbound: session.inbound,\n            first: false,\n        });",
+    "find": "                self.emit(ModernEvent::Connected {\n                    peer_id: session.remote_peer_id.clone(),\n                    remote_addr: session.remote_addr,\n                    local_addr: session.local_addr,\n                    inbound: session.inbound,\n                    first,\n                });\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n            return admitted;\n        }\n        self.dial_backoff.lock().clear(&session.remote_peer_id);\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        admitted\n",
+    "replace": "                let _ = first;\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n            return admitted;\n        }\n        self.dial_backoff.lock().clear(&session.remote_peer_id);\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        if admitted.is_ok() {\n            tokio::time::sleep(Duration::from_millis(100)).await;\n            self.emit(ModernEvent::Connected {\n                peer_id: session.remote_peer_id.clone(),\n                remote_addr: session.remote_addr,\n                local_addr: session.local_addr,\n                inbound: session.inbound,\n                first: true,\n            });\n        }\n        admitted\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::tests::admit_session_emits_connected_before_eviction_close_and_disconnected"
+    "test": "modern::tests::admit_session_emits_connected_before_disconnected"
   },
   {
-    "name": "p8f_driver_identified_checks_record_guard",
-    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
-    "find": "                        if !shared.record_identified_addrs(&peer_id, listen) {\n                            continue;\n                        }",
-    "replace": "                        shared.identified_addrs.write().insert(peer_id.clone(), listen);",
+    "name": "p8g_admit_session_keeps_closing_sessions",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                let first = list.is_empty();\n",
+    "replace": "                list.retain(|s| !s.is_closed());\n                let first = list.is_empty();\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
+    "test": "modern::tests::a_session_stays_in_the_peer_table_until_it_ends"
+  },
+  {
+    "name": "p8g_remove_session_takes_out_only_its_own",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "list.retain(|s| !Arc::ptr_eq(s, session));",
+    "replace": "list.retain(|s| !Arc::ptr_eq(s, session) && !s.is_closed());",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_session_stays_in_the_peer_table_until_it_ends"
+  },
+  {
+    "name": "p8g_yamux_grants_and_control_frames_take_turns",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "if next.is_none() && was_grant {",
+    "replace": "if next.is_none() && was_grant && grants.is_empty() {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_nothing_waits_for_the_rest_to_run_dry"
+  },
+  {
+    "name": "p8g_yamux_data_gets_a_turn",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "before_data >= DATA_TURN",
+    "replace": "before_data == u32::MAX",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_nothing_waits_for_the_rest_to_run_dry"
+  },
+  {
+    "name": "p8g_yamux_grants_stay_out_of_the_control_queue",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
+    "replace": "        let grant = YamuxFrame {\n            frame_type: TYPE_WINDOW_UPDATE,\n            flags: 0,\n            stream_id,\n            length: delta,\n            payload: Vec::new(),\n        };\n        if self.send_ctrl(grant) {\n            return;\n        }\n        {\n            let mut pending = self.pending_grants.lock();\n            let slot = pending.entry(stream_id).or_insert(0);\n            *slot = slot.saturating_add(delta);\n        }\n        self.grant_notify.notify_one();",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_grants_take_no_room_from_the_answers"
+  },
+  {
+    "name": "p8g_kad_table_takes_no_hearsay",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
+    "replace": "                self.shared.heard_of(&kp.peer_id, &kp.addrs);\n                self.shared.kad_table.write().insert(&kp.peer_id);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_keeps_hearsay_out_of_the_routing_table"
+  },
+  {
+    "name": "p8g_hearsay_replaces_no_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                self.shared.heard_of(&kp.peer_id, &kp.addrs);\n",
+    "replace": "                let mut book = self.shared.addr_book.lock();\n                book.identified(&kp.peer_id, &kp.addrs, false, Instant::now());\n                drop(book);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_keeps_hearsay_out_of_the_routing_table"
+  },
+  {
+    "name": "p8g_addr_book_strangers_take_no_ones_place",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "                Good::Left(_) => &mut kinds[1],\n",
+    "replace": "                Good::Left(_) => &mut kinds[0],\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::nobody_can_push_an_honest_peer_out"
+  },
+  {
+    "name": "p8g_addr_book_connected_peers_do_not_count",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "                Good::WhileConnected => continue,\n",
+    "replace": "                Good::WhileConnected => &mut kinds[1],\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::nobody_can_push_an_honest_peer_out"
+  },
+  {
+    "name": "p8g_addr_book_forgets_who_ends_first",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "            if first.is_none_or(|(good, _)| last < good) {\n",
+    "replace": "            if first.is_none_or(|(good, _)| last > good) {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::the_book_has_a_limit"
+  },
+  {
+    "name": "p8g_dial_refuses_the_address_of_another_peer",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        [host, Protocol::Tcp(port), Protocol::P2p(id)] if id == peer_id => (host, *port),\n",
+    "replace": "        [host, Protocol::Tcp(port), Protocol::P2p(_)] => (host, *port),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::addresses::the_addresses_of_a_dial_are_kept_as_they_are"
+  },
+  {
+    "name": "p8g_kad_table_has_a_limit_per_distance",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "|(_, peer)| peer.common_bits == common_bits)",
+    "replace": "|_| true)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_kademlia_table_takes_who_go_libp2p_kbucket_takes"
+  },
+  {
+    "name": "p8g_kad_servers_that_do_not_answer_leave",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            self.shared.kad_peer_answered(peer);\n        } else {\n            self.remove_kad_peer(peer);\n        }\n    }\n",
+    "replace": "            self.shared.kad_peer_answered(peer);\n        }\n    }\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
+  },
+  {
+    "name": "p8g_kad_servers_are_asked_again",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "            answered.is_none_or(|at| now.saturating_duration_since(at) > silence)\n",
+    "replace": "            answered.is_none()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
+  },
+  {
+    "name": "p8g_kad_table_keeps_where_its_peers_are",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        self.shared.addr_book.lock().keep(table.peers(), now);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::we_know_where_the_dht_servers_in_the_routing_table_are"
+  },
+  {
+    "name": "p8g_kad_table_takes_connected_servers_back",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        if self.shared.kad_table.read().met() <= KAD_FEW_PEERS {\n",
+    "replace": "        if self.shared.kad_table.read().is_empty() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
+  },
+  {
+    "name": "p8g_kad_refresh_tends_the_table",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        handles.transport.server.tend_kad_table(Instant::now());\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::a_refresh_looks_after_the_kademlia_table"
+  },
+  {
+    "name": "p8g_kad_refresh_asks_everybody_in_the_table",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        self.server.check_kad_peers(Instant::now()).await;\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::a_refresh_looks_after_the_kademlia_table"
+  },
+  {
+    "name": "p8g_a_cut_session_says_no_go_away",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                    reader_shared.go_away_queued.store(true, Ordering::Release);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_a_remote_that_is_gone_ends_the_session"
+  },
+  {
+    "name": "p8g_we_are_ourselves_under_any_peer_id",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": ".is_ok_and(|id| id != ours)",
+    "replace": ".is_ok_and(|_| info.id != handles.transport.local_peer_id)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::addresses::we_do_not_dial_ourselves_under_another_name"
+  },
+  {
+    "name": "p8g_peerdb_compares_the_text_of_ids",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "base58_encode(&a.key).cmp(&base58_encode(&b.key));",
+    "replace": "a.key.cmp(&b.key);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::eviction_compares_the_text_of_peer_ids"
+  },
+  {
+    "name": "p8g_a_start_waits_for_nothing_but_the_lock",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        *driver = Some(driver_task);\n",
+    "replace": "        tokio::task::yield_now().await;\n        *driver = Some(driver_task);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::stop::stop_cleans_up_after_a_start_that_was_dropped"
+  },
+  {
+    "name": "p8g_observed_addresses_are_few",
+    "file": "crates/zenon-p2p/src/modern/observed.rs",
+    "find": ".take(PER_LISTEN_ADDR)",
+    "replace": ".take(usize::MAX)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::observed::tests::addresses_count_like_in_go_libp2p"
+  },
+  {
+    "name": "p8g_a_network_is_one_observer",
+    "file": "crates/zenon-p2p/src/modern/observed.rs",
+    "find": "observers.or_default().insert(observer(one.remote));",
+    "replace": "observers.or_default().insert(one.remote);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::observed::tests::addresses_count_like_in_go_libp2p"
+  },
+  {
+    "name": "p8g_a_connection_has_one_say_about_our_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                *session.observed.lock() = Some(addr);\n",
+    "replace": "                session.observed.lock().get_or_insert(addr);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::nobody_can_fill_the_list_of_our_addresses"
+  },
+  {
+    "name": "p8g_only_our_port_tells_our_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        at_ip && addr.port() == own.port()\n",
+    "replace": "        at_ip\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::others_see_our_address_only_where_we_listen"
+  },
+  {
+    "name": "p8g_no_unspecified_address_is_advertised",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "extra.extend(external.filter(|a| !is_unspecified(a)).map(|a| a.to_vec()));",
+    "replace": "extra.extend(external.filter(|a| !a.is_empty()).map(|a| a.to_vec()));",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::nobody_can_fill_the_list_of_our_addresses"
+  },
+  {
+    "name": "p8g_kad_lookups_drop_who_does_not_answer",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                self.remove_kad_peer(peer);\n                return None;\n",
+    "replace": "                return None;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::dht_servers_that_do_not_answer_leave_the_routing_table"
+  },
+  {
+    "name": "p8g_kad_asks_only_who_says_it_is_a_server",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "self.config.enable_kad && self.protocols.lock().get(peer_id, now).kad;",
+    "replace": "self.config.enable_kad;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
+  },
+  {
+    "name": "p8g_kad_asks_only_who_could_get_in",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": " || !self.kad_table.read().has_use_for(peer_id, now) {",
+    "replace": " {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_routing_table_follows_what_connected_peers_speak"
+  },
+  {
+    "name": "p8g_kad_servers_have_to_answer_first",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            if matches!(answer, Ok(Ok(found)) if shared.is_kad_answer(&found)) {\n                shared",
+    "replace": "            if answer.is_ok() || answer.is_err() {\n                shared",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::only_dht_servers_that_answer_get_into_the_routing_table"
+  },
+  {
+    "name": "p8g_kad_checks_have_a_limit",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "Semaphore::new(KAD_CHECKS)",
+    "replace": "Semaphore::new(2 * KAD_CHECKS)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::few_peers_are_checked_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_kad_checks_end",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;\n",
+    "replace": "            let answer = tokio::time::timeout(3 * KAD_REQUEST_TIMEOUT, answer).await;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::few_peers_are_checked_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_kad_servers_know_somebody",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        !found.is_empty() || ",
+    "replace": "        true || ",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::who_knows_nobody_is_not_needed_for_long"
+  },
+  {
+    "name": "p8g_kad_first_servers_make_way",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "            replaceable: self.bootstrapping,\n",
+    "replace": "            replaceable: false,\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::the_routing_table_goes_through_the_phases_of_go_libp2p"
+  },
+  {
+    "name": "p8g_kad_first_servers_make_way_only_at_first",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "(peer.replaceable && !frozen)",
+    "replace": "peer.replaceable",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::the_routing_table_goes_through_the_phases_of_go_libp2p"
+  },
+  {
+    "name": "p8g_kad_oldest_server_makes_way",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "leaving.min_by_key(",
+    "replace": "leaving.max_by_key(",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::the_routing_table_goes_through_the_phases_of_go_libp2p"
+  },
+  {
+    "name": "p8g_kad_configured_servers_make_way",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        peer.answered.is_none() || (",
+    "replace": "        (",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::configured_dht_servers_have_to_answer_as_well"
+  },
+  {
+    "name": "p8g_kad_first_refresh_is_done_again",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            if !self.server.kad_refreshed(Instant::now()) {\n",
+    "replace": "            if !self.server.kad_refreshed(Instant::now()) || true {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::the_first_refresh_is_followed_by_another_one"
+  },
+  {
+    "name": "p8g_kad_new_servers_are_asked_for_others",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            self.kad_newcomer.notify_one();\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::a_new_dht_server_is_soon_asked_for_others"
+  },
+  {
+    "name": "p8g_only_where_we_listen_others_see_us",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        at_ip && addr.port() == own.port()\n",
+    "replace": "        (at_ip || true) && addr.port() == own.port()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::others_see_our_address_only_where_we_listen"
+  },
+  {
+    "name": "p8g_stop_does_not_rely_on_the_driver",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "                // The driver has done that unless it panicked.\n                h.transport.server.stop().await;\n",
+    "replace": "                let _ = &h.transport.server;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::stop::stop_closes_the_transport_of_a_driver_that_died"
+  },
+  {
+    "name": "p8g_addr_book_a_full_list_is_still_extended",
+    "file": "crates/zenon-p2p/src/modern/addr_book.rs",
+    "find": "else {\n                    continue;\n                };\n                list.remove(first);",
+    "replace": "else {\n                    break;\n                };\n                list.remove(first);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::addr_book::tests::hearsay_does_not_take_the_place_of_proven_addresses"
+  },
+  {
+    "name": "p8g_line_ends_in_a_cid_do_not_count",
+    "file": "crates/zenon-p2p/src/modern/cid.rs",
+    "find": "let counted = text.bytes().filter(|b| !skipped(b));\n    if counted.take(MAX_TEXT_LEN + 1).count() > MAX_TEXT_LEN",
+    "replace": "if text.len() > MAX_TEXT_LEN.max(text.bytes().filter(skipped).count())",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::cid::tests::line_ends_in_base32_do_not_count"
+  },
+  {
+    "name": "p8g_a_timeout_is_no_simultaneous_open",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "(true, true) => ModernError::Timeout,",
+    "replace": "(true, true) => self.last_err,",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_simultaneous_open_is_told_from_other_failures"
+  },
+  {
+    "name": "p8g_kad_lookup_passes_over_who_is_not_there",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "None => lookup.set(peer, LookupState::Unreachable),",
+    "replace": "None => lookup.set(peer, LookupState::Waiting),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::made_up_peers_do_not_end_a_lookup"
+  },
+  {
+    "name": "p8g_kad_lookup_asks_ten_at_once",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "pub const KAD_ALPHA: usize = 10;",
+    "replace": "pub const KAD_ALPHA: usize = 3;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_ten_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_kad_lookup_has_ten_seconds",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "const KAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);",
+    "replace": "const KAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_ten_at_once_and_not_for_long"
+  },
+  {
+    "name": "p8g_line_ends_count_in_other_encodings",
+    "file": "crates/zenon-p2p/src/modern/cid.rs",
+    "find": "text.starts_with(['b', 'B']) && matches!",
+    "replace": "matches!",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::cid::tests::a_text_that_is_too_long_is_not_decoded"
+  },
+  {
+    "name": "p8g_kad_lookup_goes_on_behind_the_closest",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let peers = self.peers.iter_mut();\n",
+    "replace": "        let peers = self.peers.iter_mut();\n        let there = peers.filter(|(_, state)| **state != LookupState::Unreachable);\n        let peers = there.take(KAD_K_VALUE);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::one_that_hangs_does_not_end_a_lookup"
+  },
+  {
+    "name": "p8g_kad_lookup_is_not_over_with_two",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "const KAD_BETA: usize = 3;",
+    "replace": "const KAD_BETA: usize = 2;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::one_that_hangs_does_not_end_a_lookup"
+  },
+  {
+    "name": "p8g_kad_lookup_is_over_with_three",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "const KAD_BETA: usize = 3;",
+    "replace": "const KAD_BETA: usize = 4;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_all_of_the_closest_in_the_end"
+  },
+  {
+    "name": "p8g_kad_lookup_gives_up_dials_in_the_end",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        over.cancel();\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_is_over_when_the_closest_have_answered"
+  },
+  {
+    "name": "p8g_kad_lookup_holds_no_end_against_a_peer",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            Err(err) if matches!(*err, ModernError::Stopped) => return None,\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_is_over_when_the_closest_have_answered"
+  },
+  {
+    "name": "p8g_kad_lookup_waits_for_answers",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        while next_of(&mut asking).await.is_some() {}\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_waits_for_who_has_been_asked"
+  },
+  {
+    "name": "p8g_kad_lookup_asks_the_rest_in_the_end",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        while next_of(&mut left).await.is_some() {}\n",
+    "replace": "        left.clear();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_lookup_asks_all_of_the_closest_in_the_end"
+  },
+  {
+    "name": "p8g_kad_lookup_ends_with_the_server",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            () = self.shared.cancel.cancelled() => {}\n            () = tokio::time::sleep(KAD_LOOKUP_TIMEOUT)",
+    "replace": "            () = tokio::time::sleep(KAD_LOOKUP_TIMEOUT)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_stop_is_no_evidence_against_who_is_being_asked"
+  },
+  {
+    "name": "p8g_who_waits_longest_has_the_first_turn",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                futures.remove(i);\n",
+    "replace": "                futures.swap_remove(i);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::whoever_waits_longest_has_the_first_turn"
+  },
+  {
+    "name": "p8h_seeds_go_on_with_the_next_group",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "groups.keys().position(|group| group > last)",
+    "replace": "groups.keys().position(|group| group >= last)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::seeds_come_from_every_origin_group_in_turn"
+  },
+  {
+    "name": "p8h_seeds_of_a_new_start_begin_anywhere",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "        let _ = fill_random_bytes(&mut first_group);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::the_first_seeds_start_with_any_group"
+  },
+  {
+    "name": "p8h_the_last_seed_ends_the_turn",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "                inner.last_group = Some(group.to_string());\n",
+    "replace": "                inner.last_group.get_or_insert(group.to_string());\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peerdb::tests::seeds_go_on_after_the_last_group_even_if_it_is_gone"
+  },
+  {
+    "name": "p8h_a_batch_of_stored_peers_is_used_up",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            if seeds.is_empty() && !std::mem::replace(&mut asked, true) {\n",
+    "replace": "            if !std::mem::replace(&mut asked, true) {\n                seeds.clear();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::every_stored_peer_has_its_turn"
+  },
+  {
+    "name": "p8h_hints_share_with_stored_peers",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            dial_one(&mut hinted);\n        }\n",
+    "replace": "        }\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::stored_peers_and_hints_take_turns"
+  },
+  {
+    "name": "p8h_a_stored_hint_is_a_hint",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "!hints.contains(id)",
+    "replace": "!hints.contains(id) || !id.as_bytes().is_empty()",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::a_stored_hint_has_its_turn_among_the_hints"
+  },
+  {
+    "name": "p8h_dials_in_progress_count_for_the_refresh",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "self.cfg.discovery && dialing < missing",
+    "replace": "self.cfg.discovery && 0 < missing",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::kademlia_is_asked_when_there_are_too_few_to_dial"
+  },
+  {
+    "name": "p8h_known_peers_start_anywhere",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        others.rotate_left(start);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dial_loop::everybody_we_have_heard_of_may_be_the_first"
+  },
+  {
+    "name": "p8h_known_peers_are_dialed_by_bucket",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "peer.common_bits.min(last), Reverse(peer.number)",
+    "replace": "peer.common_bits.min(last), peer.number",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::the_kademlia_table_takes_who_go_libp2p_kbucket_takes"
+  },
+  {
+    "name": "p8h_a_dial_uses_the_address_book",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let others = given.iter().chain(&heard_of);\n",
+    "replace": "        let others = given.iter().chain(&heard_of[..0]);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_tries_every_address_we_know"
+  },
+  {
+    "name": "p8h_a_dial_uses_the_given_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let others = given.iter().chain(&heard_of);\n",
+    "replace": "        let others = given[..0].iter().chain(&heard_of);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_tries_the_given_address_even_if_the_book_is_full"
+  },
+  {
+    "name": "p8h_a_later_dial_adds_its_addresses",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                Some(targets) = more.recv() => self.add(targets),\n",
+    "replace": "                Some(_) = more.recv() => {}\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_later_dial_brings_its_addresses_along"
+  },
+  {
+    "name": "p8h_there_is_one_dial_to_a_peer",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "    if let Some(dial) = dials.get(peer_id) {\n",
+    "replace": "    if let Some(dial) = dials.get(peer_id).filter(|_| false) {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_and_a_dial_share_one_connection"
+  },
+  {
+    "name": "p8h_a_dial_nobody_waits_for_ends",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                () = outcome.closed() => None,\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_ends_with_the_last_who_waits_for_it"
+  },
+  {
+    "name": "p8h_a_dial_does_not_wait_for_names",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                () = tokio::time::sleep_until(due), if next.is_some() => {\n",
+    "replace": "                () = tokio::time::sleep_until(due), if next.is_some() && self.names.is_empty() => {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_dial_does_not_wait_for_names"
+  },
+  {
+    "name": "p8h_a_dial_looks_names_up",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                Target::Named(name) => self.look_up(name, own_slot),\n",
+    "replace": "                Target::Named(_) => {}\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_resolves_names"
+  },
+  {
+    "name": "p8h_a_failed_dial_holds_lookups_back",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                        self.has_failed(addr);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_leaves_those_alone_that_have_just_failed"
+  },
+  {
+    "name": "p8h_a_wanted_peer_is_dialed_again",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        self.server.wanted(&info.id);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_leaves_those_alone_that_have_just_failed"
+  },
+  {
+    "name": "p8h_a_connection_ends_the_dial_backoff",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        self.dial_backoff.lock().clear(&session.remote_peer_id);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_lookup_leaves_those_alone_that_have_just_failed"
+  },
+  {
+    "name": "p8h_an_address_left_out_can_come_again",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            self.known.remove(&addr);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::an_address_that_a_lookup_leaves_out_can_be_dialed_with_it"
+  },
+  {
+    "name": "p8h_dial_backoff_grows_by_squares",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "u64::from(self.tries).pow(2)",
+    "replace": "u64::from(self.tries)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::waits_grow_with_the_square_of_the_failures"
+  },
+  {
+    "name": "p8h_a_refresh_looks_for_ourselves",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        self.kad_lookup(self.shared.local_peer_id.as_bytes()).await;\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_ourselves_and_at_every_distance"
+  },
+  {
+    "name": "p8h_a_refresh_goes_a_little_beyond_a_gap",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                last = last.min(2 * (bits + 1));\n",
+    "replace": "                last = last.min(2 * bits + 1);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_ourselves_and_at_every_distance"
+  },
+  {
+    "name": "p8h_a_lookup_spares_the_next_refresh_one",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                table.looked_up(target_key, Instant::now());\n",
+    "replace": "                table.looked_up(&[], Instant::now());\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_ourselves_and_at_every_distance"
+  },
+  {
+    "name": "p8h_a_listener_for_ipv6_takes_no_ipv4",
+    "file": "crates/zenon-p2p/src/modern/tcp.rs",
+    "find": "let _ = ipv6_options(&socket)?.set_only_v6(true);",
+    "replace": "let _ = ipv6_options(&socket)?.set_only_v6(!shared);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4"
+  },
+  {
+    "name": "p8h_a_listener_for_ipv6_is_not_advertised_at_ipv4",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        ip.is_ipv4() == self.listen_addr.is_ipv4()\n",
+    "replace": "        ip.is_ipv4() || self.listen_addr.is_ipv6()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::our_port_at_an_address_we_do_not_listen_on_is_a_peer"
+  },
+  {
+    "name": "p8h_a_router_s_ipv4_address_is_not_advertised_for_ipv6",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            addr.is_none_or(|addr| self.listens_for_family_of(addr.ip()))\n",
+    "replace": "            addr.is_none_or(|addr| !addr.ip().is_unspecified())\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_listener_at_any_ipv6_address_takes_no_ipv4"
+  },
+  {
+    "name": "p8h_a_stop_can_be_repeated",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            // Nobody may wait for it twice, and this stop may be given up from here on.\n            *driver = None;\n            if let Some(ref h) = handles {\n                // The driver has done that unless it panicked.\n                h.transport.server.stop().await;\n            }\n",
+    "replace": "            if let Some(ref h) = handles {\n                // The driver has done that unless it panicked.\n                h.transport.server.stop().await;\n            }\n            *driver = None;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::stop::a_stop_that_was_cut_short_can_be_repeated"
+  },
+  {
+    "name": "p8h_a_stop_does_not_wait_for_names",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                () = shared.cancel.cancelled() => None,\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::a_stop_does_not_wait_for_names"
+  },
+  {
+    "name": "p8h_dial_backoff_is_bounded",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "                self.peers.remove(id);\n",
+    "replace": "                let _ = id;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_peers_is_remembered"
+  },
+  {
+    "name": "p8h_dial_backoff_drops_many_at_once",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "const PEERS_DROPPED: usize = MAX_PEERS / 8;",
+    "replace": "const PEERS_DROPPED: usize = 1;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_peers_is_remembered"
+  },
+  {
+    "name": "p8h_dial_backoff_is_bounded_for_each_peer",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "                peer.remove(&first);\n",
+    "replace": "                let _ = first;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_addresses_is_remembered"
+  },
+  {
+    "name": "p8h_dial_backoff_drops_addresses_that_are_over_first",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "        if peer.len() >= MAX_ADDRS && !peer.contains_key(&addr) {\n            peer.retain(|_, failed| !failed.is_over(now));\n        }\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::a_limited_number_of_addresses_is_remembered"
+  },
+  {
+    "name": "p8h_random_kad_keys_have_so_many_bits",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if common_bits(image, &key) == bits {\n",
+    "replace": "        if common_bits(image, &key) >= bits {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::random_keys_are_at_the_distance_asked_for"
+  },
+  {
+    "name": "p8h_a_stop_ends_the_search_for_a_kad_key",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if tries % 1024 == 0 && stopped() {\n",
+    "replace": "        if tries == u32::MAX && stopped() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_stop_ends_the_search_for_a_key"
+  },
+  {
+    "name": "p8h_a_kad_lookup_is_due_after_a_while",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "now.saturating_duration_since(at) > KAD_REFRESH_INTERVAL;",
+    "replace": "now.saturating_duration_since(at) >= KAD_REFRESH_INTERVAL;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::a_lookup_is_due_after_ten_minutes"
+  },
+  {
+    "name": "p8h_a_dial_looks_for_addresses_before_it_ends",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let goes_on = !more_rx.is_empty() && outcome.receiver_count() > 0;\n",
+    "replace": "            let goes_on = false;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_ends_with_the_reason_or_goes_on_with_other_addresses"
+  },
+  {
+    "name": "p8h_a_dial_ends_with_the_reason",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            (false, _) => self.last_err,\n",
+    "replace": "            (false, _) => ModernError::NoAddress,\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_ends_with_the_reason_or_goes_on_with_other_addresses"
+  },
+  {
+    "name": "p8h_a_dial_goes_on_for_who_comes_last",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                () = outcome.closed() => None,\n",
+    "replace": "                () = outcome.closed() => {\n                    shared.dials.lock().remove(&peer_id);\n                    break None;\n                }\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_goes_on_for_who_comes_when_the_others_have_left"
+  },
+  {
+    "name": "p8h_names_are_looked_up_until_there_are_enough_addresses",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        if lookups.left == 0 {\n            lookups.tasks = JoinSet::new();\n        }\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_are_looked_up_until_there_are_enough_addresses"
+  },
+  {
+    "name": "p8h_a_name_keeps_its_slot_until_the_system_is_done",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        let _slot = slot;\n        let found = tokio::net::lookup_host(host).await;\n",
+    "replace": "        drop(slot);\n        let found = tokio::net::lookup_host(host).await;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_the_same_address_is_one_target",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        if lookups.left > 0 && self.names.insert(name.clone()) {\n",
+    "replace": "        self.names.insert(name.clone());\n        if lookups.left > 0 {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::the_same_address_is_one_target"
+  },
+  {
+    "name": "p8h_who_joins_a_dial_is_counted_first",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        let outcome = self.outcome.subscribe();\n        // A dial takes itself out only after it has looked for this.\n        let _ = self.more.send(targets);\n        outcome\n",
+    "replace": "        // A dial takes itself out only after it has looked for this.\n        let _ = self.more.send(targets);\n        self.outcome.subscribe()\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::who_joins_a_dial_is_counted_before_it_hears_of_them"
+  },
+  {
+    "name": "p8h_kad_keys_are_looked_for_on_another_thread",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let search = tokio::task::spawn_blocking(search);\n",
+    "replace": "        let search = std::future::ready(Ok::<_, tokio::task::JoinError>(search()));\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8h_a_stop_ends_a_kad_refresh",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            () = self.shared.cancel.cancelled() => None,\n            key = search => key.ok().flatten(),\n",
+    "replace": "            key = search => key.ok().flatten(),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8h_a_name_without_a_slot_is_not_looked_up",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "    let Ok(slot) = slots.acquire_owned().await else {\n        return (name, Vec::new());\n    };\n",
+    "replace": "    let slot = slots.acquire_owned().await.ok();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_name_without_a_slot_is_not_looked_up"
+  },
+  {
+    "name": "p8h_a_dial_uses_the_configured_addresses",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let mut targets: Vec<Target> = configured.map(|(target, _)| target.clone()).collect();\n",
+    "replace": "        let mut targets: Vec<Target> = configured.take(0).map(|(target, _)| target.clone()).collect();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_a_dial_does_not_go_on_for_who_has_left",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let goes_on = !more_rx.is_empty() && outcome.receiver_count() > 0;\n",
+    "replace": "            let goes_on = !more_rx.is_empty();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_does_not_go_on_for_who_has_left"
+  },
+  {
+    "name": "p8h_configured_names_have_a_limit_of_their_own",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        let lookups = if is_configured {\n",
+    "replace": "        let lookups = if is_configured && false {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_are_looked_up_until_there_are_enough_addresses"
+  },
+  {
+    "name": "p8h_names_of_strangers_need_a_slot",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            None => (&mut self.other_names, Arc::clone(&self.shared.name_slots)),\n",
+    "replace": "            None => (&mut self.other_names, Arc::new(Semaphore::new(1))),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_a_configured_name_needs_no_shared_slot",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            Some(slot) => (&mut self.configured_names, slot),\n",
+    "replace": "            Some(_) => (&mut self.configured_names, Arc::clone(&self.shared.name_slots)),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_a_name_is_configured_for_one_peer",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        let mut targets = self.shared.configured.get(peer)?.iter();\n",
+    "replace": "        let _ = peer;\n        let mut targets = self.shared.configured.values().flatten();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_of_strangers_do_not_take_every_thread"
+  },
+  {
+    "name": "p8h_a_name_can_be_brought_again",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        self.names.remove(&name);\n",
+    "replace": "        let _ = name;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_name_is_looked_up_again_for_who_brings_it_again"
+  },
+  {
+    "name": "p8h_configured_addresses_have_slots_of_their_own",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                    is_configured.wait().await;\n",
+    "replace": "                    std::future::pending::<()>().await;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::nobody_keeps_us_from_a_configured_peer"
+  },
+  {
+    "name": "p8h_others_leave_room_for_configured_addresses",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            other_slots: Arc::new(Semaphore::new(DIALS_PER_PEER - configured)),\n",
+    "replace": "            other_slots: Arc::new(Semaphore::new(DIALS_PER_PEER)),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::nobody_keeps_us_from_a_configured_peer"
+  },
+  {
+    "name": "p8h_an_address_may_turn_out_to_be_configured",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        for (addr, delay) in rank(&addrs, configured) {\n",
+    "replace": "        let known = addrs.iter().any(|addr| self.known.contains_key(addr));\n        let configured = if known { &[] } else { configured };\n        for (addr, delay) in rank(&addrs, configured) {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::nobody_keeps_us_from_a_configured_peer"
+  },
+  {
+    "name": "p8h_the_backend_tells_who_is_configured",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "            configured_peers: configured.collect(),\n",
+    "replace": "            configured_peers: configured.take(0).collect(),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::shared_dial::nobody_keeps_us_from_a_configured_peer"
+  },
+  {
+    "name": "p8h_configured_addresses_are_dialed_first",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        waiting.sort_by_key(|(addr, delay)| (!known[addr].initialized(), *delay));\n",
+    "replace": "        waiting.sort_by_key(|(addr, delay)| (known[addr].initialized(), *delay));\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::configured_addresses_go_first"
+  },
+  {
+    "name": "p8h_configured_addresses_do_not_wait_for_handshakes",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                let held = self.upgrading.values().max().filter(|_| !is_configured);\n",
+    "replace": "                let _ = is_configured;\n                let held = self.upgrading.values().max();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::configured_addresses_go_first"
+  },
+  {
+    "name": "p8h_a_configured_address_is_the_likeliest",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "        group.sort_by_key(|a| (!configured.contains(a), a.is_ipv4(), a.port()));\n",
+    "replace": "        group.sort_by_key(|a| (a.is_ipv4(), a.port()));\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::configured_addresses_go_first"
+  },
+  {
+    "name": "p8h_a_dial_to_who_is_here_waits_for_no_name",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                || peer.is_some_and(|peer| self.shared.session(peer).is_some()))\n",
+    "replace": "                || peer.is_none())\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::names_do_not_keep_a_dial_going_to_who_is_here"
+  },
+  {
+    "name": "p8h_a_check_removes_who_had_no_turn",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);\n        let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;\n",
+    "replace": "        let answer = self.request_find_node(peer, peer.as_bytes(), &self.shared.cancel);\n        let answer = tokio::time::timeout(KAD_REQUEST_TIMEOUT, answer).await;\n        if matches!(&answer, Ok(Err(err)) if matches!(**err, ModernError::Timeout)) {\n            return;\n        }\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_name_without_a_turn_keeps_nobody_in_the_routing_table"
+  },
+  {
+    "name": "p8h_a_lookup_removes_who_had_no_turn",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            Err(err) if matches!(*err, ModernError::Stopped) => return None,\n",
+    "replace": "            Err(err) if matches!(*err, ModernError::Stopped | ModernError::Timeout) => return None,\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_name_without_a_turn_keeps_nobody_in_the_routing_table"
+  },
+  {
+    "name": "p8h_a_connection_goes_before_the_deadline",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let Ok(dialed) = tokio::time::timeout_at(deadline, outcome).await else {\n",
+    "replace": "        let dialed = tokio::select! {\n            biased;\n            () = tokio::time::sleep_until(deadline) => None,\n            dialed = outcome => Some(dialed),\n        };\n        let Some(dialed) = dialed else {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_connection_goes_before_the_deadline"
+  },
+  {
+    "name": "p8h_a_dial_has_few_names_looked_up_at_a_time",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            other_names: Lookups::new(NAMES_PER_DIAL),\n",
+    "replace": "            other_names: Lookups::new(NAMES),\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_dial_has_few_names_looked_up_at_a_time"
+  },
+  {
+    "name": "p8h_a_configured_address_has_its_turn_at_once",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "                    *turn = delay.min(*turn);\n",
+    "replace": "                    *turn = delay.max(*turn);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_configured_address_has_its_turn_as_if_it_were_alone"
+  },
+  {
+    "name": "p8h_others_go_behind_all_configured_addresses",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let second = if ours > i { 1 } else { ours.max(1) };\n",
+    "replace": "            let _ = ours;\n            let second = 1;\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_configured_address_has_its_turn_as_if_it_were_alone"
+  },
+  {
+    "name": "p8h_configured_addresses_have_the_usual_order",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let second = if ours > i { 1 } else { ours.max(1) };\n",
+    "replace": "            let second = ours.max(1);\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::a_configured_address_has_its_turn_as_if_it_were_alone"
+  },
+  {
+    "name": "p8h_no_dials_are_reserved_without_an_address",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "        let configured = configured.filter(|(_, targets)| !targets.is_empty());\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::no_dials_are_reserved_for_a_peer_without_addresses"
+  },
+  {
+    "name": "p8h_no_search_for_a_key_begins_after_a_stop",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "    async fn random_kad_key(&self, bits: usize) -> Option<[u8; 34]> {\n        if self.shared.cancel.is_cancelled() {\n",
+    "replace": "    async fn random_kad_key(&self, bits: usize) -> Option<[u8; 34]> {\n        if false {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_refresh_looks_for_keys_beside_everything_else"
+  },
+  {
+    "name": "p8i_configured_addresses_do_not_wait_for_an_ipv4_one",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "            let both = first_v4.is_some_and(|i| i < ours || n >= ours);\n",
+    "replace": "            let both = first_v4.is_some();\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dialer::tests::configured_addresses_do_not_wait_for_those_of_others"
+  },
+  {
+    "name": "p8i_dial_backoff_forgets_by_peer",
+    "file": "crates/zenon-p2p/src/modern/dial_backoff.rs",
+    "find": "            .retain(|_, peer| peer.values().any(|failed| !failed.is_over(now)));\n",
+    "replace": "            .retain(|_, peer| {\n                peer.retain(|_, failed| !failed.is_over(now));\n                !peer.is_empty()\n            });\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::dial_backoff::tests::old_failures_of_a_peer_are_forgotten_together"
+  },
+  {
+    "name": "p8i_a_search_for_a_kad_key_asks_again",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if tries % 1024 == 0 && stopped() {\n",
+    "replace": "        if tries == 0 && stopped() {\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::a_search_for_a_key_can_be_stopped_at_any_time"
+  },
+  {
+    "name": "p8j_a_port_that_is_not_shared_takes_ipv4",
+    "file": "crates/zenon-p2p/src/modern/tcp.rs",
+    "find": "let _ = ipv6_options(&socket)?.set_only_v6(true);",
+    "replace": "let _ = ipv6_options(&socket)?.set_only_v6(shared);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tcp::tests::an_ipv6_socket_is_for_ipv6_only"
+  },
+  {
+    "name": "p8j_two_dials_both_give_way",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        self.our_handshake.id < remote\n",
+    "replace": "        let _ = remote;\n        false\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::simultaneous_dials_converge_on_the_first_try"
+  },
+  {
+    "name": "p8j_two_dials_refuse_each_other",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "if handshaking && (outbound_wins || !has_rule)",
+    "replace": "if handshaking",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::simultaneous_dials_converge_on_the_first_try"
+  },
+  {
+    "name": "p8j_dials_in_a_mesh_give_way_to_each_other",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        self.our_handshake.id < remote\n",
+    "replace": "        let _ = remote;\n        false\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::three_nodes_dialling_each_other_form_a_full_mesh"
+  },
+  {
+    "name": "p8j_a_late_refresh_brings_an_old_endpoint_back",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "                .bond_current(stored.id, stored.ip, stored.udp, generation)\n",
+    "replace": "                .bond_current(stored.id, stored.ip, stored.udp, generation)\n                || true\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::stale_refresh_cannot_undo_a_move"
+  },
+  {
+    "name": "p8j_the_slower_move_undoes_the_newer_one",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "if !self.refresh_bonded(stored, generation) {",
+    "replace": "if !self.upsert(stored, || true) {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::stale_refresh_cannot_undo_a_move"
+  },
+  {
+    "name": "p8j_own_bonds_have_a_slot_too_many",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS),",
+    "replace": "bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS + 1),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::own_bonds_wait_for_a_slot_and_fail_on_close"
+  },
+  {
+    "name": "p8j_own_bonds_go_on_after_close",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "        self.bond_slots.close();\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::own_bonds_wait_for_a_slot_and_fail_on_close"
+  },
+  {
+    "name": "p8j_the_other_attempts_of_a_dial_go_on",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "Ok((_, Ok(upgraded))) => return Some(upgraded),",
+    "replace": "Ok((_, Ok(upgraded))) => {\n                        self.attempts.detach_all();\n                        return Some(upgraded);\n                    }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::dialing_stops_at_the_first_address_that_answers"
+  },
+  {
+    "name": "p8j_an_earlier_timeout_is_forgotten",
+    "file": "crates/zenon-p2p/src/modern/dialer.rs",
+    "find": "self.timed_out |= matches!(err, ModernError::Timeout);",
+    "replace": "self.timed_out = matches!(err, ModernError::Timeout);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::a_simultaneous_open_is_told_from_other_failures"
+  },
+  {
+    "name": "p8j_a_kad_key_is_hashed_for_every_peer",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "distance_to(target, peer.as_bytes())",
+    "replace": "kad_distance(peer.as_bytes(), target_key)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::a_long_key_is_hashed_once_for_all_peers"
+  },
+  {
+    "name": "p8k_a_long_key_is_a_peer_id",
+    "file": "crates/zenon-p2p/src/modern/noise.rs",
+    "find": "len == 32 && bytes.len() == 34,",
+    "replace": "len == 32,",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::noise::tests::a_peer_id_is_as_long_as_it_says"
+  },
+  {
+    "name": "p8k_a_session_starts_beside_the_one_it_replaces",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "                loser.retire().await;\n",
+    "replace": "                tokio::spawn(async move { loser.retire().await });\n",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::simultaneous_dial::a_session_waits_for_the_one_that_it_replaces"
+  },
+  {
+    "name": "p8k_a_panic_leaves_the_session_open",
+    "file": "crates/zenon-p2p/src/modern/backend/peer.rs",
+    "find": "                    self.end(DiscReason::SUBPROTOCOL_ERROR, Ending::Local);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::peer::tests::a_protocol_that_panics_ends_the_session"
   }
 ]

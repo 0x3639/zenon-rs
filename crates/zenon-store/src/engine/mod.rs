@@ -11,6 +11,7 @@ use crate::error::StoreError;
 
 pub mod mem_engine;
 pub mod redb_engine;
+mod unchanged_file;
 
 pub use mem_engine::MemEngine;
 pub use redb_engine::RedbEngine;

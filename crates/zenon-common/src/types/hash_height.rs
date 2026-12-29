@@ -102,10 +102,9 @@ impl HashHeight {
 
     /// Decodes from `Option<&HashHeightProto>` (`types.DeProtoHashHeight`).
     pub fn from_proto(pb: Option<&HashHeightProto>) -> Result<Self, TypeError> {
-        let Some(pb) = pb else {
-            return Err(TypeError::DeProtoNil("hash height".to_string()));
-        };
-        let hash = Hash::from_proto(pb.hash.as_ref())?;
+        const INVALID: TypeError = TypeError::InvalidProto("HashHeightProto");
+        let pb = pb.ok_or(INVALID)?;
+        let hash = Hash::from_proto(pb.hash.as_ref()).map_err(|_| INVALID)?;
         Ok(Self {
             hash,
             height: pb.height,
@@ -185,7 +184,7 @@ mod tests {
         };
         let data = pb.encode_to_vec();
         let err = deserialize_hash_height(&data).unwrap_err();
-        assert_eq!(err.to_string(), "invalid DeProto - nil hash proto");
+        assert_eq!(err.to_string(), "nom: invalid HashHeightProto");
     }
 
     #[test]

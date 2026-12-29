@@ -12,8 +12,7 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::bytes::{bytes_to_wire_int, string_to_wire_int, wire_int_to_bytes};
 use zenon_common::crypto::{ed25519_pubkey_to_address, verify_ed25519};
-use zenon_common::encoding::hex::{decode_hex, encode_hex_stack};
-use zenon_common::go_json::{go_json_key_eq, match_go_field};
+use zenon_common::encoding::hex::{decode_hex_exact, encode_hex_stack};
 use zenon_common::math::WireInt;
 use zenon_common::types::{
     de_proto_address, de_proto_hash, de_proto_hash_height, AccountHeader, Address, Hash,
@@ -24,9 +23,9 @@ use zenon_store::Patch;
 use crate::content::EMPTY_SHA3;
 use crate::error::{DescendantError, NomError};
 use crate::json::{
-    merge_opt, parse_account_block_marshal_json, serialize_account_block_json,
-    serialize_account_block_marshal_json, B64Bytes, GoMapTarget, GoMergeMap, MergeGoJsonBytes,
-    NullableB64Bytes, AB_JSON_FIELDS,
+    decode_b64_opt, match_ascii_field, merge_opt, next_text, parse_account_block_marshal_json,
+    serialize_account_block_json, serialize_account_block_marshal_json, B64Bytes, GoMapTarget,
+    GoMergeMap, NullableB64Bytes, AB_JSON_FIELDS,
 };
 use crate::proto::{
     account_block_proto_encoded_len, encode_account_block_proto_direct, AccountBlockProto,
@@ -39,7 +38,6 @@ pub const BLOCK_TYPE_CONTRACT_SEND: u64 = 4;
 pub const BLOCK_TYPE_CONTRACT_RECEIVE: u64 = 5;
 
 pub const NONCE_SIZE: usize = 8;
-pub(crate) const ED25519_PUBLIC_KEY_LENGTH: usize = 32;
 pub const MAX_DESCENDANT_DEPTH: usize = 10_000;
 pub const MAX_AMOUNT_DIGITS: usize = 77;
 pub const MAX_SERDE_RECURSION_DEPTH: usize = 64;
@@ -289,11 +287,7 @@ impl Nonce {
     }
 
     pub fn unmarshal_text(&mut self, input: &str) -> Result<(), NomError> {
-        let bytes = decode_hex(input).map_err(|e| NomError::NonceHexDecode(e.to_string()))?;
-        if bytes.len() != NONCE_SIZE {
-            return Err(NomError::InvalidNonceTextLength);
-        }
-        self.data.copy_from_slice(&bytes);
+        self.data = decode_hex_exact(input).map_err(|_| NomError::InvalidNonceHex)?;
         Ok(())
     }
 
@@ -675,19 +669,8 @@ impl AccountBlock {
         is_receive_block(self.block_type)
     }
 
-    pub fn verify_signature(&self) -> Result<bool, NomError> {
-        if self.public_key.len() != ED25519_PUBLIC_KEY_LENGTH {
-            return Err(NomError::BadPublicKeyLength(self.public_key.len()));
-        }
-        Ok(verify_ed25519(
-            &self.public_key,
-            self.hash.bytes(),
-            &self.signature,
-        ))
-    }
-
     pub fn is_valid_signature(&self) -> bool {
-        self.verify_signature().unwrap_or(false)
+        verify_ed25519(&self.public_key, self.hash.bytes(), &self.signature)
     }
 
     pub fn to_proto(&self) -> AccountBlockProto {
@@ -728,11 +711,35 @@ impl AccountBlock {
 
     #[must_use]
     pub fn proto_encoded_len(&self) -> usize {
-        account_block_proto_encoded_len(self)
+        account_block_proto_encoded_len(self, true)
+    }
+
+    /// Encoded length without the base and total plasma of this block and its descendants
+    /// (go-zenon-v1 `ProtoSizeMinExecuted`). Execution sets those two fields, so this is the least
+    /// a served block can take up once it is executed.
+    #[must_use]
+    pub fn proto_encoded_len_without_plasma(&self) -> usize {
+        account_block_proto_encoded_len(self, false)
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>, NomError> {
+        let mut stack = vec![self];
+        while let Some(block) = stack.pop() {
+            block.check_amount()?;
+            stack.extend(block.descendant_blocks.iter());
+        }
         Ok(encode_account_block_proto_direct(self))
+    }
+
+    /// go-zenon-v1 keeps an amount in 256 unsigned bits: any other value has no wire form.
+    pub(crate) fn check_amount(&self) -> Result<(), NomError> {
+        if self.amount.is_negative() {
+            return Err(NomError::NegativeAmount);
+        }
+        if matches!(self.amount, WireInt::Oversized { .. }) {
+            return Err(NomError::AmountBytesTooLong);
+        }
+        Ok(())
     }
 
     pub fn deserialize(data: &[u8]) -> Result<Self, NomError> {
@@ -800,7 +807,11 @@ pub fn de_proto_account_block(pb: Option<&AccountBlockProto>) -> Result<AccountB
                 .map_err(f_err("token standard"))?,
             nonce: de_serialize_nonce(&pb.nonce)
                 .map_err(|e| NomError::DeProtoNonce(Box::new(e)))?,
-            amount: bytes_to_wire_int(&pb.amount),
+            amount: if pb.amount.len() <= 32 {
+                bytes_to_wire_int(&pb.amount)
+            } else {
+                return Err(NomError::AmountBytesTooLong);
+            },
             descendant_blocks: DescendantBlocks::with_capacity(pb.descendant_blocks.len()),
             data: pb.data.clone(),
             fused_plasma: pb.fused_plasma,
@@ -1119,7 +1130,72 @@ impl fmt::Debug for AccountBlockMarshal {
     }
 }
 
+/// Accepts what go-zenon-v1 `common.ParseDecimal(s, 77)` accepts: ASCII digits with an optional
+/// sign, where a `+` counts toward the 77 characters, a `-` does not and only allows zero.
+fn check_amount(s: &str) -> Result<(), NomError> {
+    let (digits, negative) = match s.strip_prefix('-') {
+        Some(digits) => (digits, true),
+        None => (s, false),
+    };
+    if digits.len() > MAX_AMOUNT_DIGITS {
+        return Err(NomError::AmountTooLong {
+            len: digits.len(),
+            max: MAX_AMOUNT_DIGITS,
+        });
+    }
+    let digits = match digits.strip_prefix('+') {
+        Some(rest) if !negative => rest,
+        _ => digits,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(NomError::InvalidAmount);
+    }
+    if negative && digits.bytes().any(|b| b != b'0') {
+        return Err(NomError::NegativeAmount);
+    }
+    Ok(())
+}
+
 impl AccountBlockMarshal {
+    /// What an empty JSON object decodes to: a missing amount is zero, an empty one is invalid.
+    pub(crate) fn empty() -> Self {
+        Self {
+            amount: "0".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Takes an `amount` value from JSON; null is zero. Any other one is checked at once, so that
+    /// a repeated key cannot hide a bad one.
+    pub(crate) fn set_amount(&mut self, text: Option<String>) -> Result<(), NomError> {
+        self.amount = match text {
+            Some(text) => {
+                check_amount(&text)?;
+                text
+            }
+            None => "0".to_owned(),
+        };
+        Ok(())
+    }
+
+    /// Takes a `nonce` value from JSON. Null leaves the block without one, which is the empty
+    /// string here.
+    pub(crate) fn set_nonce(&mut self, text: Option<String>) -> Result<(), NomError> {
+        self.nonce = match text {
+            Some(text) => {
+                Nonce::from_hex(&text)?;
+                text
+            }
+            None => String::new(),
+        };
+        Ok(())
+    }
+
+    /// Every block, the descendants included, must have a nonce by the end of its JSON object.
+    pub(crate) fn require_nonce(&self) -> Result<Nonce, NomError> {
+        Nonce::from_hex(&self.nonce)
+    }
+
     /// Iteratively validates the wire form before any integer amount is parsed, locating any
     /// descendant error ONCE in a single [`DescendantError`] (#237 `613c16b2`).
     pub fn check(&self) -> Result<(), NomError> {
@@ -1130,12 +1206,7 @@ impl AccountBlockMarshal {
         }
 
         let check_node = |node: &AccountBlockMarshal, depth: usize| -> Result<(), NomError> {
-            if node.amount.len() > MAX_AMOUNT_DIGITS {
-                return Err(NomError::AmountTooLong {
-                    len: node.amount.len(),
-                    max: MAX_AMOUNT_DIGITS,
-                });
-            }
+            check_amount(&node.amount)?;
             if depth > 0 {
                 Nonce::from_hex(&node.nonce)?;
             }
@@ -1212,9 +1283,9 @@ impl AccountBlockMarshal {
         )
     }
 
+    /// Converts a block read from JSON, whose decoder has checked all but the root's nonce.
     pub(crate) fn into_validated_block(self) -> Result<AccountBlock, NomError> {
-        self.check()?;
-        let nonce = Nonce::from_hex(&self.nonce)?;
+        let nonce = self.require_nonce()?;
         let mut block = self.from_nom_marshal_json();
         block.nonce = nonce;
         Ok(block)
@@ -1246,6 +1317,17 @@ fn check_serde_depth<E: serde::ser::Error>(depth: usize) -> Result<(), E> {
 enum BoundedBlock<'a> {
     Block(&'a AccountBlock, usize),
     Marshal(&'a AccountBlockMarshal, usize),
+    MarshalNullData(&'a AccountBlockMarshal),
+}
+
+/// Serializes a block that has no data as Go serializes one whose `Data` is a nil slice:
+/// `"data":null` in place of `"data":""`. Its descendants keep the usual form.
+pub struct NullDataAccountBlock<'a>(pub &'a AccountBlockMarshal);
+
+impl Serialize for NullDataAccountBlock<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BoundedBlock::MarshalNullData(self.0).serialize(serializer)
+    }
 }
 
 struct BoundedBlockSlice<'a> {
@@ -1259,7 +1341,7 @@ struct BoundedOptMarshalSlice<'a> {
 struct BoundedOptMarshal<'a>(&'a Option<AccountBlockMarshal>, usize);
 
 macro_rules! ser_ab_struct {
-    ($s:expr, $ab:expr, $amt:expr, $desc:expr, $nonce:expr) => {{
+    ($s:expr, $ab:expr, $amt:expr, $desc:expr, $data:expr) => {{
         $s.serialize_field("version", &$ab.version)?;
         $s.serialize_field("chainIdentifier", &$ab.chain_identifier)?;
         $s.serialize_field("blockType", &$ab.block_type)?;
@@ -1273,10 +1355,10 @@ macro_rules! ser_ab_struct {
         $s.serialize_field("tokenStandard", &$ab.token_standard)?;
         $s.serialize_field("fromBlockHash", &$ab.from_block_hash)?;
         $s.serialize_field("descendantBlocks", $desc)?;
-        $s.serialize_field("data", &B64Bytes(&$ab.data))?;
+        $s.serialize_field("data", $data)?;
         $s.serialize_field("fusedPlasma", &$ab.fused_plasma)?;
         $s.serialize_field("difficulty", &$ab.difficulty)?;
-        $s.serialize_field("nonce", $nonce)?;
+        $s.serialize_field("nonce", &$ab.nonce)?;
         $s.serialize_field("basePlasma", &$ab.base_plasma)?;
         $s.serialize_field("usedPlasma", &$ab.total_plasma)?;
         $s.serialize_field("changesHash", &$ab.changes_hash)?;
@@ -1290,6 +1372,7 @@ impl Serialize for BoundedBlock<'_> {
         let (name, depth) = match *self {
             Self::Block(_, d) => ("AccountBlock", d),
             Self::Marshal(_, d) => ("AccountBlockMarshal", d),
+            Self::MarshalNullData(_) => ("AccountBlockMarshal", 0),
         };
         check_serde_depth(depth)?;
         let mut s = serializer.serialize_struct(name, 22)?;
@@ -1302,7 +1385,7 @@ impl Serialize for BoundedBlock<'_> {
                     list: &ab.descendant_blocks,
                     depth: d + 1,
                 },
-                &ab.nonce
+                &B64Bytes(&ab.data)
             ),
             Self::Marshal(ab, d) => ser_ab_struct!(
                 s,
@@ -1312,7 +1395,17 @@ impl Serialize for BoundedBlock<'_> {
                     list: &ab.descendant_blocks,
                     depth: d + 1,
                 },
-                &ab.nonce
+                &B64Bytes(&ab.data)
+            ),
+            Self::MarshalNullData(ab) => ser_ab_struct!(
+                s,
+                ab,
+                &ab.amount,
+                &BoundedOptMarshalSlice {
+                    list: &ab.descendant_blocks,
+                    depth: 1,
+                },
+                &NullableB64Bytes(&ab.data)
             ),
         }
         s.end()
@@ -1366,49 +1459,50 @@ impl Serialize for AccountBlockMarshal {
     }
 }
 
-impl GoMapTarget for HashHeight {
-    const EXPECTING: &'static str = "a HashHeight JSON object or null";
-    fn on_field<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
-        if go_json_key_eq(key, "hash") {
-            merge_opt(map, &mut self.hash)
-        } else if go_json_key_eq(key, "height") {
-            merge_opt(map, &mut self.height)
-        } else {
-            let _ = map.next_value::<IgnoredAny>()?;
-            Ok(())
-        }
-    }
-}
-
 struct MarshalTarget<'a>(&'a mut AccountBlockMarshal, usize);
 
 impl GoMapTarget for MarshalTarget<'_> {
     const EXPECTING: &'static str = "an AccountBlock JSON object or null";
     fn on_field<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
         let b = &mut *self.0;
-        match match_go_field(key, AB_JSON_FIELDS) {
+        match match_ascii_field(key, AB_JSON_FIELDS) {
             Some(0) => merge_opt(map, &mut b.version),
             Some(1) => merge_opt(map, &mut b.chain_identifier),
             Some(2) => merge_opt(map, &mut b.block_type),
             Some(3) => merge_opt(map, &mut b.hash),
             Some(4) => merge_opt(map, &mut b.previous_hash),
             Some(5) => merge_opt(map, &mut b.height),
-            Some(6) => map.next_value_seed(GoMergeMap(&mut b.momentum_acknowledged)),
+            Some(6) => {
+                b.momentum_acknowledged = map.next_value::<HashHeight>()?;
+                Ok(())
+            }
             Some(7) => merge_opt(map, &mut b.address),
             Some(8) => merge_opt(map, &mut b.to_address),
-            Some(9) => merge_opt(map, &mut b.amount),
+            Some(9) => next_text(map, |text| b.set_amount(text)),
             Some(10) => merge_opt(map, &mut b.token_standard),
             Some(11) => merge_opt(map, &mut b.from_block_hash),
-            Some(12) => map.next_value_seed(MergeDescList(&mut b.descendant_blocks, self.1 + 1)),
-            Some(13) => map.next_value_seed(MergeGoJsonBytes(&mut b.data)),
+            Some(12) => {
+                b.descendant_blocks = map.next_value_seed(DescendantList(self.1 + 1))?;
+                Ok(())
+            }
+            Some(13) => {
+                b.data = next_text(map, decode_b64_opt)?;
+                Ok(())
+            }
             Some(14) => merge_opt(map, &mut b.fused_plasma),
             Some(15) => merge_opt(map, &mut b.difficulty),
-            Some(16) => merge_opt(map, &mut b.nonce),
+            Some(16) => next_text(map, |text| b.set_nonce(text)),
             Some(17) => merge_opt(map, &mut b.base_plasma),
             Some(18) => merge_opt(map, &mut b.total_plasma),
             Some(19) => merge_opt(map, &mut b.changes_hash),
-            Some(20) => map.next_value_seed(MergeGoJsonBytes(&mut b.public_key)),
-            Some(21) => map.next_value_seed(MergeGoJsonBytes(&mut b.signature)),
+            Some(20) => {
+                b.public_key = next_text(map, decode_b64_opt)?;
+                Ok(())
+            }
+            Some(21) => {
+                b.signature = next_text(map, decode_b64_opt)?;
+                Ok(())
+            }
             _ => {
                 let _ = map.next_value::<IgnoredAny>()?;
                 Ok(())
@@ -1417,111 +1511,85 @@ impl GoMapTarget for MarshalTarget<'_> {
     }
 }
 
-struct MergeAccountBlockMarshal<'a> {
-    block: &'a mut AccountBlockMarshal,
-    depth: usize,
-}
+/// Reads a block at the given descendant depth from an object or null.
+struct BlockAtDepth(usize);
 
-impl<'de> DeserializeSeed<'de> for MergeAccountBlockMarshal<'_> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        if self.depth > MAX_SERDE_RECURSION_DEPTH {
+impl<'de> DeserializeSeed<'de> for BlockAtDepth {
+    type Value = AccountBlockMarshal;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        if self.0 > MAX_SERDE_RECURSION_DEPTH {
             return Err(serde::de::Error::custom(format!(
                 "descendant block recursion depth exceeds serde limit ({MAX_SERDE_RECURSION_DEPTH}); use AccountBlock::unmarshal_json for deeper trees"
             )));
         }
-        GoMergeMap(&mut MarshalTarget(self.block, self.depth)).deserialize(deserializer)
+        let mut block = AccountBlockMarshal::empty();
+        GoMergeMap(&mut MarshalTarget(&mut block, self.0)).deserialize(deserializer)?;
+        Ok(block)
     }
 }
 
-struct MergeDescElem<'a>(&'a mut Option<AccountBlockMarshal>, usize);
-impl<'de> DeserializeSeed<'de> for MergeDescElem<'_> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct V<'a>(&'a mut Option<AccountBlockMarshal>, usize);
-        impl<'de> Visitor<'de> for V<'_> {
-            type Value = ();
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a descendant AccountBlock object or null")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-                *self.0 = None;
-                Ok(())
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
-                *self.0 = None;
-                Ok(())
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
-                let block = self.0.get_or_insert_with(AccountBlockMarshal::default);
-                MergeAccountBlockMarshal {
-                    block,
-                    depth: self.1,
-                }
-                .deserialize(serde::de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        deserializer.deserialize_any(V(self.0, self.1))
+/// Reads the descendant with the given index, at the given depth.
+struct DescendantElem(usize, usize);
+
+impl<'de> Visitor<'de> for DescendantElem {
+    type Value = AccountBlockMarshal;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a descendant AccountBlock object")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Err(E::custom(NomError::NullDescendant { index: self.0 }))
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let block =
+            BlockAtDepth(self.1).deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+        block.require_nonce().map_err(serde::de::Error::custom)?;
+        Ok(block)
     }
 }
 
-struct MergeDescList<'a>(&'a mut Vec<Option<AccountBlockMarshal>>, usize);
-impl<'de> DeserializeSeed<'de> for MergeDescList<'_> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct V<'a>(&'a mut Vec<Option<AccountBlockMarshal>>, usize);
-        impl<'de> Visitor<'de> for V<'_> {
-            type Value = ();
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an array of descendant AccountBlocks or null")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-                self.0.clear();
-                Ok(())
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
-                self.0.clear();
-                Ok(())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-                let mut i = 0usize;
-                loop {
-                    let mut slot = if i < self.0.len() {
-                        self.0[i].take()
-                    } else {
-                        None
-                    };
-                    if seq
-                        .next_element_seed(MergeDescElem(&mut slot, self.1))?
-                        .is_some()
-                    {
-                        if i < self.0.len() {
-                            self.0[i] = slot;
-                        } else {
-                            self.0.push(slot);
-                        }
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                self.0.truncate(i);
-                Ok(())
-            }
+impl<'de> DeserializeSeed<'de> for DescendantElem {
+    type Value = AccountBlockMarshal;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+/// Reads the descendants at the given depth from an array or null.
+struct DescendantList(usize);
+
+impl<'de> Visitor<'de> for DescendantList {
+    type Value = DescendantBlockMarshals;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of descendant AccountBlocks or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(DescendantBlockMarshals::default())
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut list = DescendantBlockMarshals::default();
+        while let Some(block) = seq.next_element_seed(DescendantElem(list.len(), self.0))? {
+            list.push(Some(block));
         }
-        deserializer.deserialize_any(V(self.0, self.1))
+        Ok(list)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for DescendantList {
+    type Value = DescendantBlockMarshals;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
 impl<'de> Deserialize<'de> for AccountBlockMarshal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut block = AccountBlockMarshal::default();
-        MergeAccountBlockMarshal {
-            block: &mut block,
-            depth: 0,
-        }
-        .deserialize(deserializer)?;
-        Ok(block)
+        BlockAtDepth(0).deserialize(deserializer)
     }
 }
 

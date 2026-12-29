@@ -1,282 +1,534 @@
-mod ancestor_test;
-mod hash_fetch_liveness_test;
-mod import_deferred_test;
-mod import_failure_test;
-mod processing_test;
-mod session_end_test;
-mod stall_test;
+//! Downloader suites (go-zenon-v1 `internal/protocol/{downloader_attribution,
+//! downloader_attribution_internal,downloader_cache,downloader_cache_bytes,downloader_local_failure,
+//! downloader_reorg_stage,fetcher_sync_starvation,gossip_relay,local_failure,phase6_regression,
+//! protocol,readiness_a3,reorg_stage}_test.go`).
 
-use std::sync::Arc;
+mod cache_test;
+mod deferral_test;
+mod delivery_test;
+mod fork_test;
+mod readiness_test;
+mod relay_test;
+mod session_test;
+mod stage_test;
+mod window_test;
 
-use tokio::sync::oneshot;
-use tokio::time::{Duration, Instant};
-use zenon_common::types::Hash;
-use zenon_nom::Momentum;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
-use super::{AbsoluteHashFetcherFn, BlockFetcherFn, Config, Downloader, RelativeHashFetcherFn};
-use crate::error::{Error, ProtocolError};
+use tokio::time::Duration;
+use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::types::{Address, Hash};
+use zenon_nom::{AccountBlock, DetailedMomentum, Momentum, MomentumContent};
+use zenon_p2p::BoxFuture;
 
-pub(super) fn test_hash(prefix: u8, height: u64) -> Hash {
-    let mut b = [0u8; 9];
-    b[0] = prefix;
-    b[1..].copy_from_slice(&height.to_be_bytes());
-    Hash::new(&b)
-}
+use super::cache::momentum_bytes;
+use super::{Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer};
+use crate::attribution::BatchAttribution;
+use crate::chain_bridge::MAX_SIDE_CHAIN_ROLLBACK_DEPTH;
+use crate::clock::{tokio_now, NowFn};
+use crate::error::ProtocolError;
+use crate::peer::RelayedMomentum;
+use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
 
-pub(super) fn noop_rel() -> RelativeHashFetcherFn {
-    Arc::new(|_| Box::pin(async { Ok(()) }))
-}
+type Detailed = Arc<DetailedMomentum>;
 
-pub(super) fn noop_abs() -> AbsoluteHashFetcherFn {
-    Arc::new(|_, _| Box::pin(async { Ok(()) }))
-}
+/// Holds an import until it is released or the test ends. An import that waited for a test that
+/// failed would keep the runtime from shutting down.
+struct Held(Arc<AtomicBool>);
 
-pub(super) fn noop_blocks() -> BlockFetcherFn {
-    Arc::new(|_| Box::pin(async { Ok(()) }))
-}
-
-pub(super) fn new_idle_downloader() -> Arc<Downloader> {
-    new_idle_downloader_with_config(Config::default())
-}
-
-pub(super) fn new_idle_downloader_with_config(config: Config) -> Arc<Downloader> {
-    Downloader::with_config(
-        config,
-        Arc::new(|_| false),
-        Arc::new(|_| None),
-        Arc::new(Momentum::default),
-        Arc::new(|_| (0, None)),
-        Arc::new(|_| {}),
-        None,
-    )
-}
-
-pub(super) async fn wait_for(timeout: Duration, what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !cond() {
-        assert!(Instant::now() <= deadline, "timed out waiting for {}", what);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+impl Held {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
     }
-}
 
-pub(super) async fn expect_return_ok(
-    what: &str,
-    rx: oneshot::Receiver<Result<(), Error>>,
-    timeout: Duration,
-) {
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(err))) => panic!("{} returned {}, want Ok", what, err),
-        Ok(Err(_)) => panic!("{} channel dropped", what),
-        Err(_) => panic!("{} did not return", what),
-    }
-}
-
-pub(super) async fn expect_return_err(
-    what: &str,
-    rx: oneshot::Receiver<Result<(), Error>>,
-    want_name: &str,
-    pred: impl FnOnce(&Error) -> bool,
-    timeout: Duration,
-) {
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(Err(err))) => {
-            assert!(pred(&err), "{} returned {}, want {}", what, err, want_name);
+    /// What the import calls to wait for the release.
+    fn waiter(&self) -> impl Fn() + Send + Sync + 'static {
+        let held = Arc::clone(&self.0);
+        move || {
+            while held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        Ok(Ok(Ok(()))) => panic!("{} returned Ok, want {}", what, want_name),
-        Ok(Err(_)) => panic!("{} channel dropped", what),
-        Err(_) => panic!("{} did not return", what),
+    }
+
+    fn release(&self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn end_to_end_synchronise_and_terminate() {
-    use std::collections::HashMap;
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
-    use zenon_common::sync::{lock_rank, Mutex};
-    use zenon_nom::DetailedMomentum;
+/// A hash made of `prefix` and `n`.
+fn fake_hash(prefix: u8, n: u64) -> Hash {
+    let mut bytes = [0u8; 9];
+    bytes[0] = prefix;
+    bytes[1..].copy_from_slice(&n.to_be_bytes());
+    Hash::new(&bytes)
+}
 
-    use super::ETH61;
-
-    // Local chain has height 1; remote peer has heights 1..=10.
-    let local_chain = Arc::new(Mutex::with_rank(
-        HashMap::<Hash, Arc<DetailedMomentum>>::new(),
-        lock_rank::L5,
-    ));
-    let h1 = test_hash(b'c', 1);
-    local_chain.lock().insert(
-        h1,
-        Arc::new(DetailedMomentum {
-            momentum: Momentum {
+/// `n` momentums on top of `parent`, each what its hash names and committing to the one
+/// account-block it carries. `salt` tells branches apart.
+fn extend(parent: &Momentum, n: usize, salt: u8) -> Vec<Detailed> {
+    let mut previous = (parent.hash, parent.height);
+    (0..n)
+        .map(|_| {
+            let height = previous.1 + 1;
+            let mut raw = [0u8; 20];
+            raw[0] = salt;
+            raw[1..9].copy_from_slice(&height.to_be_bytes());
+            let block = AccountBlock {
+                address: Address::from_bytes(&raw).expect("address"),
                 height: 1,
-                hash: h1,
+                hash: fake_hash(salt, height),
                 ..Default::default()
-            },
-            ..Default::default()
-        }),
-    );
+            };
+            let mut momentum = Momentum {
+                version: 1,
+                chain_identifier: 3,
+                height,
+                previous_hash: previous.0,
+                timestamp_unix: 1_000 + 10 * height,
+                content: MomentumContent(vec![block.header()]),
+                ..Default::default()
+            };
+            momentum.hash = momentum.compute_hash();
+            previous = (momentum.hash, height);
+            Arc::new(DetailedMomentum::new(momentum, vec![block]))
+        })
+        .collect()
+}
 
-    let remote_hashes: Vec<Hash> = (1..=10).map(|h| test_hash(b'c', h)).collect();
-    let remote_by_hash: Arc<HashMap<Hash, u64>> = Arc::new(
-        remote_hashes
+/// A chain of `height` momentums, genesis included.
+fn chain_of(height: usize, salt: u8) -> Vec<Detailed> {
+    let above_nothing = Momentum::default();
+    extend(&above_nothing, height, salt)
+}
+
+/// `parent` with `n` more momentums.
+fn grown(parent: &[Detailed], n: usize, salt: u8) -> Vec<Detailed> {
+    let mut chain = parent.to_vec();
+    chain.extend(extend(&parent[parent.len() - 1].momentum, n, salt));
+    chain
+}
+
+/// Bytes that claim the hash of `dm` but are a different momentum.
+fn forged_header(dm: &DetailedMomentum) -> Detailed {
+    let mut momentum = dm.momentum.clone();
+    momentum.previous_hash = fake_hash(0xde, 0xad);
+    Arc::new(DetailedMomentum::new(momentum, dm.account_blocks.clone()))
+}
+
+/// The header of `dm` with an account-block it does not commit to.
+fn forged_body(dm: &DetailedMomentum) -> Detailed {
+    let other = AccountBlock {
+        height: 1,
+        hash: fake_hash(0x99, 1),
+        ..Default::default()
+    };
+    Arc::new(DetailedMomentum::new(dm.momentum.clone(), vec![other]))
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// `dm` under a signature that makes it take `bytes` of memory. No hash covers a signature, so it
+/// stays what its hash names.
+fn sized(dm: &DetailedMomentum, bytes: u64) -> Detailed {
+    let mut dm = dm.clone();
+    dm.momentum.signature = Vec::new();
+    dm.momentum.signature = vec![0; (bytes - momentum_bytes(&dm)) as usize];
+    assert_eq!(momentum_bytes(&dm), bytes);
+    Arc::new(dm)
+}
+
+/// The local chain. It takes what the real one takes: momentums that extend it, and a fork that
+/// is longer and leaves it within [`MAX_SIDE_CHAIN_ROLLBACK_DEPTH`].
+struct SimChain {
+    canonical: Mutex<Vec<Detailed>>,
+}
+
+impl SimChain {
+    fn new(chain: &[Detailed]) -> Arc<Self> {
+        Arc::new(Self {
+            canonical: Mutex::with_rank(chain.to_vec(), lock_rank::L7),
+        })
+    }
+
+    fn height(&self) -> u64 {
+        self.canonical.lock().len() as u64
+    }
+
+    fn head(&self) -> Hash {
+        self.canonical
+            .lock()
+            .last()
+            .map_or(Hash::ZERO, |dm| dm.momentum.hash)
+    }
+
+    fn has(&self, hash: Hash) -> bool {
+        self.canonical
+            .lock()
             .iter()
-            .enumerate()
-            .map(|(i, &h)| (h, (i + 1) as u64))
-            .collect(),
-    );
+            .any(|dm| dm.momentum.hash == hash)
+    }
 
-    let head = Arc::new(Mutex::with_rank(
-        Momentum {
-            height: 1,
-            hash: h1,
-            ..Default::default()
-        },
-        lock_rank::L6,
-    ));
-    let dropped = Arc::new(Mutex::with_rank(Vec::<String>::new(), lock_rank::L6));
-
-    let c1 = Arc::clone(&local_chain);
-    let c2 = Arc::clone(&local_chain);
-    let c3 = Arc::clone(&local_chain);
-    let head_r = Arc::clone(&head);
-    let head_w = Arc::clone(&head);
-    let dropped_c = Arc::clone(&dropped);
-
-    let d = Downloader::new(
-        Arc::new(move |h| c1.lock().contains_key(&h)),
-        Arc::new(move |h| c2.lock().get(&h).cloned()),
-        Arc::new(move || head_r.lock().clone()),
-        Arc::new(move |batch| {
-            let mut chain = c3.lock();
-            let mut hd = head_w.lock();
-            for dm in batch {
-                chain.insert(dm.momentum.hash, Arc::clone(dm));
-                if dm.momentum.height > hd.height {
-                    *hd = dm.momentum.clone();
-                }
+    /// Takes `batch`, or reports where it failed.
+    fn import(&self, batch: &[Detailed]) -> (usize, bool, Option<ProtocolError>) {
+        let mut chain = self.canonical.lock();
+        for (i, pair) in batch.windows(2).enumerate() {
+            if pair[1].momentum.previous_hash != pair[0].momentum.hash {
+                let err = ProtocolError::msg("does not chain");
+                return (i + 1, false, Some(ProtocolError::batch_rejected(err)));
             }
-            (0, None)
-        }),
-        Arc::new(move |id| dropped_c.lock().push(id.to_string())),
-        None,
-    );
+        }
+        let known = |dm: &&Detailed| {
+            let at = dm.momentum.height as usize;
+            at >= 1
+                && chain
+                    .get(at - 1)
+                    .is_some_and(|c| c.momentum.hash == dm.momentum.hash)
+        };
+        let skip = batch.iter().take_while(known).count();
+        let Some(first) = batch.get(skip) else {
+            return (0, false, None);
+        };
+        let Some(at) = chain
+            .iter()
+            .position(|dm| dm.momentum.hash == first.momentum.previous_hash)
+        else {
+            let err = ProtocolError::msg("previous momentum is unknown");
+            return (skip, false, Some(ProtocolError::batch_misplaced(err)));
+        };
+        let depth = (chain.len() - at - 1) as u64;
+        if depth > MAX_SIDE_CHAIN_ROLLBACK_DEPTH {
+            let err = ProtocolError::msg("fork is too deep");
+            return (skip, false, Some(ProtocolError::batch_misplaced(err)));
+        }
+        if depth > 0 && at + 1 + batch.len() - skip <= chain.len() {
+            let err = ProtocolError::msg("fork is not longer");
+            return (skip, false, Some(ProtocolError::batch_inconclusive(err)));
+        }
+        chain.truncate(at + 1);
+        chain.extend(batch[skip..].iter().cloned());
+        (0, true, None)
+    }
+}
 
-    // Unregistered peer returns attempted=false, UnknownPeer, no drop.
-    let (attempted, err) = d.synchronise("missing", remote_hashes[9], 10).await;
-    assert!(!attempted);
-    assert!(matches!(err.unwrap(), ProtocolError::UnknownPeer));
-    assert!(dropped.lock().is_empty());
+/// `(from, count)` to the hashes to reply with, newest first, or `None` for no reply.
+type HashReply = Box<dyn Fn(u64, usize) -> Option<Vec<Hash>> + Send + Sync>;
+type BlockReply = Box<dyn Fn(&[Hash]) -> Option<Vec<Detailed>> + Send + Sync>;
 
-    // Unsupported version peer is attempted, returns BadPeer, and dropped.
-    d.register_peer(
-        "old-peer",
-        60,
-        remote_hashes[9],
-        noop_rel(),
-        noop_abs(),
-        noop_blocks(),
-    )
-    .unwrap();
-    assert!(matches!(
-        d.register_peer(
-            "old-peer",
-            60,
-            remote_hashes[9],
-            noop_rel(),
-            noop_abs(),
-            noop_blocks(),
-        )
-        .unwrap_err(),
-        ProtocolError::AlreadyRegistered
-    ));
-    let (attempted, err) = d.synchronise("old-peer", remote_hashes[9], 10).await;
-    assert!(attempted);
-    assert!(matches!(err.unwrap(), ProtocolError::BadPeer));
-    assert_eq!(*dropped.lock(), vec!["old-peer".to_string()]);
-    d.unregister_peer("old-peer").unwrap();
-    assert!(matches!(
-        d.unregister_peer("old-peer").unwrap_err(),
-        ProtocolError::NotRegistered
-    ));
+/// A peer that answers from a script.
+struct SimPeer {
+    id: String,
+    height: AtomicU64,
+    relayed: Mutex<Option<RelayedMomentum>>,
+    delay: Duration,
+    hashes: HashReply,
+    blocks: BlockReply,
+    asked_hashes: Mutex<Vec<(u64, usize)>>,
+    asked_blocks: Mutex<Vec<Vec<Hash>>>,
+    downloader: OnceLock<Weak<Downloader>>,
+}
 
-    // Register a full eth61 peer and synchronise heights 2..=10.
-    let d_h = Arc::downgrade(&d);
-    let rh = Arc::new(remote_hashes.clone());
-    let get_abs = Arc::new(move |from: u64, count: usize| {
-        let d_weak = d_h.clone();
-        let rh_c = Arc::clone(&rh);
-        Box::pin(async move {
-            let Some(dl) = d_weak.upgrade() else {
-                return Ok(());
-            };
-            let mut reply = Vec::new();
-            if from <= 10 && count > 0 {
-                let last = (from + count as u64 - 1).min(10);
-                let start = from.max(1);
-                for h in (start..=last).rev() {
-                    reply.push(rh_c[(h - 1) as usize]);
-                }
-            }
-            let _ = dl.deliver_hashes("peer-1", reply, None).await;
-            Ok(())
-        }) as crate::downloader::FetchFuture
-    });
-
-    let d_b = Arc::downgrade(&d);
-    let rmap = Arc::clone(&remote_by_hash);
-    let get_blocks = Arc::new(move |hashes: Vec<Hash>| {
-        let d_weak = d_b.clone();
-        let rmap_c = Arc::clone(&rmap);
-        Box::pin(async move {
-            let Some(dl) = d_weak.upgrade() else {
-                return Ok(());
-            };
-            let blocks: Vec<Arc<DetailedMomentum>> = hashes
-                .into_iter()
-                .filter_map(|h| {
-                    rmap_c.get(&h).map(|&height| {
-                        Arc::new(DetailedMomentum {
-                            momentum: Momentum {
-                                hash: h,
-                                height,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        })
-                    })
-                })
-                .collect();
-            let _ = dl.deliver_blocks("peer-1", blocks, None).await;
-            Ok(())
-        }) as crate::downloader::FetchFuture
-    });
-
-    d.register_peer(
-        "peer-1",
-        ETH61,
-        remote_hashes[9],
-        noop_rel(),
-        get_abs,
-        get_blocks,
-    )
-    .unwrap();
-
-    let (attempted, err) = d.synchronise("peer-1", remote_hashes[9], 10).await;
-    assert!(attempted);
-    assert!(err.is_none(), "unexpected sync error: {:?}", err);
-
-    wait_for(Duration::from_secs(5), "heights 1..=10 imported", || {
-        head.lock().height == 10 && !d.import_pending()
+/// Replies with the hashes of `chain`.
+fn hashes_of(chain: &[Detailed]) -> HashReply {
+    let hashes: Vec<Hash> = chain.iter().map(|dm| dm.momentum.hash).collect();
+    Box::new(move |from, count| {
+        let from = (from as usize - 1).min(hashes.len());
+        let to = (from + count).min(hashes.len());
+        Some(hashes[from..to].iter().rev().copied().collect())
     })
-    .await;
-    assert!(!d.has(remote_hashes[9]));
-    let (pending, cached, importing, _) = d.stats();
-    assert_eq!((pending, cached, importing), (0, 0, 0));
+}
 
-    // Terminate is idempotent and prevents further sessions.
-    d.terminate().await;
-    d.terminate().await;
-    let (attempted, err) = d.synchronise("peer-1", remote_hashes[9], 10).await;
-    assert!(!attempted);
-    assert!(matches!(err.unwrap(), ProtocolError::DownloaderTerminated));
+/// Replies with the momentums of `chain` asked for, the first `limit` of them.
+fn blocks_of(chain: &[Detailed], limit: usize) -> BlockReply {
+    let by_hash: HashMap<Hash, Detailed> = chain
+        .iter()
+        .map(|dm| (dm.momentum.hash, Arc::clone(dm)))
+        .collect();
+    Box::new(move |hashes| {
+        let known = hashes.iter().filter_map(|hash| by_hash.get(hash));
+        Some(known.take(limit).cloned().collect())
+    })
+}
+
+/// Replies with nothing at all.
+fn silent_hashes() -> HashReply {
+    Box::new(|_, _| None)
+}
+
+fn silent_blocks() -> BlockReply {
+    Box::new(|_| None)
+}
+
+impl SimPeer {
+    fn new(id: &str, height: u64, hashes: HashReply, blocks: BlockReply) -> Arc<Self> {
+        Self::slow(id, height, Duration::ZERO, hashes, blocks)
+    }
+
+    fn slow(
+        id: &str,
+        height: u64,
+        delay: Duration,
+        hashes: HashReply,
+        blocks: BlockReply,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            height: AtomicU64::new(height),
+            relayed: Mutex::with_rank(None, lock_rank::L7),
+            delay,
+            hashes,
+            blocks,
+            asked_hashes: Mutex::with_rank(Vec::new(), lock_rank::L7),
+            asked_blocks: Mutex::with_rank(Vec::new(), lock_rank::L7),
+            downloader: OnceLock::new(),
+        })
+    }
+
+    /// A peer that serves `chain`.
+    fn serving(id: &str, chain: &[Detailed]) -> Arc<Self> {
+        Self::new(
+            id,
+            chain.len() as u64,
+            hashes_of(chain),
+            blocks_of(chain, usize::MAX),
+        )
+    }
+
+    /// A peer that advertises `height` and never answers.
+    fn silent(id: &str, height: u64) -> Arc<Self> {
+        Self::new(id, height, silent_hashes(), silent_blocks())
+    }
+
+    fn block_requests(&self) -> Vec<Vec<Hash>> {
+        self.asked_blocks.lock().clone()
+    }
+
+    fn hash_requests(&self) -> Vec<(u64, usize)> {
+        self.asked_hashes.lock().clone()
+    }
+
+    /// Delivers a reply after the delay of this peer.
+    fn reply(&self, deliver: impl FnOnce(&Downloader, &str) + Send + 'static) {
+        let Some(downloader) = self.downloader.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if self.delay.is_zero() {
+            deliver(&downloader, &self.id);
+            return;
+        }
+        let (id, delay) = (self.id.clone(), self.delay);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            deliver(&downloader, &id);
+        });
+    }
+}
+
+impl SyncPeer for SimPeer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn height(&self) -> u64 {
+        self.height.load(Ordering::SeqCst)
+    }
+
+    fn held_and_relayed(&self) -> (u64, Option<RelayedMomentum>) {
+        (self.height(), *self.relayed.lock())
+    }
+
+    fn request_hashes(&self, from: u64, count: usize) -> BoxFuture<'_, Result<(), ProtocolError>> {
+        Box::pin(async move {
+            self.asked_hashes.lock().push((from, count));
+            if let Some(hashes) = (self.hashes)(from, count) {
+                self.reply(move |downloader, id| {
+                    downloader.deliver_hashes(id, &hashes);
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn request_blocks(&self, hashes: Vec<Hash>) -> BoxFuture<'_, Result<(), ProtocolError>> {
+        Box::pin(async move {
+            let blocks = (self.blocks)(&hashes);
+            self.asked_blocks.lock().push(hashes);
+            if let Some(blocks) = blocks {
+                self.reply(move |downloader, id| {
+                    downloader.deliver_blocks(id, &blocks);
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Stands in for the import. Takes the chain, who the batch is held against, and the batch.
+type ImportHook =
+    Arc<dyn Fn(&SimChain, &BatchAttribution, &[Detailed]) -> ImportOutcome + Send + Sync>;
+
+/// Imports into the chain and names the culprit as the protocol manager does.
+fn import_into(
+    chain: &SimChain,
+    attribution: &BatchAttribution,
+    batch: &[Detailed],
+) -> ImportOutcome {
+    let (index, imported, err) = chain.import(batch);
+    ImportOutcome {
+        imported,
+        failure: err.map(|err| ImportFailure {
+            culprit: attribution.culprit(batch, index, &err).cloned(),
+            momentum: batch[index].momentum.hash,
+            err,
+        }),
+    }
+}
+
+/// A downloader over a [`SimChain`].
+struct Sim {
+    chain: Arc<SimChain>,
+    downloader: Arc<Downloader>,
+    quarantine: Arc<PeerQuarantine>,
+    /// Peers disconnected for a failure, in order.
+    dropped: Arc<Mutex<Vec<String>>>,
+    /// Peers quarantined for a forged momentum, in order.
+    rejected: Arc<Mutex<Vec<String>>>,
+    fatal: Arc<Mutex<Vec<String>>>,
+}
+
+/// What differs from the usual [`Sim`].
+struct SimOptions {
+    min_peers: usize,
+    spill_dir: Option<PathBuf>,
+    now: NowFn,
+    import: ImportHook,
+}
+
+impl Default for SimOptions {
+    fn default() -> Self {
+        Self {
+            min_peers: 0,
+            spill_dir: None,
+            now: tokio_now(),
+            import: Arc::new(import_into),
+        }
+    }
+}
+
+impl Sim {
+    fn new(local: &[Detailed]) -> Self {
+        Self::with(local, SimOptions::default())
+    }
+
+    fn with(local: &[Detailed], options: SimOptions) -> Self {
+        let SimOptions {
+            min_peers,
+            spill_dir,
+            now,
+            import,
+        } = options;
+        let list = || Arc::new(Mutex::with_rank(Vec::<String>::new(), lock_rank::L7));
+        let (dropped, rejected, fatal) = (list(), list(), list());
+        let chain = SimChain::new(local);
+        let quarantine = Arc::new(PeerQuarantine::new(
+            PEER_QUARANTINE_PERIOD,
+            PEER_QUARANTINE_CAP,
+            Arc::clone(&now),
+        ));
+        let config = DownloaderConfig {
+            height: {
+                let chain = Arc::clone(&chain);
+                Arc::new(move || chain.height())
+            },
+            has_momentum: {
+                let chain = Arc::clone(&chain);
+                Arc::new(move |hash| chain.has(hash))
+            },
+            import: {
+                let chain = Arc::clone(&chain);
+                Arc::new(move |attribution, batch| import(&chain, attribution, batch))
+            },
+            quarantine: Arc::clone(&quarantine),
+            spill_dir,
+            min_peers,
+            drop_peer: {
+                let dropped = Arc::clone(&dropped);
+                Arc::new(move |id| dropped.lock().push(id.to_string()))
+            },
+            reject_peer: {
+                let (rejected, quarantine) = (Arc::clone(&rejected), Arc::clone(&quarantine));
+                Arc::new(move |id, _| {
+                    quarantine.add(id);
+                    rejected.lock().push(id.to_string());
+                })
+            },
+            fatal: {
+                let fatal = Arc::clone(&fatal);
+                Arc::new(move |msg, err| fatal.lock().push(format!("{msg}: {err}")))
+            },
+            now,
+        };
+        Self {
+            chain,
+            downloader: Downloader::new(config),
+            quarantine,
+            dropped,
+            rejected,
+            fatal,
+        }
+    }
+
+    fn add(&self, peer: &Arc<SimPeer>) {
+        let _ = peer.downloader.set(Arc::downgrade(&self.downloader));
+        self.downloader
+            .register_peer(Arc::clone(peer) as Arc<dyn SyncPeer>);
+    }
+
+    async fn sync(&self, origin: &Arc<SimPeer>) -> Result<(), ProtocolError> {
+        self.downloader
+            .synchronise_with(Arc::clone(origin) as Arc<dyn SyncPeer>)
+            .await
+    }
+
+    #[track_caller]
+    fn expect_untouched(&self, id: &str, what: &str) {
+        let blamed = |list: &Mutex<Vec<String>>| list.lock().iter().any(|p| p == id);
+        assert!(!blamed(&self.dropped), "{what}: {id} was dropped");
+        assert!(!blamed(&self.rejected), "{what}: {id} was rejected");
+        assert!(!self.quarantine.active(id), "{what}: {id} is quarantined");
+        assert!(
+            !self.downloader.unproductive(id),
+            "{what}: {id} is passed over"
+        );
+    }
+
+    #[track_caller]
+    fn expect_height(&self, want: &[Detailed]) {
+        assert_eq!(self.chain.height(), want.len() as u64, "local height");
+        assert_eq!(
+            self.chain.head(),
+            want[want.len() - 1].momentum.hash,
+            "local head"
+        );
+    }
+}
+
+/// Waits until `done`, in the time of the runtime.
+async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..2_000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{what} did not happen");
 }

@@ -20,7 +20,7 @@ use zenon_common::lru::LruMap;
 use zenon_common::math::U256;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Address, HashHeight};
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zdebug, zerror, zinfo};
 use zenon_nom::DetailedMomentum;
 use zenon_store::{
     FlatOverlay, FrontierView, MomentumCommitInput, Patch, PinnedStagedView, StagedBatchView,
@@ -406,7 +406,7 @@ impl ChainCache {
     }
 
     /// Verifies that `TableId::ChainCache[[0x00]]` is aligned with `NomState`'s durable frontier
-    /// (preserving the exact Go mismatch diagnostic) and synchronizes `last_plasma`'s frontier.
+    /// and synchronizes `last_plasma`'s frontier.
     pub fn verify_aligned(&self) -> Result<(), ChainError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ChainError::cache_stopped());
@@ -428,22 +428,15 @@ impl ChainCache {
             }
         };
 
-        if cache_frontier.height == nom_frontier.height {
-            if cache_frontier.hash != nom_frontier.hash {
-                return Err(ChainError::Other(
-                    "The cache's state is incorrect. You can fix the problem by removing the cache database manually.".into(),
-                ));
-            }
-            self.last_plasma
-                .lock()
-                .clear_and_sync(cache_frontier.height);
-            return Ok(());
+        if cache_frontier != nom_frontier {
+            return Err(ChainError::Other(format!(
+                "the chain cache is at {cache_frontier:?}, but the chain at {nom_frontier:?}"
+            )));
         }
-
-        Err(ChainError::Other(format!(
-            "The cache's state is incorrect: cache frontier {:?} diverges from nom frontier {:?}. You can fix the problem by removing the cache database manually.",
-            cache_frontier, nom_frontier
-        )))
+        self.last_plasma
+            .lock()
+            .clear_and_sync(cache_frontier.height);
+        Ok(())
     }
 
     /// Extracts and prunes the sorted `TableId::ChainCache` [`Patch`] for `detailed` + `nom_patch`
@@ -471,11 +464,10 @@ impl ChainCache {
             self.last_plasma.lock().prepare_base_height(base_height);
         }
 
-        if detailed.account_blocks.is_empty() {
-            let empty_reads = HashMap::new();
+        if detailed.account_blocks.is_empty() && nom_patch.is_empty() {
             self.last_plasma
                 .lock()
-                .commit_height(height, &empty_reads, &[]);
+                .commit_height(height, &HashMap::new(), &[]);
             return Ok(Patch::new());
         }
 
@@ -540,7 +532,7 @@ impl ChainCache {
         }
         for (detailed, momentum_proto, nom_patch) in items {
             let id = detailed.momentum.identifier();
-            zinfo!(
+            zdebug!(
                 target: targets::CHAIN,
                 submodule = "chain-cache",
                 identifier = ?id,
@@ -906,7 +898,7 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(MockClock::new(std::time::UNIX_EPOCH));
         let sink = Arc::new(SaveLogs::with_target(Arc::clone(&clock), targets::CHAIN));
         let logger = ChannelLogger::with_sink(
-            Level::INFO,
+            Level::DEBUG,
             Arc::clone(&clock),
             Arc::clone(&sink) as Arc<dyn LogSink>,
         );
@@ -916,8 +908,9 @@ mod tests {
         logger.flush();
         store.drain().unwrap();
 
-        let lines = sink.contents().lines().count();
-        assert_eq!(lines, 210, "expected 210 info log lines, got {lines}");
+        let logs = sink.contents();
+        assert_eq!(logs.matches("level=debug").count(), 210, "{logs}");
+        assert_eq!(logs.lines().count(), 210, "{logs}");
         assert_eq!(c.get_frontier_cache_store().unwrap().identifier(), id_210);
         c.verify_aligned().unwrap();
 
@@ -929,7 +922,7 @@ mod tests {
 
         store.stop().unwrap();
 
-        // Divergent cache frontier hash at equal height -> exact Go mismatch diagnostic!
+        // Divergent cache frontier hash at equal height.
         let dir2 = TestDir::new("verify_aligned_mismatch");
         let engine = Arc::new(MemEngine::new());
         let mut wb = WriteBatch::new();
@@ -967,9 +960,14 @@ mod tests {
         .unwrap();
         let bad_cc = new_chain_cache(bad_store.shared_frontier_view());
         let err = bad_cc.verify_aligned().unwrap_err();
+        let (cached, frontier) = (Hash::new(b"cache-h1-bad"), Hash::new(b"nom-h1"));
         assert_eq!(
             err.to_string(),
-            "The cache's state is incorrect. You can fix the problem by removing the cache database manually."
+            format!(
+                "the chain cache is at {:?}, but the chain at {:?}",
+                HashHeight::new(cached, 1),
+                HashHeight::new(frontier, 1)
+            )
         );
         bad_store.stop().unwrap();
     }
@@ -1109,6 +1107,72 @@ mod tests {
         assert_eq!(cp3_new.len(), 1);
 
         store.stop().unwrap();
+    }
+
+    /// All blocks of a momentum can have lost their heights when the cache is made again, and its
+    /// patch counts all the same (`backfillLocked` prunes nothing then, but extracts the patch).
+    #[test]
+    fn a_momentum_without_blocks_changes_the_cache_all_the_same() {
+        let dir = TestDir::new("no_blocks");
+        let mut store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).unwrap();
+        let c = new_chain_cache(store.shared_frontier_view());
+        let guard = InsertGuard::standalone("test");
+        let alice = Address([0x42; 20]);
+        // What a momentum that sets the chain plasma of Alice changes in the cache: the plasma, if
+        // it is another one.
+        let mut commit = |height: u64, plasma: u64| {
+            let id = mock_identifier(height);
+            let momentum = Momentum {
+                height,
+                hash: id.hash,
+                ..Default::default()
+            };
+            let input = |nom_patch: Patch, chain_cache_patch: Patch| MomentumCommitInput {
+                identifier: id,
+                momentum_proto: momentum.serialize().unwrap(),
+                nom_patch,
+                chain_cache_patch,
+                consensus_ops: Vec::new(),
+                meta_ops: Vec::new(),
+            };
+            let mut patch = Patch::new();
+            let plasma = U256::from_u64(plasma).to_be_bytes_32();
+            patch.put(&chain_plasma_nom_key(alice), &plasma);
+            let detailed = DetailedMomentum::new(momentum.clone(), Vec::new());
+
+            let staged = store.staged_view();
+            let view = StateView::Staged(&staged);
+            let changes = c.extract_momentum_patch(&detailed, &patch, view).unwrap();
+            if height > 1 {
+                let before = mock_identifier(height - 1);
+                let cold = CacheView::try_open(before, view).unwrap().unwrap();
+                let cold = cold.extract_momentum(&detailed, &patch).unwrap();
+                assert_eq!(cold.dump(), changes.dump());
+                let owned = CacheStore::try_open_pinned(before, store.pinned_staged_view());
+                let owned = owned.unwrap().unwrap();
+                let owned = owned.extract_momentum(&detailed, &patch).unwrap();
+                assert_eq!(owned.dump(), changes.dump());
+            }
+            store.stage_momentum(input(patch, changes.clone())).unwrap();
+            let changed: Vec<_> = changes.iter().collect();
+            match changed[..] {
+                [] => false,
+                [(_, value)] => {
+                    assert_eq!(value, Some(&plasma[..]));
+                    true
+                }
+                _ => panic!("{changed:?}"),
+            }
+        };
+        assert!(commit(1, 50));
+        assert!(!commit(2, 50));
+        assert!(commit(3, 90));
+        assert!(!commit(4, 90));
+        assert!(commit(5, 50));
+        c.rollback_to(&guard, &mut store, mock_identifier(4))
+            .unwrap();
+        let cached = c.get_frontier_cache_store().unwrap();
+        assert_eq!(cached.get_chain_plasma(alice).unwrap(), U256::from_u64(90));
     }
 
     #[test]

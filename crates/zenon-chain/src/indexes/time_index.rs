@@ -1,8 +1,9 @@
 //! O(log N) in-RAM paged momentum timestamp index (`TimestampIndex`, rank `L6`).
 //!
 //! Replaces `MomentumStore::get_momentum_before_time` disk `MomentumProto` binary searches
-//! (~15–24 DB reads) with a contiguous 1-based paged `u64` array (`65,536` timestamps/page,
-//! heap-allocated with zero stack spike) searched in RAM via `partition_point` (~40 ns).
+//! (~15–24 DB reads) with a contiguous 1-based paged array (`65,536` timestamps/page, each as the
+//! seconds since the first one of its page) searched in RAM via `partition_point` (~40 ns). It
+//! holds the whole chain, so what a momentum takes in it counts: four bytes.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use zenon_store::{FrontierView, PinnedStagedView};
 
 use crate::error::ChainError;
 
-/// Number of `u64` timestamps stored per heap-allocated page (`65,536 * 8B = 512 KiB`).
+/// Number of timestamps stored per heap-allocated page (`65,536 * 4B = 256 KiB`).
 pub const TIMESTAMP_PAGE_SIZE: usize = 65_536;
 
 /// Converts `t` to signed Unix nanoseconds (`< 0` for pre-1970 timestamps), matching Go's
@@ -30,16 +31,29 @@ pub fn system_time_to_unix_nanos(t: SystemTime) -> i128 {
     }
 }
 
-fn alloc_zero_page() -> Box<[u64; TIMESTAMP_PAGE_SIZE]> {
-    // Allocate directly on the heap via Vec to avoid placing a 512 KiB array on the thread stack.
-    vec![0u64; TIMESTAMP_PAGE_SIZE]
-        .into_boxed_slice()
-        .try_into()
-        .expect("TIMESTAMP_PAGE_SIZE matches allocated slice length")
+/// The timestamps of [`TIMESTAMP_PAGE_SIZE`] consecutive momentums.
+struct TimePage {
+    /// Timestamp of the first one.
+    first: u64,
+    /// Seconds from `first` to each of them.
+    since_first: Box<[u32; TIMESTAMP_PAGE_SIZE]>,
+}
+
+impl TimePage {
+    fn starting_at(first: u64) -> Self {
+        Self {
+            first,
+            // Directly on the heap via Vec to avoid placing a 256 KiB array on the thread stack.
+            since_first: vec![0; TIMESTAMP_PAGE_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("TIMESTAMP_PAGE_SIZE matches allocated slice length"),
+        }
+    }
 }
 
 struct TimePages {
-    pages: Vec<Box<[u64; TIMESTAMP_PAGE_SIZE]>>,
+    pages: Vec<TimePage>,
     /// Number of indexed momentums (`1..=len`; height `h` is at 0-based index `h - 1`).
     len: u64,
     /// Exact canonical `(hash, height)` of the indexed frontier (`HashHeight::ZERO` when empty).
@@ -58,7 +72,8 @@ impl TimePages {
     #[inline]
     fn get_idx(&self, idx: u64) -> u64 {
         let i = idx as usize;
-        self.pages[i / TIMESTAMP_PAGE_SIZE][i % TIMESTAMP_PAGE_SIZE]
+        let page = &self.pages[i / TIMESTAMP_PAGE_SIZE];
+        page.first + u64::from(page.since_first[i % TIMESTAMP_PAGE_SIZE])
     }
 
     fn push_next(&mut self, id: HashHeight, timestamp_unix: u64) -> Result<(), ChainError> {
@@ -69,12 +84,31 @@ impl TimePages {
                 id.height
             )));
         }
+        if self.len > 0 {
+            let prev = self.get_idx(self.len - 1);
+            if timestamp_unix < prev {
+                return Err(ChainError::Other(format!(
+                    "chain: momentum timestamp decreases below previous height: height {} ts={timestamp_unix} < prev ts={prev}",
+                    id.height
+                )));
+            }
+        }
         let idx = (id.height - 1) as usize;
         let page_idx = idx / TIMESTAMP_PAGE_SIZE;
         if page_idx == self.pages.len() {
-            self.pages.push(alloc_zero_page());
+            self.pages.push(TimePage::starting_at(timestamp_unix));
         }
-        self.pages[page_idx][idx % TIMESTAMP_PAGE_SIZE] = timestamp_unix;
+        let page = &mut self.pages[page_idx];
+        // The timestamps of a chain rise and end with the present, so this takes a page of 136
+        // years.
+        page.since_first[idx % TIMESTAMP_PAGE_SIZE] = u32::try_from(timestamp_unix - page.first)
+            .map_err(|_| {
+                ChainError::Other(format!(
+                    "TimestampIndex: height {} ts={timestamp_unix} is too far from ts={} of the \
+                     same page",
+                    id.height, page.first
+                ))
+            })?;
         self.len = id.height;
         self.frontier_id = id;
         Ok(())
@@ -368,6 +402,13 @@ mod tests {
             idx.push((i + 1) as u64, ts);
         }
         assert_eq!(idx.len(), 5);
+        // A decreasing timestamp would break the binary search, so it is refused unchanged
+        // (go-zenon-v1 `ErrTimestampNotMonotonic`).
+        assert_eq!(
+            idx.try_push(6, 119).unwrap_err().to_string(),
+            "chain: momentum timestamp decreases below previous height: height 6 ts=119 < prev ts=120"
+        );
+        assert_eq!(idx.len(), 5);
         assert_eq!(idx.timestamp_at(0), None);
         assert_eq!(idx.timestamp_at(1), Some(100));
         assert_eq!(idx.timestamp_at(5), Some(120));
@@ -429,6 +470,47 @@ mod tests {
         idx.truncate(10);
         assert_eq!(idx.len(), 10);
         assert_eq!(idx.inner.read().pages.len(), 1);
+    }
+
+    /// The index holds every momentum of the chain and nothing limits it, so a momentum takes four
+    /// bytes. Each page counts from its own start, which a rollback into the page before moves.
+    #[test]
+    fn a_momentum_takes_four_bytes() {
+        let page = TIMESTAMP_PAGE_SIZE as u64;
+        let idx = TimestampIndex::new();
+        let pages = || {
+            let inner = idx.inner.read();
+            let bytes = inner.pages.iter().map(|p| size_of_val(&*p.since_first));
+            (inner.pages.len(), bytes.sum::<usize>())
+        };
+        // The first page ends as far from its start as it can.
+        for h in 1..page {
+            idx.push(h, 1_000 + h);
+        }
+        let last = 1_001 + u64::from(u32::MAX);
+        let refused = idx.try_push(page, last + 1).unwrap_err().to_string();
+        assert!(refused.contains("too far"), "{refused}");
+        assert_eq!((idx.len(), pages().0), (page - 1, 1));
+        idx.push(page, last);
+        assert_eq!(pages(), (1, 4 * TIMESTAMP_PAGE_SIZE));
+
+        idx.push(page + 1, last + 7);
+        idx.push(page + 2, last + 19);
+        assert_eq!(pages(), (2, 8 * TIMESTAMP_PAGE_SIZE));
+        let at = |heights: [u64; 4]| heights.map(|h| idx.timestamp_at(h));
+        let around = [page - 1, page, page + 1, page + 2];
+        let want = [1_000 + page - 1, last, last + 7, last + 19];
+        assert_eq!(at(around), want.map(Some));
+        assert_eq!(idx.height_before_time(unix_time(last + 7, 0)), Some(page));
+        assert_eq!(
+            idx.height_before_time(unix_time(last + 8, 0)),
+            Some(page + 1)
+        );
+
+        idx.truncate(page);
+        idx.push(page + 1, last + 100);
+        assert_eq!(idx.timestamp_at(page + 1), Some(last + 100));
+        assert_eq!(idx.timestamp_at(page), Some(last));
     }
 
     #[test]

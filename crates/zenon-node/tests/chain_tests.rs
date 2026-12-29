@@ -19,6 +19,7 @@ use zenon_abi::definition::{
 };
 use zenon_chain::cache::get_rollback_cache_size;
 use zenon_chain::{Chain, ChainError, SPORK_ADDRESS_METADATA_KEY};
+use zenon_common::encoding::hex::encode_hex;
 use zenon_common::errors::{expect_amount, expect_string, expect_u64, fail_if_err};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::math::{WireInt, I512, U256};
@@ -148,7 +149,8 @@ fn test_account_pool_get_all_uncommitted_account_blocks() {
 
     assert_eq!(z.chain().get_all_uncommitted_account_blocks().len(), 4);
 
-    z.insert_new_momentum(); // cements 4 sends; generates contract receive + descendant
+    z.insert_new_momentum(); // cements 4 sends
+    z.insert_receives(); // generates contract receive + descendant
     assert_eq!(z.chain().get_all_uncommitted_account_blocks().len(), 2);
 
     z.insert_new_momentum();
@@ -220,10 +222,7 @@ fn test_account_pool_priority() {
         &inserted_high.hash.to_string(),
     );
 
-    z.insert_send_block_rejected(
-        low_priority_block,
-        &ChainError::PlasmaRatioIsWorse.to_string(),
-    );
+    z.insert_send_block_rejected(low_priority_block, &ChainError::BlockPriceWorse.to_string());
 
     let uncommitted = z.chain().get_all_uncommitted_account_blocks();
     assert_eq!(uncommitted.len(), 1);
@@ -359,6 +358,7 @@ fn test_account_pool_cached_descendant_blocks_are_defensive_copies() {
         ..AccountBlock::default()
     });
     z.insert_new_momentum();
+    z.insert_receives();
 
     let by_addr = z
         .chain()
@@ -1309,9 +1309,13 @@ fn test_chain_init_rejects_corrupt_spork_address_record() {
 
     let err = start_chain(chain_dir.path(), &g::EMBEDDED_GENESIS)
         .expect_err("corrupt spork-address record must be rejected");
-    assert!(
-        err.to_string().contains("corrupt"),
-        "expected corrupt record error, got: {err}"
+    let want = g::EMBEDDED_GENESIS.spork_address.expect("spork address");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "genesis: spork address mismatch: stored=010203 want={}",
+            encode_hex(want.bytes())
+        )
     );
 }
 
@@ -1338,8 +1342,8 @@ fn test_chain_init_binds_existing_database_on_first_start() {
     );
 }
 
-/// State backend whose commits after the first `ok_commits` fail (the genesis momentum
-/// commits; the spork-address metadata write does not).
+/// State backend whose commits after the first `ok_commits` fail (the plasma profile of the
+/// mock network commits; the spork-address metadata write does not).
 struct FailingMetadataBackend {
     inner: MemEngine,
     ok_commits: usize,

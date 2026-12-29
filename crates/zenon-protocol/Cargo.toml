@@ -20,5 +20,6 @@ zenon-vm.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+zenon-chain = { workspace = true, features = ["test-hooks"] }
 zenon-genesis.workspace = true
 zenon-testkit.workspace = true

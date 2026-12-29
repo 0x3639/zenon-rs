@@ -36,13 +36,14 @@ use zenon_consensus::{Consensus, ConsensusImpl, ProducerEvent};
 use zenon_genesis::mock as g;
 use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_nom::{
-    AccountBlock, AccountBlockTransaction, DetailedMomentum, MomentumTransaction,
-    BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
+    AccountBlock, AccountBlockTransaction, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pillar::{
     new_pillar_with_supervisor, ExecutionReceipt, Manager as PillarManager, ReceiptListener,
 };
-use zenon_protocol::{Broadcaster, ProtocolManager, SyncInfo, SyncState};
+use zenon_protocol::{
+    Broadcaster, BuildMomentum, InsertAccountBlock, ProtocolManager, SyncInfo, SyncState,
+};
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::Verifier;
 use zenon_vm::{new_supervisor_with_params, SignFunc, Supervisor, VmError, VmExecError, VmResult};
@@ -56,6 +57,9 @@ use crate::zenon::mock::interfaces::MockZenon;
 /// Sentinel telling `insert_send_block` / `insert_receive_block` to skip VM-changes diffing
 /// (`mock.SkipVmChanges`).
 pub const SKIP_VM_CHANGES: &str = "PASS-VM-CHANGES";
+
+/// How long the turn of a pillar lasts.
+const SLOT: Duration = Duration::from_secs(10);
 
 /// Expected VM-changes string for a block touching neither storage nor any balance
 /// (`mock.NoVmChanges`).
@@ -88,6 +92,8 @@ pub fn debug_patch(patch: &Patch) -> String {
 pub struct ChainFrontierClock {
     chain: RwLock<Option<Weak<Chain>>>,
     last_time: Mutex<SystemTime>,
+    /// How late it is without a momentum ([`Self::advance_to`]).
+    passed: Mutex<SystemTime>,
 }
 
 impl ChainFrontierClock {
@@ -96,12 +102,19 @@ impl ChainFrontierClock {
         Self {
             chain: RwLock::new(None),
             last_time: Mutex::new(unix_secs_to_system_time(initial_unix)),
+            passed: Mutex::new(unix_secs_to_system_time(initial_unix)),
         }
     }
 
     /// Binds this clock to `chain` via a weak reference (breaking any `Arc` cycle).
     pub fn set_chain(&self, chain: Weak<Chain>) {
         *self.chain.write() = Some(chain);
+    }
+
+    /// Lets time pass without a momentum: from now on it is `time` or later.
+    pub fn advance_to(&self, time: SystemTime) {
+        let mut passed = self.passed.lock();
+        *passed = time.max(*passed);
     }
 }
 
@@ -111,7 +124,7 @@ impl Clock for ChainFrontierClock {
         if let Some(chain) = maybe_chain {
             if let Some(store) = chain.get_frontier_momentum_store() {
                 if let Ok(Some(momentum)) = store.get_frontier_momentum() {
-                    let t = momentum.timestamp_time();
+                    let t = momentum.timestamp_time().max(*self.passed.lock());
                     *self.last_time.lock() = t;
                     return t;
                 }
@@ -232,6 +245,7 @@ pub struct MockZenonImpl {
     self_weak: Weak<Self>,
     /// Leaf lock for test-only fault injection (`hold_inserts_for`).
     pub(crate) fail_insert_for: Mutex<Option<Address>>,
+    pub(crate) peer_inserts_first_for: Mutex<Option<Address>>,
     stopped: Mutex<bool>,
 }
 
@@ -295,7 +309,7 @@ impl MockZenonImpl {
         clock.set_chain(Arc::downgrade(&chain));
 
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let consensus_dyn: Arc<dyn Consensus> = Arc::clone(&consensus) as Arc<dyn Consensus>;
         let supervisor = Arc::new(new_supervisor_with_params(
             Some(Arc::clone(&chain)),
@@ -322,6 +336,7 @@ impl MockZenonImpl {
             events: Mutex::new(Vec::new()),
             self_weak: weak.clone(),
             fail_insert_for: Mutex::new(None),
+            peer_inserts_first_for: Mutex::new(None),
             stopped: Mutex::new(false),
         });
 
@@ -352,9 +367,69 @@ impl MockZenonImpl {
         mock
     }
 
+    fn insert_into_pool(&self, transaction: AccountBlockTransaction) -> Result<(), ChainError> {
+        let insert = self.chain.acquire_insert("mock-zenon insert into the pool");
+        self.chain
+            .add_account_block_transaction(&insert, transaction)
+    }
+
     /// Attaches a per-instance [`SubscribeHook`] to this mock node.
     pub fn set_subscribe_server(&self, server: Arc<dyn SubscribeHook>) {
         *self.subscribe.write() = Some(server);
+    }
+
+    /// Has the pillar of the next slot run it 4 s late, which leaves no time for the momentum. The
+    /// contracts' receives and updates of the slot stay pending.
+    pub fn insert_receives(&self) {
+        let frontier = self.frontier_time();
+        self.run_slot(1, frontier - Duration::from_secs(4));
+        assert_eq!(self.frontier_time(), frontier, "the slot made a momentum");
+    }
+
+    /// Has the scheduled pillar make a momentum after `missed` slots without one.
+    pub fn insert_momentum_after(&self, missed: u32) {
+        let last_missed = self.frontier_time() + SLOT * missed;
+        if missed > 0 {
+            self.clock.advance_to(last_missed);
+        }
+        let slot = last_missed + SLOT;
+        self.run_slot(missed + 1, slot);
+        assert_eq!(self.frontier_time(), slot, "the slot made no momentum");
+    }
+
+    /// The time of the last momentum, which is also that of the mock's clock.
+    fn frontier_time(&self) -> SystemTime {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .expect("frontier momentum store missing");
+        let frontier =
+            fail_if_err(store.get_frontier_momentum()).expect("frontier momentum missing");
+        frontier.timestamp_time()
+    }
+
+    /// Has the pillar whose turn it is `slots` after the last momentum run a slot that starts at
+    /// `start_time`.
+    fn run_slot(&self, slots: u32, start_time: SystemTime) {
+        let next = self.frontier_time() + SLOT * slots;
+        let expected = fail_if_err(self.consensus.get_momentum_producer(next));
+
+        let pillars = self.pillars.read().clone();
+        for p in pillars {
+            if p.get_coin_base() == Some(expected) {
+                let event = ProducerEvent {
+                    start_time,
+                    end_time: next + SLOT,
+                    producer: expected,
+                    name: String::new(),
+                };
+                self.run_on_mock_runtime(async move {
+                    if let Some(task) = p.process(event).await {
+                        task.wait().await;
+                    }
+                });
+            }
+        }
     }
 
     /// Returns the mock's frontier-derived [`ChainFrontierClock`].
@@ -486,15 +561,14 @@ impl Broadcaster for MockZenonImpl {
         true
     }
 
-    fn create_momentum(
-        &self,
-        momentum_transaction: MomentumTransaction,
-        detailed: DetailedMomentum,
-    ) {
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
         self.with_logs(|| {
             // v2 order (as the protocol broadcaster): insert the momentum, then advance the
             // coalesced chain cache, which must align with the new frontier.
             let insert = self.chain.acquire_insert("mock-zenon create-momentum");
+            let Some((momentum_transaction, detailed)) = build(&insert) else {
+                return;
+            };
             let momentum = momentum_transaction.momentum.clone();
             let changes_for_cache = momentum_transaction.changes.clone();
             if let Err(err) = self
@@ -528,10 +602,11 @@ impl Broadcaster for MockZenonImpl {
 
     fn create_account_block(
         &self,
-        account_block_transaction: AccountBlockTransaction,
+        transaction: AccountBlockTransaction,
+        insert: &InsertAccountBlock<'_>,
     ) -> Result<(), ChainError> {
         self.with_logs(|| {
-            let block = &account_block_transaction.block;
+            let block = &transaction.block;
             let header = block.header();
             let (block_type, to_address) = (block.block_type, block.to_address);
             let data = block.data.clone();
@@ -549,11 +624,14 @@ impl Broadcaster for MockZenonImpl {
                 }
             }
 
-            let insert = self.chain.acquire_insert("mock-zenon create-account-block");
-            let res = self
-                .chain
-                .add_account_block_transaction(&insert, account_block_transaction);
-            insert.unlock();
+            let mut peer_first_for = self.peer_inserts_first_for.lock();
+            let peer_first = peer_first_for.take_if(|address| *address == header.address);
+            drop(peer_first_for);
+            if peer_first.is_some() {
+                self.insert_into_pool(transaction.clone())
+                    .expect("peer's copy");
+            }
+            let res = insert(transaction);
 
             match &res {
                 Ok(()) => {
@@ -607,15 +685,12 @@ impl Zenon for MockZenonImpl {
         self.chain.start()?;
         self.consensus.start()?;
         let sub = self.subscribe.read().clone();
-        let pillars = self.pillars.read().clone();
-        // Start the subscribe server and pillars on the mock's dedicated runtime so their
-        // background tasks capture the mock runtime handle even from synchronous tests.
+        // Start the subscribe server on the mock's dedicated runtime so its background tasks
+        // capture the mock runtime handle even from synchronous tests. The pillars are not started:
+        // the mock runs their slots.
         self.run_on_mock_runtime(async move {
             if let Some(sub) = sub {
                 sub.start()?;
-            }
-            for p in &pillars {
-                p.start()?;
             }
             Ok::<(), ZenonError>(())
         })
@@ -687,22 +762,19 @@ impl Broadcaster for WeakMockBroadcaster {
         self.0.upgrade().is_some_and(|m| m.ready_to_produce())
     }
 
-    fn create_momentum(
-        &self,
-        momentum_transaction: MomentumTransaction,
-        detailed: DetailedMomentum,
-    ) {
+    fn create_momentum(&self, build: &BuildMomentum<'_>) {
         if let Some(m) = self.0.upgrade() {
-            m.create_momentum(momentum_transaction, detailed);
+            m.create_momentum(build);
         }
     }
 
     fn create_account_block(
         &self,
-        account_block_transaction: AccountBlockTransaction,
+        transaction: AccountBlockTransaction,
+        insert: &InsertAccountBlock<'_>,
     ) -> Result<(), ChainError> {
         if let Some(m) = self.0.upgrade() {
-            m.create_account_block(account_block_transaction)
+            m.create_account_block(transaction, insert)
         } else {
             Ok(())
         }
@@ -718,31 +790,7 @@ impl MockZenon for MockZenonImpl {
     }
 
     fn insert_new_momentum(&self) {
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .expect("frontier momentum store missing");
-        let previous =
-            fail_if_err(store.get_frontier_momentum()).expect("frontier momentum missing");
-        let t = previous.timestamp_time() + Duration::from_secs(10);
-        let expected = fail_if_err(self.consensus.get_momentum_producer(t));
-
-        let pillars = self.pillars.read().clone();
-        for p in pillars {
-            if p.get_coin_base() == Some(expected) {
-                let event = ProducerEvent {
-                    start_time: t,
-                    end_time: t + Duration::from_secs(10),
-                    producer: expected,
-                    name: String::new(),
-                };
-                self.run_on_mock_runtime(async move {
-                    if let Some(task) = p.process(event).await {
-                        task.wait().await;
-                    }
-                });
-            }
-        }
+        self.insert_momentum_after(0);
     }
 
     fn insert_momentums_to(&self, target_height: u64) {
@@ -811,7 +859,7 @@ impl MockZenon for MockZenonImpl {
                     expect_string(&got, expected_vm_changes);
                 }
                 let block = tx.block.clone();
-                fail_if_err(self.create_account_block(tx));
+                fail_if_err(self.create_account_block(tx, &|tx| self.insert_into_pool(tx)));
                 Some(block)
             }
             (Ok(tx), Some(exp)) => {
@@ -838,7 +886,7 @@ impl MockZenon for MockZenonImpl {
                 .generate_from_template(&mut template, Some(as_sign_func(&sign)))
         }));
         let header = tx.block.header();
-        match self.create_account_block(tx) {
+        match self.create_account_block(tx, &|tx| self.insert_into_pool(tx)) {
             Ok(()) => {
                 panic!(
                     "expected block {header:?} to be rejected with '{expected_error}' but it succeeded"
@@ -901,7 +949,7 @@ impl MockZenon for MockZenonImpl {
                     expect_string(&got, expected_vm_changes);
                 }
                 let block = tx.block.clone();
-                fail_if_err(self.create_account_block(tx));
+                fail_if_err(self.create_account_block(tx, &|tx| self.insert_into_pool(tx)));
                 Some(block)
             }
             (Ok(tx), Some(exp)) => {
@@ -986,8 +1034,8 @@ mod tests {
     use zenon_abi::definition::{
         get_ptlc_info, get_ptlc_unlock_message, DefinitionError, ABI_COMMON, ABI_PILLARS,
         ABI_PLASMA, ABI_PTLC, ABI_SPORK, COLLECT_REWARD_METHOD_NAME, CREATE_PTLC_METHOD_NAME,
-        FUSE_METHOD_NAME, POINT_TYPE_ED25519, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
-        UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME,
+        DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, POINT_TYPE_ED25519, SPORK_ACTIVATE_METHOD_NAME,
+        SPORK_CREATE_METHOD_NAME, UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME,
     };
     use zenon_chain::Genesis as _;
     use zenon_common::errors::expect_bytes;
@@ -1192,8 +1240,7 @@ mod tests {
     /// The Go test compares the pillar log; pillar workers log from their own blocking threads,
     /// so the same observations are asserted on the mock's typed broadcaster journal: who
     /// produced every momentum, when the embedded-contract `Update()` sends and their
-    /// auto-receives were inserted, and that the Accelerator update keeps failing with
-    /// "method not found in the abi" (so no Accelerator update is ever inserted).
+    /// auto-receives were inserted, and that there is no Accelerator update before its spork.
     #[test]
     fn test_state_producer() {
         let params = ProtocolParams::alphanet().with_update_min_num_momentums(5);
@@ -1210,16 +1257,17 @@ mod tests {
         let producers: Vec<Address> = (2..=10).map(|h| producer_of(&events, h)).collect();
         assert_eq!(producers, vec![a, b, a, a, c, a, a, a, b]);
 
-        // "producing block to update embedded-contract": after momentum 5, its producer sends
-        // `Update()` to Pillar, Stake, Sentinel and Liquidity; the Accelerator update fails.
+        // "producing block to update embedded-contract": the first slot after momentum 5 sends
+        // `Update()` to Pillar, Stake, Sentinel and Liquidity before it makes momentum 6; the
+        // Accelerator has none before its spork.
         let updates = update_sends(&events);
         assert_eq!(
             updates,
             vec![
-                (a, PILLAR_CONTRACT),
-                (a, STAKE_CONTRACT),
-                (a, SENTINEL_CONTRACT),
-                (a, LIQUIDITY_CONTRACT),
+                (c, PILLAR_CONTRACT),
+                (c, STAKE_CONTRACT),
+                (c, SENTINEL_CONTRACT),
+                (c, LIQUIDITY_CONTRACT),
             ]
         );
         let (m5, m6, m7) = (
@@ -1233,8 +1281,8 @@ mod tests {
             .expect("update send");
         assert!(m5 < first_update && first_update < m6);
 
-        // "generated embedded-block" / "created autoreceive-block": the next round (after
-        // momentum 6) auto-receives every update, in contract order.
+        // "generated embedded-block" / "created autoreceive-block": the next slot auto-receives
+        // every update, in contract order, before it makes momentum 7.
         assert_eq!(
             contract_receives(&events),
             vec![
@@ -1253,8 +1301,8 @@ mod tests {
             .iter()
             .any(|e| matches!(e, MockEvent::AccountBlockRejected { .. })));
 
-        // "failed to update contracts" reason="method not found in the abi": the Accelerator
-        // contract has no `Update()` method, so its update block can never be generated.
+        // Before its spork the Accelerator contract has no `Update()` method, so such a block can't
+        // be generated.
         z.insert_send_block(
             AccountBlock {
                 address: g::USER1.address,
@@ -1286,7 +1334,7 @@ mod tests {
     fn test_producer_continues_after_failed_contract_insert() {
         let params = ProtocolParams::alphanet().with_update_min_num_momentums(5);
         let z = new_mock_zenon_with_params(params);
-        z.insert_momentums_to(5); // warm-up: reaches the round that autoreceives
+        z.insert_momentums_to(6); // warm-up: the next slot receives the updates of this one
 
         z.hold_inserts_for(Some(PILLAR_CONTRACT));
         z.clear_events();
@@ -1294,7 +1342,7 @@ mod tests {
         z.insert_new_momentum();
         let events = z.events();
 
-        assert_eq!(momentum_heights(&events), vec![6]);
+        assert_eq!(momentum_heights(&events), vec![7]);
         // "unable to insert autoreceive block for contract" for the Pillar contract, while the
         // other contracts (sentinel, stake, liquidity) STILL succeed in the same round; the
         // Pillar contract is retried once more on the next pass of the round.
@@ -1315,11 +1363,70 @@ mod tests {
             }
         }
         // "producing block to update embedded-contract" for the Pillar contract (whose update
-        // was never received) after the failed inserts; the Accelerator update still fails.
-        let producer = producer_of(&events, 6);
+        // was never received) after the failed inserts.
+        let producer = producer_of(&events, 7);
         assert_eq!(update_sends(&events), vec![(producer, PILLAR_CONTRACT)]);
 
         z.stop_panic();
+    }
+
+    /// A peer's copy of a contract receive that comes first counts as nothing to receive, so the
+    /// contract is tried again only if another one received something in between. This is what
+    /// `AutoReceiver.GenerateRoundRobin` (go-zenon-v1 `internal/pillar/updater.go`) does.
+    #[test]
+    fn test_producer_after_a_peer_inserted_the_same_receive() {
+        let amount = WireInt::from_u64(10 * 100_000_000);
+        for other_contract_has_work in [false, true] {
+            let z = new_mock_zenon();
+            z.insert_new_momentum();
+            for _ in 0..3 {
+                z.insert_send_block(
+                    AccountBlock {
+                        address: g::USER1.address,
+                        to_address: PLASMA_CONTRACT,
+                        token_standard: QSR_TOKEN_STANDARD,
+                        amount: amount.clone(),
+                        data: ABI_PLASMA
+                            .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                            .unwrap(),
+                        ..AccountBlock::default()
+                    },
+                    None,
+                    SKIP_VM_CHANGES,
+                );
+            }
+            if other_contract_has_work {
+                z.insert_send_block(
+                    AccountBlock {
+                        address: g::USER1.address,
+                        to_address: PILLAR_CONTRACT,
+                        token_standard: QSR_TOKEN_STANDARD,
+                        amount: amount.clone(),
+                        data: ABI_COMMON
+                            .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
+                            .unwrap(),
+                        ..AccountBlock::default()
+                    },
+                    None,
+                    SKIP_VM_CHANGES,
+                );
+            }
+            z.insert_new_momentum();
+            z.clear_events();
+            z.peer_inserts_first(PLASMA_CONTRACT);
+            z.insert_new_momentum();
+
+            let mut expected = vec![(PLASMA_CONTRACT, false)];
+            if other_contract_has_work {
+                expected.extend([
+                    (PILLAR_CONTRACT, true),
+                    (PLASMA_CONTRACT, true),
+                    (PLASMA_CONTRACT, true),
+                ]);
+            }
+            assert_eq!(contract_receives(&z.events()), expected);
+            z.stop_panic();
+        }
     }
 
     /// Port of Go `TestStopRestoresGlobalState` (`zenon/mock/zenon_test.go:141-162`):
@@ -1613,10 +1720,13 @@ mod tests {
         };
         let err = z
             .broadcaster()
-            .create_account_block(AccountBlockTransaction {
-                block: dummy,
-                changes: None,
-            })
+            .create_account_block(
+                AccountBlockTransaction {
+                    block: dummy,
+                    changes: None,
+                },
+                &|_| panic!("held back"),
+            )
             .expect_err("broadcaster() must honor hold_inserts_for");
         assert!(err.to_string().contains("injected insert failure"));
         assert!(matches!(
@@ -1633,179 +1743,5 @@ mod tests {
             !store_path.exists(),
             "Drop must clean up the MockZenonImpl store directory when strong_count reaches 0"
         );
-    }
-
-    // `SporkActivationListener` (wired by `ZenonImpl::set_libp2p_switcher`) stays silent while
-    // the Libp2pSpork is only created, and wakes the P2P switcher through
-    // `SwitcherServer::notify_activation` once the spork is active on the chain.
-    #[test]
-    fn spork_activation_listener_notifies_switcher_once_active() {
-        use crate::zenon::zenon::SporkActivationListener;
-        use zenon_chain::MomentumEventListener;
-        use zenon_p2p::switcher::{SwitcherConfig, SwitcherServer};
-
-        let create_spork = || AccountBlock {
-            address: g::SPORK.address,
-            to_address: SPORK_CONTRACT,
-            data: ABI_SPORK
-                .pack_method(
-                    SPORK_CREATE_METHOD_NAME,
-                    &[
-                        AbiValue::String("spork-libp2p".into()),
-                        AbiValue::String("activate spork for libp2p".into()),
-                    ],
-                )
-                .expect("pack CreateSpork"),
-            ..AccountBlock::default()
-        };
-        let spork_hash = {
-            let probe = new_mock_zenon();
-            let create = probe
-                .insert_send_block(create_spork(), None, SKIP_VM_CHANGES)
-                .expect("create spork block");
-            let h = create.hash;
-            probe.stop_panic();
-            h
-        };
-        let params = ProtocolParams::alphanet().with_spork_override(SporkKind::Libp2p, spork_hash);
-        let z = new_mock_zenon_with_params(params.clone());
-
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let switcher = SwitcherServer::new(SwitcherConfig {
-            activation_notify: Some(Arc::clone(&notify)),
-            ..SwitcherConfig::default()
-        });
-        let listener = SporkActivationListener::new(&z.chain(), params.spork_ids.libp2p, &switcher);
-        z.chain()
-            .register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("runtime");
-        let mut notified = std::pin::pin!(notify.notified());
-        notified.as_mut().enable();
-
-        let create = z
-            .insert_send_block(create_spork(), None, SKIP_VM_CHANGES)
-            .expect("create spork");
-        assert_eq!(create.hash, spork_hash);
-        z.insert_new_momentum();
-        assert!(
-            !listener.fired(),
-            "a created but inactive spork must not wake the switcher"
-        );
-        z.insert_send_block(
-            AccountBlock {
-                address: g::SPORK.address,
-                to_address: SPORK_CONTRACT,
-                data: ABI_SPORK
-                    .pack_method(SPORK_ACTIVATE_METHOD_NAME, &[AbiValue::Hash(create.hash)])
-                    .expect("pack ActivateSpork"),
-                ..AccountBlock::default()
-            },
-            None,
-            SKIP_VM_CHANGES,
-        );
-        z.insert_new_momentum();
-        z.insert_momentums_to(20);
-        assert!(
-            z.chain().is_spork_active(&params.spork_ids.libp2p),
-            "test setup: the spork is active"
-        );
-        assert!(listener.fired(), "the active spork fires the listener");
-        let woke = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), notified)
-                .await
-                .is_ok()
-        });
-        assert!(woke, "the switcher's activation watcher was notified");
-
-        z.stop_panic();
-    }
-
-    // `Zenon::start` attaches the spork listener with `attach_spork_listener`, which checks the
-    // stored frontier once: a Libp2pSpork that is ALREADY active when the node starts wakes the
-    // P2P switcher immediately, without waiting for another momentum.
-    #[test]
-    fn spork_listener_attached_at_start_fires_for_an_already_active_spork() {
-        use crate::zenon::zenon::{attach_spork_listener, SporkActivationListener};
-        use zenon_p2p::switcher::{SwitcherConfig, SwitcherServer};
-
-        let create_spork = || AccountBlock {
-            address: g::SPORK.address,
-            to_address: SPORK_CONTRACT,
-            data: ABI_SPORK
-                .pack_method(
-                    SPORK_CREATE_METHOD_NAME,
-                    &[
-                        AbiValue::String("spork-libp2p".into()),
-                        AbiValue::String("activate spork for libp2p".into()),
-                    ],
-                )
-                .expect("pack CreateSpork"),
-            ..AccountBlock::default()
-        };
-        let spork_hash = {
-            let probe = new_mock_zenon();
-            let create = probe
-                .insert_send_block(create_spork(), None, SKIP_VM_CHANGES)
-                .expect("create spork block");
-            let h = create.hash;
-            probe.stop_panic();
-            h
-        };
-        let params = ProtocolParams::alphanet().with_spork_override(SporkKind::Libp2p, spork_hash);
-        let z = new_mock_zenon_with_params(params.clone());
-        let create = z
-            .insert_send_block(create_spork(), None, SKIP_VM_CHANGES)
-            .expect("create spork");
-        assert_eq!(create.hash, spork_hash);
-        z.insert_new_momentum();
-        z.insert_send_block(
-            AccountBlock {
-                address: g::SPORK.address,
-                to_address: SPORK_CONTRACT,
-                data: ABI_SPORK
-                    .pack_method(SPORK_ACTIVATE_METHOD_NAME, &[AbiValue::Hash(create.hash)])
-                    .expect("pack ActivateSpork"),
-                ..AccountBlock::default()
-            },
-            None,
-            SKIP_VM_CHANGES,
-        );
-        z.insert_new_momentum();
-        z.insert_momentums_to(20);
-        assert!(
-            z.chain().is_spork_active(&params.spork_ids.libp2p),
-            "test setup: the spork is active before the listener exists"
-        );
-
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let switcher = SwitcherServer::new(SwitcherConfig {
-            activation_notify: Some(Arc::clone(&notify)),
-            ..SwitcherConfig::default()
-        });
-        let listener = SporkActivationListener::new(&z.chain(), params.spork_ids.libp2p, &switcher);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("runtime");
-        let mut notified = std::pin::pin!(notify.notified());
-        notified.as_mut().enable();
-
-        assert!(!listener.fired());
-        attach_spork_listener(&z.chain(), &listener);
-        assert!(
-            listener.fired(),
-            "start must check the stored frontier, not only later momentums"
-        );
-        let woke = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), notified)
-                .await
-                .is_ok()
-        });
-        assert!(woke, "the switcher was notified at start");
-
-        z.stop_panic();
     }
 }

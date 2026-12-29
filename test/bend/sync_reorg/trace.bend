@@ -12,15 +12,35 @@ import ./sync_reorg.bend as M
 #   QAbPreverify{hash_zero, hash_ok, sig_empty, pk_empty, sig_valid, diff_ge_2_63, pow_ok, abi_trailing, abi_noncanon, dp_active}
 #     -> "abpre ser <res> par <res>"
 #   QStage4b{batch}
-#     -> "s4b ser <c>:<idx>:<f>:<fi>:<disp> par <c>:<idx>:<f>:<fi>:<disp>"
+#     -> "s4b ser <out> par <out>", each <c>:<idx>:<f>:<fi>:<disp> pois <bool> quar <bool>
 #   QGuard{fail, mom_hash, peer, now, ttl, probe_t}
 #     -> "guard pois <bool> quar <bool> rej_now <bool> quar_now <bool> rej_probe <bool> quar_probe <bool>"
 #   QReorg{target_exists, target_hash_eq, frontier_h, target_h, tail_h, committed}
 #     -> "reorg chk <misplaced|inconclusive|ok:<d>> fail <kept:<h>|restored:<h>>"
 #   QDefer{base_h, prefix_len, peer, until}
 #     -> "defer nf <nf> blk <bool> pois <bool> quar <bool> peer <p> at <u> from <fh>"
-#   QBudget{tokens, elapsed, rate, cap, is_miss}
-#     -> "budget refilled <r> cost <c> out <imm:<rem>|paced:<debt>|refused:<rem>>"
+#   QBudget{rate, burst, max_debt, second, steps}, from a full bucket
+#     -> "budget" and for each step the signed balance after it:
+#        BudgetAdmit{idle, cost, late} -> " served:<waited>:<balance>" | " refused:<balance>"
+#        BudgetMisses{idle, misses}    -> " settled:<balance>" | " exceeded:<balance>"
+#   QReceive{how, fail, mom_hash, peer, now, ttl}
+#     -> "recv rej <bool> quar <bool>"
+#   QHead{held, locals, steps}, from a peer that holds `held` and passed on nothing
+#     -> "head" and for each step a space and a letter for each local height:
+#        "b" behind the peer, "s" not behind but a session has a goal, "-" neither
+
+# `idle` ticks after the step before.
+type BudgetStep is Data:
+  # A request that asks for `cost`. Its wait, if any, ends `late` ticks after its time.
+  BudgetAdmit{idle: Nat, cost: Nat, late: Nat}
+  # `misses` hashes of an admitted request turned out to be unknown.
+  BudgetMisses{idle: Nat, misses: Nat}
+
+type HeadStep is Data:
+  # The peer passes on a momentum at height 1+parent.
+  HeadRelay{parent: Nat}
+  # A momentum of this height that the peer passed on was not imported.
+  HeadLeftOut{height: Nat}
 
 type Query is Data:
   QMomPreverify{hash_ok: Bool, sig_empty: Bool, pk_empty: Bool, sig_valid: Bool}
@@ -47,7 +67,9 @@ type Query is Data:
     committed: Nat
   }
   QDefer{base_h: Nat, prefix_len: Nat, peer: Nat, until: Nat}
-  QBudget{tokens: Nat, elapsed: Nat, rate: Nat, cap: Nat, is_miss: Bool}
+  QBudget{rate: Nat, burst: Nat, max_debt: Nat, second: Nat, steps: +List<BudgetStep>}
+  QReceive{how: M.Arrival, fail: M.FailureKind, mom_hash: Nat, peer: Nat, now: Nat, ttl: Nat}
+  QHead{held: Nat, locals: +List<Nat>, steps: +List<HeadStep>}
 
 def Trace.mom_res(+r: M.MomStaticRes) -> String:
   match r:
@@ -87,6 +109,8 @@ def Trace.disp(+d: M.Disposition) -> String:
       "ok"
     case M.DispPoisoning{}:
       "poison"
+    case M.DispQuarantineOnly{}:
+      "quarantine"
     case M.DispUncommittedBody{}:
       "uncommitted"
     case M.DispNoPenalty{}:
@@ -98,6 +122,8 @@ def Trace.outcome(+o: M.BatchOutcome) -> String:
   match o:
     case M.BatchOutcome{c, idx_len, f, fi, d}:
       Nat.show(c) ++ ":" ++ Nat.show(idx_len) ++ ":" ++ Bool.show(f) ++ ":" ++ Nat.show(fi) ++ ":" ++ Trace.disp(d)
+        ++ " pois " ++ Bool.show(M.Disposition.poisons(d))
+        ++ " quar " ++ Bool.show(M.Disposition.quarantines(d))
 
 def Trace.guard_go(
   +f: M.FailureKind,
@@ -143,14 +169,96 @@ def Trace.defer(+o: M.DeferOut) -> String:
         ++ " at " ++ Nat.show(ra)
         ++ " from " ++ Nat.show(fh)
 
-def Trace.reserve(+o: M.ReserveOut) -> String:
+def Trace.signed(+below_zero: Bool, +credit: Nat, +debt: Nat) -> String:
+  match below_zero:
+    case True{}:
+      "-" ++ Nat.show(Nat.sub(debt, credit))
+    case False{}:
+      Nat.show(Nat.sub(credit, debt))
+
+def Trace.balance(+b: M.Bucket) -> String:
+  match b:
+    case M.Bucket{credit, debt, _}:
+      Trace.signed(Nat.is_lt(credit, debt), credit, debt)
+
+type BudgetStepOut is Data:
+  BudgetStepOut{line: String, after: M.Bucket}
+
+def Trace.admission(+o: M.Admission) -> BudgetStepOut:
   match o:
-    case M.ResImmediate{r}:
-      "imm:" ++ Nat.show(r)
-    case M.ResPaced{d}:
-      "paced:" ++ Nat.show(d)
-    case M.ResRefused{r}:
-      "refused:" ++ Nat.show(r)
+    case M.Admitted{waited, after}:
+      BudgetStepOut{" served:" ++ Nat.show(waited) ++ ":" ++ Trace.balance(after), after}
+    case M.Refused{after}:
+      BudgetStepOut{" refused:" ++ Trace.balance(after), after}
+
+def Trace.settled(+c: M.Charge) -> BudgetStepOut:
+  match c:
+    case M.Charge{True{}, after}:
+      BudgetStepOut{" settled:" ++ Trace.balance(after), after}
+    case M.Charge{False{}, after}:
+      BudgetStepOut{" exceeded:" ++ Trace.balance(after), after}
+
+def Trace.budget_step(+s: BudgetStep, +b: M.Bucket, +rate: Nat, +burst: Nat, +max_debt: Nat, +second: Nat) -> BudgetStepOut:
+  match s:
+    case BudgetAdmit{idle, cost, late}:
+      Trace.admission(M.Budget.admit(M.Budget.elapse(b, idle, rate, burst, second), cost, rate, burst, max_debt, second, late))
+    case BudgetMisses{idle, misses}:
+      Trace.settled(M.Budget.settle_misses(M.Budget.elapse(b, idle, rate, burst, second), misses, max_debt))
+
+def Trace.budget_line(+o: BudgetStepOut) -> String:
+  match o:
+    case BudgetStepOut{line, _}:
+      line
+
+def Trace.budget_after(+o: BudgetStepOut) -> M.Bucket:
+  match o:
+    case BudgetStepOut{_, after}:
+      after
+
+def Trace.budget_steps(+steps: +List<BudgetStep>, +b: M.Bucket, +rate: Nat, +burst: Nat, +max_debt: Nat, +second: Nat) -> String:
+  match steps:
+    case Nil{}:
+      ""
+    case Con{s, rest}:
+      +out = Trace.budget_step(s, b, rate, burst, max_debt, second)
+      Trace.budget_line(out) ++ Trace.budget_steps(rest, Trace.budget_after(out), rate, burst, max_debt, second)
+
+def Trace.received(+st: M.GuardState, +mom_hash: Nat, +peer: Nat, +now: Nat) -> String:
+  match st:
+    case M.GuardState{rej, quar}:
+      "recv rej " ++ Bool.show(M.TtlSet.has(rej, mom_hash, now))
+        ++ " quar " ++ Bool.show(M.TtlSet.has(quar, peer, now))
+
+def Trace.head_step(+s: HeadStep, +p: M.PeerHead) -> M.PeerHead:
+  match s:
+    case HeadRelay{parent}:
+      M.PeerHead.pass_on(p, parent)
+    case HeadLeftOut{height}:
+      M.PeerHead.leave_out(p, height)
+
+def Trace.standing(+behind: Bool, +has_goal: Bool) -> String:
+  match behind has_goal:
+    case True{} _:
+      "b"
+    case False{} True{}:
+      "s"
+    case False{} False{}:
+      "-"
+
+def Trace.standings(+locals: +List<Nat>, +p: M.PeerHead) -> String:
+  match locals:
+    case Nil{}:
+      ""
+    case Con{local, rest}:
+      Trace.standing(M.PeerHead.lags(p, local), Nat.is_lt(local, M.PeerHead.goal(p, local))) ++ Trace.standings(rest, p)
+
+def Trace.head_steps(+steps: +List<HeadStep>, +p: M.PeerHead, +locals: +List<Nat>) -> String:
+  match steps:
+    case Nil{}:
+      ""
+    case Con{s, rest}:
+      +after = Trace.head_step(s, p)
+      " " ++ Trace.standings(locals, after) ++ Trace.head_steps(rest, after, locals)
 
 def Trace.one(+q: Query) -> String:
   match q:
@@ -173,10 +281,12 @@ def Trace.one(+q: Query) -> String:
         ++ " fail " ++ Trace.reorg_fail(M.Reorg.after_failure(target_h, depth, committed))
     case QDefer{base_h, prefix_len, peer, until}:
       Trace.defer(M.Defer.handle(base_h, prefix_len, peer, until))
-    case QBudget{tokens, elapsed, rate, cap, is_miss}:
-      "budget refilled " ++ Nat.show(M.Budget.refill(tokens, elapsed, rate, cap))
-        ++ " cost " ++ Nat.show(M.Budget.lookup_cost(is_miss))
-        ++ " out " ++ Trace.reserve(M.Budget.reserve_lookup(M.Budget.refill(tokens, elapsed, rate, cap), rate, cap, is_miss))
+    case QBudget{rate, burst, max_debt, second, steps}:
+      "budget" ++ Trace.budget_steps(steps, M.Bucket{burst, 0n, 0n}, rate, burst, max_debt, second)
+    case QReceive{how, fail, mh, peer, now, ttl}:
+      Trace.received(M.Guard.receive(how, M.GuardState{Nil{}, Nil{}}, fail, mh, peer, now, ttl), mh, peer, now)
+    case QHead{held, locals, steps}:
+      "head" ++ Trace.head_steps(steps, M.PeerHead{held, 0n, False{}}, locals)
 
 def Trace.run.go(+xs: +List<Query>) -> String:
   match xs:

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use zenon_abi::abi::GoString;
 use zenon_abi::definition::{
     get_delegations_list, get_fused_amount, get_pillars_list, get_plasma_variables_with_params,
-    get_token_info, read_all_sporks, DelegationInfo, PillarInfo, PlasmaVariables, Spork, TokenInfo,
-    ANY_PILLAR_TYPE,
+    get_spork_info_by_id, get_token_info, read_all_sporks, DelegationInfo, PillarInfo,
+    PlasmaVariables, Spork, TokenInfo, ANY_PILLAR_TYPE,
 };
 use zenon_common::math::{I512, U256};
 use zenon_common::storage::KvRead;
@@ -16,6 +16,7 @@ use zenon_common::types::{
 };
 
 use crate::error::ChainError;
+use crate::store::read_frontier_identifier;
 
 use super::ledger_store::MomentumStore;
 
@@ -145,27 +146,29 @@ impl<S: KvRead> MomentumStore<S> {
         Ok(read_all_sporks(&storage)?)
     }
 
-    /// Returns whether `implemented` spork is active at the current frontier momentum height.
-    ///
-    /// Enforces the Height-1 rule (`PORTING.md` §6.2): always returns `Ok(false)` at height 1.
-    pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
-        let Some(frontier) = self.get_frontier_momentum()? else {
-            return Ok(false);
-        };
-        // Height-1 rule (`PORTING.md` §6.2): IsSporkActive ALWAYS returns false at height 1.
-        if frontier.height == 1 {
-            return Ok(false);
+    /// Returns the sporks in force at the frontier height (go-zenon-v1
+    /// `MomentumStore.EnforcedSporks`). There are none at height 1, and none are read.
+    pub fn get_enforced_sporks(&self) -> Result<Vec<Spork>, ChainError> {
+        let height = read_frontier_identifier(&self.kv)?.height;
+        if height <= 1 {
+            return Ok(Vec::new());
         }
+        let mut sporks = self.get_all_defined_sporks()?;
+        sporks.retain(|spork| spork.activated && spork.enforcement_height <= height);
+        Ok(sporks)
+    }
 
-        let sporks = self.get_all_defined_sporks()?;
-        for spork in sporks {
-            if spork.activated
-                && spork.enforcement_height <= frontier.height
-                && spork.id == implemented.spork_id
-            {
-                return Ok(true);
-            }
+    /// Returns whether `implemented` is active at the frontier height (go-zenon-v1
+    /// `MomentumStore.IsSporkActiveErr`). It never is at height 1 (`PORTING.md` §6.2).
+    ///
+    /// Two reads by key: this is asked for every momentum until libp2p is active.
+    pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
+        let height = read_frontier_identifier(&self.kv)?.height;
+        if height <= 1 {
+            return Ok(false);
         }
-        Ok(false)
+        let storage = self.account_storage(SPORK_CONTRACT);
+        let spork = get_spork_info_by_id(&storage, implemented.spork_id)?;
+        Ok(spork.is_some_and(|spork| spork.activated && spork.enforcement_height <= height))
     }
 }

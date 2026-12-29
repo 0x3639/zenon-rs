@@ -1,18 +1,25 @@
 //! Protocol manager integration test suites (1:1 port of Go's non-mock
 //! `protocol/*_test.go` suites).
 
+pub(crate) mod announce_test;
+mod blocks_reply_test;
+mod deferred_txs_test;
+mod disconnect_test;
+mod gossip_screen_test;
 pub mod handler_broadcast_test;
 pub mod handler_budget_test;
 pub mod handler_getblocks_test;
 pub mod handler_lifecycle_test;
-pub mod readiness_test;
-pub mod unproductive_peer_test;
+mod sync_test;
+mod tx_batcher_test;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
+use zenon_chain::ChainError;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{AccountBlock, DetailedMomentum, Momentum};
@@ -23,9 +30,9 @@ use zenon_p2p::{
 };
 
 use crate::clock::SteppedClock;
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::handler::ProtocolManager;
-use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::interfaces::{ChainBridge, ChainManager, GossipAdmission, InsertChainResult, TxPool};
 use crate::peer::Peer;
 
 pub fn hash_of(b: u8) -> Hash {
@@ -40,16 +47,37 @@ pub fn node_id_of(b: u8) -> NodeId {
     NodeId(raw)
 }
 
+/// What a chain reports when this node cannot go on: a spork that it does not implement, and a
+/// state that it could not restore.
+pub(crate) fn fatal_chain_errors() -> [ProtocolError; 2] {
+    let other = |msg: &str| Box::new(ChainError::Other(msg.into()));
+    [
+        ChainError::UnimplementedSporks {
+            hash: Hash::ZERO,
+            height: 2,
+            spork_ids: Vec::new(),
+            message: "unimplemented spork".into(),
+        }
+        .into(),
+        ChainError::CanonicalStateUncertain {
+            cause: other("insert failed"),
+            rollback_err: other("rollback failed"),
+        }
+        .into(),
+    ]
+}
+
 /// No-op [`ChainBridge`] (`stubChainBridge`).
 #[derive(Default)]
 pub struct StubChainBridge;
 
 impl TxPool for StubChainBridge {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 
@@ -60,17 +88,17 @@ impl ChainManager for StubChainBridge {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        None
-    }
-    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
+    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        Momentum::default()
+    fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(Momentum::default())
+    }
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        Ok((0, Hash::ZERO, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)
@@ -78,14 +106,12 @@ impl ChainManager for StubChainBridge {
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
     }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
-    }
 }
 
 /// Stub `p2p::Peer` with a fixed node ID and optional disconnect channel/hook.
 pub struct StubP2pPeer {
     pub id: NodeId,
+    pub addr: String,
     pub discs: Option<mpsc::UnboundedSender<DiscReason>>,
     pub on_disc: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -106,6 +132,17 @@ impl StubP2pPeer {
     pub fn new(id_byte: u8) -> Arc<Self> {
         Arc::new(Self {
             id: node_id_of(id_byte),
+            addr: "0.0.0.0:0".into(),
+            discs: None,
+            on_disc: Mutex::with_rank(None, lock_rank::L6),
+        })
+    }
+
+    /// A peer connected from `addr`.
+    pub fn at(id_byte: u8, addr: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: node_id_of(id_byte),
+            addr: addr.into(),
             discs: None,
             on_disc: Mutex::with_rank(None, lock_rank::L6),
         })
@@ -119,6 +156,7 @@ impl StubP2pPeer {
         (
             Arc::new(Self {
                 id: node_id_of(id_byte),
+                addr: "0.0.0.0:0".into(),
                 discs: Some(tx),
                 on_disc: Mutex::with_rank(on_disc, lock_rank::L6),
             }),
@@ -140,7 +178,7 @@ impl P2pPeer for StubP2pPeer {
     fn remote_addr(&self) -> RemoteAddr {
         RemoteAddr::Custom {
             network: "tcp".into(),
-            addr: "0.0.0.0:0".into(),
+            addr: self.addr.clone(),
         }
     }
     fn disconnect(&self, reason: DiscReason) {
@@ -186,6 +224,8 @@ pub struct ReadinessBridge {
     pub moved: AtomicBool,
     pub fail_insert: AtomicBool,
     pub drain_calls: AtomicU64,
+    /// Whether the chain is halted, and a drain finds that out.
+    pub halted: AtomicBool,
 }
 
 impl ReadinessBridge {
@@ -195,16 +235,18 @@ impl ReadinessBridge {
             moved: AtomicBool::new(false),
             fail_insert: AtomicBool::new(false),
             drain_calls: AtomicU64::new(0),
+            halted: AtomicBool::new(false),
         })
     }
 }
 
 impl TxPool for ReadinessBridge {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
-        Ok(())
-    }
-    fn get_transactions(&self) -> Vec<AccountBlock> {
-        Vec::new()
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> GossipAdmission {
+        GossipAdmission::default()
     }
 }
 
@@ -215,20 +257,21 @@ impl ChainManager for ReadinessBridge {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        None
-    }
-    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
+    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        Momentum {
+    fn get_block_hashes_from_number(&self, _: u64, _: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
+    }
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(Momentum {
             height: self.height.load(Ordering::SeqCst),
             ..Default::default()
-        }
+        })
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        let head = self.current_block()?;
+        Ok((head.height, head.hash, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         if self.fail_insert.load(Ordering::SeqCst) {
@@ -246,20 +289,13 @@ impl ChainManager for ReadinessBridge {
         };
         (0, moved, err)
     }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
-    }
     fn drain_storage(&self) -> Result<(), Error> {
         self.drain_calls.fetch_add(1, Ordering::SeqCst);
+        if self.halted.load(Ordering::SeqCst) {
+            return Err(ChainError::Halted("disk full".into()).into());
+        }
         Ok(())
     }
-}
-
-pub fn add_peer(pm: &ProtocolManager, id_byte: u8, td: u64) -> Arc<Peer> {
-    let p = new_stub_peer(id_byte);
-    p.set_td(td);
-    pm.peers.register(Arc::clone(&p)).expect("register peer");
-    p
 }
 
 pub fn new_readiness_manager(

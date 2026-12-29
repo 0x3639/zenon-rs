@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "pow_dp"
   },
   "constants": {
@@ -1096,7 +1096,7 @@
         "difficulty": 0
       },
       "result": "same",
-      "error": "block price is the same for current block"
+      "error": "block has the same price"
     },
     {
       "name": "a_worse_than_b",
@@ -1113,7 +1113,7 @@
         "difficulty": 33000000
       },
       "result": "worse",
-      "error": "block price is smaller for current block"
+      "error": "block has a worse price"
     },
     {
       "name": "mixed_prices_pow_beats_fused",
@@ -1316,5 +1316,184 @@
       "base_plasma": 0,
       "error": "account-block data field is too big"
     }
-  ]
+  ],
+  "price_limits": {
+    "next_price": [
+      {
+        "name": "rise_from_the_highest_price",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 18446744073709551615,
+        "used_plasma": 200,
+        "target_plasma": 100,
+        "next_price": 18446744073709551615
+      },
+      {
+        "name": "small_rise_from_the_highest_price",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 18446744073709551615,
+        "used_plasma": 121,
+        "target_plasma": 100,
+        "next_price": 18446744073709551615
+      },
+      {
+        "name": "unclamped_rise_past_64_bits",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 18446744073709551614,
+        "used_plasma": 101,
+        "target_plasma": 100,
+        "next_price": 18446744073709551615
+      },
+      {
+        "name": "rise_from_the_highest_price_with_all_plasma_used",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 18446744073709551615,
+        "used_plasma": 18446744073709551615,
+        "target_plasma": 1,
+        "next_price": 18446744073709551615
+      },
+      {
+        "name": "last_rise_that_fits",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 16769767339735956010,
+        "used_plasma": 1000,
+        "target_plasma": 100,
+        "next_price": 18446744073709551611
+      },
+      {
+        "name": "first_rise_that_does_not_fit",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 16769767339735956020,
+        "used_plasma": 1000,
+        "target_plasma": 100,
+        "next_price": 18446744073709551615
+      },
+      {
+        "name": "fall_from_the_highest_price",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 18446744073709551615,
+        "used_plasma": 0,
+        "target_plasma": 100,
+        "next_price": 17524406870024074034
+      },
+      {
+        "name": "zero_target",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 20
+        },
+        "price": 5000,
+        "used_plasma": 100,
+        "target_plasma": 0,
+        "next_price": 5000
+      },
+      {
+        "name": "zero_denominator_rise",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 0
+        },
+        "price": 5000,
+        "used_plasma": 200,
+        "target_plasma": 100,
+        "next_price": 5000
+      },
+      {
+        "name": "zero_denominator_fall",
+        "vars": {
+          "max_base_plasma_in_momentum": 4200000,
+          "fused_plasma_target": 1050000,
+          "pow_plasma_target": 1050000,
+          "max_price_change_percent": 10,
+          "price_change_denominator": 0
+        },
+        "price": 5000,
+        "used_plasma": 0,
+        "target_plasma": 100,
+        "next_price": 5000
+      }
+    ],
+    "compute_base_plasma": [
+      {
+        "name": "both_prices_zero",
+        "fusion_price": 0,
+        "work_price": 0,
+        "is_embedded_sender": false,
+        "base_plasma": 21000,
+        "fused_plasma": 10000,
+        "difficulty": 16500000,
+        "out_fused_base_plasma": 0,
+        "out_pow_base_plasma": 21000
+      },
+      {
+        "name": "fusion_price_zero",
+        "fusion_price": 0,
+        "work_price": 1000,
+        "is_embedded_sender": false,
+        "base_plasma": 21000,
+        "fused_plasma": 10000,
+        "difficulty": 16500000,
+        "out_fused_base_plasma": 21000,
+        "out_pow_base_plasma": 0
+      },
+      {
+        "name": "work_price_zero",
+        "fusion_price": 1000,
+        "work_price": 0,
+        "is_embedded_sender": false,
+        "base_plasma": 21000,
+        "fused_plasma": 10000,
+        "difficulty": 16500000,
+        "out_fused_base_plasma": 0,
+        "out_pow_base_plasma": 21000
+      }
+    ]
+  }
 }

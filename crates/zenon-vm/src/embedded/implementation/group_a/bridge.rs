@@ -13,7 +13,7 @@ use zenon_abi::constants::{
 };
 use zenon_abi::definition::{
     self, BridgeInfoVariable, ChangeEcdsaPubKeyParam, DefinitionError, NetworkInfoParam,
-    OrchestratorInfo, OrchestratorInfoParam, RedeemParam, RevokeUnwrapParam,
+    NetworkInfoVariable, OrchestratorInfo, OrchestratorInfoParam, RedeemParam, RevokeUnwrapParam,
     SetNetworkMetadataParam, TokenPair, TokenPairParam, UnwrapTokenParam, UnwrapTokenRequest,
     UpdateWrapRequestParam, WrapTokenParam, WrapTokenRequest, ABI_BRIDGE, ABI_TOKEN, ADDRESS_TY,
     BURN_METHOD_NAME, CHANGE_ADMINISTRATOR_METHOD_NAME, CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
@@ -32,7 +32,7 @@ use zenon_common::types::{
     Address, ZenonTokenStandard, BRIDGE_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_common::zerror;
+use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
 use crate::embedded::implementation::common::{
@@ -586,9 +586,9 @@ pub fn check_ecdsa_signature(
     Ok(true)
 }
 
-/// Dynamic-Plasma-spork send rule for `UpdateWrapRequest` and `UnwrapToken`: rejects signature
-/// strings longer than [`ECDSA_SIGNATURE_STRING_MAX_LENGTH`] (`88` bytes)
-/// (`implementation.CheckSignatureStringLength`).
+/// Dynamic-Plasma-spork rule for `UpdateWrapRequest` and `UnwrapToken`, on send and on receive:
+/// rejects signature strings longer than [`ECDSA_SIGNATURE_STRING_MAX_LENGTH`] (`88` bytes)
+/// (`implementation.CheckSignatureStringLength`, go-zenon-v1 #156).
 pub fn check_signature_string_length(signature: &[u8]) -> ExecResult<()> {
     if signature.len() > ECDSA_SIGNATURE_STRING_MAX_LENGTH {
         return Err(VmError::InvalidEcdsaSignature.into());
@@ -1070,6 +1070,10 @@ impl EmbeddedMethod for UpdateWrapRequestMethod {
     ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
+        // A send that acknowledged a pre-spork momentum skipped the send rule.
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_signature_string_length(param.signature.as_bytes())?;
+        }
 
         let (bridge_info, _) = can_perform_action(context)?;
 
@@ -1234,8 +1238,12 @@ impl EmbeddedMethod for UnwrapTokenMethod {
         send_block: &AccountBlock,
     ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
-        let (bridge_info, _) = can_perform_action(context)?;
         let param = self.unpack(&send_block.data)?;
+        // A send that acknowledged a pre-spork momentum skipped the send rule.
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_signature_string_length(param.signature.as_bytes())?;
+        }
+        let (bridge_info, _) = can_perform_action(context)?;
 
         match definition::get_unwrap_token_request_by_tx_hash_and_log(
             &context.storage(),
@@ -1277,7 +1285,7 @@ impl EmbeddedMethod for UnwrapTokenMethod {
             _ => false,
         };
         if !sig_ok {
-            zerror!(
+            zdebug!(
                 target: targets::EMBEDDED,
                 contract = "bridge",
                 signature = %param.signature,
@@ -1413,22 +1421,16 @@ impl EmbeddedMethod for SetNetworkMethod {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut network_info = definition::get_network_info_variable(
-            &context.storage(),
-            param.network_class,
-            param.chain_id,
-        )
-        .map_err(ExecError::from_revert_def)?;
-        network_info.network_class = param.network_class;
-        network_info.id = param.chain_id;
-        network_info.name = param.name;
-        network_info.contract_address = param.contract_address;
-        network_info.metadata = param.metadata;
-        network_info.token_pairs = Some(Vec::new());
-
-        let network_info_variable =
-            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
-        network_info_variable
+        // Whatever is there is replaced, along with its token pairs.
+        let network_info = NetworkInfoVariable {
+            network_class: param.network_class,
+            id: param.chain_id,
+            name: param.name,
+            contract_address: param.contract_address,
+            metadata: param.metadata,
+            token_pairs: Vec::new(),
+        };
+        network_info
             .save(&mut context.storage_mut())
             .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
@@ -1835,6 +1837,15 @@ impl EmbeddedMethod for SetTokenPairMethod {
 // 8. RemoveTokenPairMethod
 // =========================================================================
 
+/// Dynamic-Plasma-spork rule for `RemoveTokenPair`, on send and on receive: rejects the zero token
+/// standard, which no pair can hold (go-zenon-v1 #151).
+fn check_removed_token_standard(token_standard: ZenonTokenStandard) -> ExecResult<()> {
+    if token_standard == ZenonTokenStandard::ZERO {
+        return Err(VmError::ForbiddenParam.into());
+    }
+    Ok(())
+}
+
 /// `RemoveTokenPair` embedded method (`implementation.RemoveTokenPairMethod`).
 #[derive(Debug, Clone, Copy)]
 pub struct RemoveTokenPairMethod {
@@ -1902,6 +1913,15 @@ impl EmbeddedMethod for RemoveTokenPairMethod {
         Ok(CalldataCheck::compare(&block.data, packed))
     }
 
+    fn validate_send_block_dynamic_plasma(
+        &self,
+        block: &AccountBlock,
+        _params: &ProtocolParams,
+    ) -> ExecResult<()> {
+        let (_, _, token_standard, _) = self.unpack(&block.data)?;
+        check_removed_token_standard(token_standard)
+    }
+
     fn receive_block(
         &self,
         context: &mut EmbeddedVmCtx<'_>,
@@ -1910,6 +1930,9 @@ impl EmbeddedMethod for RemoveTokenPairMethod {
         self.validate_send_block(send_block, context.params())?;
         let (network_class, chain_id, token_standard, token_address) =
             self.unpack(&send_block.data)?;
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_removed_token_standard(token_standard)?;
+        }
 
         let bridge_info =
             definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
@@ -2021,7 +2044,7 @@ impl EmbeddedMethod for HaltMethod {
                 _ => false,
             };
             if !sig_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "Halt-ErrInvalidSignature"
@@ -2316,7 +2339,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 _ => false,
             };
             if !old_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidOldKeySignature"
@@ -2331,7 +2354,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 Err(_) => false,
             };
             if !new_ok {
-                zerror!(
+                zdebug!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidNewKeySignature"
@@ -2878,15 +2901,31 @@ impl EmbeddedMethod for RedeemMethod {
             return Err(VmError::UnknownNetwork.into());
         }
 
+        // Before the spork either field selects a pair, so a request can settle against another
+        // token's pair. Afterwards both must match and the payout uses the request's token.
+        let hardened = context.is_dynamic_plasma_spork_enforced()?;
         let Some(pair) = network.token_pairs_slice().iter().find(|p| {
-            p.token_standard == request.token_standard || p.token_address == request.token_address
+            let same_standard = p.token_standard == request.token_standard;
+            let same_address = p.token_address == request.token_address;
+            if hardened {
+                same_standard && same_address
+            } else {
+                same_standard || same_address
+            }
         }) else {
             return Err(VmError::TokenNotFound.into());
         };
+        if hardened && !pair.redeemable {
+            return Err(VmError::TokenNotRedeemable.into());
+        }
 
         let momentum = context
             .get_frontier_momentum()?
             .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+        // Without this the legacy subtraction below wraps and passes the delay check.
+        if hardened && momentum.height < request.registration_momentum_height {
+            return Err(VmError::InvalidRedeemPeriod.into());
+        }
         if momentum
             .height
             .wrapping_sub(request.registration_momentum_height)
@@ -2894,6 +2933,11 @@ impl EmbeddedMethod for RedeemMethod {
         {
             return Err(VmError::InvalidRedeemPeriod.into());
         }
+        let payout_zts = if hardened {
+            request.token_standard
+        } else {
+            pair.token_standard
+        };
 
         request.redeemed = 1;
         request
@@ -2906,12 +2950,12 @@ impl EmbeddedMethod for RedeemMethod {
                 to_address: TOKEN_CONTRACT,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
                 amount: WireInt::ZERO,
-                token_standard: pair.token_standard,
+                token_standard: payout_zts,
                 data: ABI_TOKEN
                     .pack_method(
                         MINT_METHOD_NAME,
                         &[
-                            pair.token_standard.into(),
+                            payout_zts.into(),
                             AbiValue::from(request.amount),
                             request.to_address.into(),
                         ],
@@ -2920,7 +2964,7 @@ impl EmbeddedMethod for RedeemMethod {
                 ..Default::default()
             }
         } else {
-            let balance = I512::from_uint(context.get_balance(pair.token_standard)?.widen::<8>());
+            let balance = I512::from_uint(context.get_balance(payout_zts)?.widen::<8>());
             if balance < request.amount {
                 return Err(VmError::InsufficientBalance.into());
             }
@@ -2935,7 +2979,7 @@ impl EmbeddedMethod for RedeemMethod {
                 to_address: request.to_address,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
                 amount: WireInt::from_u256(payout_u256),
-                token_standard: pair.token_standard,
+                token_standard: payout_zts,
                 data: Vec::new(),
                 ..Default::default()
             }
@@ -3181,6 +3225,8 @@ mod tests {
         secp256k1_sign_prehash_recoverable,
     };
     use zenon_common::encoding::encode_hex;
+    use zenon_common::logs::SaveLogs;
+    use zenon_common::storage::KvWrite;
     use zenon_common::types::{Hash, PILLAR_CONTRACT};
 
     use super::*;
@@ -3357,6 +3403,52 @@ mod tests {
     fn sign_ecdsa_b64(prv: &[u8; 32], msg: &[u8; 32]) -> String {
         let raw = secp256k1_sign_prehash_recoverable(prv, msg).unwrap();
         encode_base64_std(&raw)
+    }
+
+    /// go-zenon-v1 `SetNetworkMethod.ReceiveBlock` never looks at what it replaces, so it also
+    /// replaces a record that does not decode. No contract writes one.
+    #[test]
+    fn set_network_does_not_read_the_network_it_replaces() {
+        let admin = Address::parse_panic("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt");
+        let params = Arc::new(ProtocolParams::alphanet().with_initial_bridge_administrator(admin));
+        let (mut ctx, _, _) =
+            make_test_env(BRIDGE_CONTRACT, 100, 10_000, 0, true, Arc::clone(&params));
+        let address = "0x1111111111111111111111111111111111111111";
+        let set_network = |ctx: &mut EmbeddedVmCtx<'_>, name: &str| {
+            let block = AccountBlock {
+                address: admin,
+                to_address: BRIDGE_CONTRACT,
+                data: ABI_BRIDGE.pack_method_panic(
+                    SET_NETWORK_METHOD_NAME,
+                    &[
+                        EVM_CLASS.into(),
+                        1u32.into(),
+                        AbiValue::from(name),
+                        AbiValue::from(address),
+                        AbiValue::from("{}"),
+                    ],
+                ),
+                ..Default::default()
+            };
+            let method = SetNetworkMethod {
+                method_name: SET_NETWORK_METHOD_NAME,
+            };
+            method.receive_block(ctx, &block).unwrap();
+        };
+        let network = |ctx: &EmbeddedVmCtx<'_>| {
+            definition::get_network_info_variable(&ctx.storage(), EVM_CLASS, 1)
+        };
+
+        set_network(&mut ctx, "Before");
+        let mut stored = network(&ctx).unwrap();
+        let key = definition::encode_network_info(&stored).unwrap().key();
+        ctx.storage_mut().put(&key, b"not a network").unwrap();
+        assert!(network(&ctx).is_err());
+
+        set_network(&mut ctx, "Ethereum");
+        stored.name = GoString::from("Ethereum");
+        assert_eq!(network(&ctx).unwrap(), stored);
+        assert_eq!(stored.token_pairs, Some(Vec::new()));
     }
 
     #[test]
@@ -3614,14 +3706,21 @@ mod tests {
         };
         let halt_msg = get_basic_method_message(HALT_METHOD_NAME, 0, NOM_CLASS, 100).unwrap();
         let halt_sig = sign_ecdsa_b64(&prv, &halt_msg);
-        let halt_blk = AccountBlock {
+        let halt_blk = |signature: &str| AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
-            data: ABI_BRIDGE
-                .pack_method_panic(HALT_METHOD_NAME, &[AbiValue::from(halt_sig.as_str())]),
+            data: ABI_BRIDGE.pack_method_panic(HALT_METHOD_NAME, &[AbiValue::from(signature)]),
             ..Default::default()
         };
-        halt.receive_block(&mut ctx, &halt_blk).unwrap();
+        // Anybody can send a wrong signature. That is no error of this node.
+        let (refused, logs) = SaveLogs::of(|| halt.receive_block(&mut ctx, &halt_blk(&unwrap_sig)));
+        let refused = refused.unwrap_err();
+        assert!(refused.is_vm_error(VmError::InvalidEcdsaSignature));
+        assert!(
+            logs.contains(" level=debug msg=Halt-ErrInvalidSignature "),
+            "{logs}"
+        );
+        halt.receive_block(&mut ctx, &halt_blk(&halt_sig)).unwrap();
         let info =
             definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
         assert!(info.halted);

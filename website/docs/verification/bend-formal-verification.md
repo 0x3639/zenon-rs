@@ -20,12 +20,12 @@ The two upstream `go-zenon` suites (`ledger`, `escrow`, byte-identical to upstre
 | **4. Rewards** | `test/bend/rewards/` | `53` | `31` | `6` | Delegation weight conservation, epoch snapshots, `EpochRewardTermsSpork` protection, Sentinel strict `> 90%` uptime, multi-epoch settlement caps, claim-once `Collect` |
 | **5. Arith & ABI** | `test/bend/arith_abi/` | `18` | `12` | `4` | `floor_div` (`Div`) vs `trunc_div` (`Quo`), modular wraparound, Bech32 `convert_bits`, dynamic-array aliasing guard, PR `#339` canonical repack |
 | **6. Storage & Overlay** | `test/bend/storage_overlay/` | `24` | `16` | `5` | `FlatOverlay` exactness, order-independent `ChangesHash` patches, Stage-5 flusher and rollback inverse, `HotStateCache` `commit_tx_id` coherence, `ChainCache` empty-value shadowing |
-| **7. Pool & Recency** | `test/bend/pool_recency/` | `21` | `23` | `3` | `AccountPool` same-height replacement & spend-once, atomic contract-receive batches, acknowledgement recency, IBD fast-path equivalence |
+| **7. Pool & Recency** | `test/bend/pool_recency/` | `21` | `30` | `3` | `AccountPool` same-height replacement & spend-once, atomic contract-receive batches, acknowledgement recency, IBD fast-path equivalence |
 | **8. Elections & Index** | `test/bend/elections_index/` | `22` | `17` | `4` | `DelegationIndex` equals a full scan, deterministic election algorithm, `Points` `EndHash` continuity, finality watermark clamping |
 | **9. Bridge & Swap** | `test/bend/bridge_swap/` | `22` | `15` | `2` | Guardian and administrator majorities, halt/unhalt/emergency, PR `#347` TSS key gating, wrap/unwrap/redeem conservation, Swap decay & single claim |
-| **10. Sync & Reorg** | `test/bend/sync_reorg/` | `19` | `14` | `4` | Pre-verifier error precedence, Stage-4b `ChangesHash` barriers and rewind, non-poisoning failures, reorg depth cap, request pacing |
+| **10. Sync & Reorg** | `test/bend/sync_reorg/` | `24` | `49` | `4` | Pre-verifier error precedence, Stage-4b `ChangesHash` barriers and rewind, non-poisoning failures, reorg depth cap, request budget (pacing, debt limit, refusal), relayed momentums, momentums ahead of the clock |
 | **11. Selector & RPC** | `test/bend/selector_rpc/` | `16` | `10` | `3` | `ContentSelector` ordering, tie-breaks and all 5 consensus budgets, JSON-RPC `1000`-element batch cap and `25,000,000`-byte response budget |
-| **Total** | **11 suites** | **302** | **208** | **48** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate; every suite prints `ALL PROOFS CHECK` under `--verdict` |
+| **Total** | **11 suites** | **307** | **250** | **48** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate; every suite prints `ALL PROOFS CHECK` under `--verdict` |
 
 ## Six-Step Verification Pipeline (`test/bend/run.sh`)
 
@@ -34,7 +34,7 @@ The two upstream `go-zenon` suites (`ledger`, `escrow`, byte-identical to upstre
 | **0** | Version pin | Exact `bend 2.0.40` match (native or Docker) |
 | **1** | Proofs | `bend <rule>/PROOF.bend --check-only` prints `ALL PROOFS CHECK` |
 | **2** | Lean Kernel | `bend <rule>/PROOF.bend --verdict` (Bend's Lean 4.34.0 kernel, in the pinned container) prints `ALL PROOFS CHECK` |
-| **3** | Mutants | All `208 / 208` mutants fail the proofs AND their witness evaluates `True` on the model and `False` on the mutant |
+| **3** | Mutants | All `250 / 250` mutants fail the proofs AND their witness evaluates `True` on the model and `False` on the mutant |
 | **4** | Node Differential | `cargo test -p zenon-node --test bend_laws` (10 model-vs-node scenarios) matches the Bend models, and all 13 layer-local Bend trace runners pass (`bend_arith_abi` in `zenon-common` and `zenon-abi`, `bend_storage_overlay`, `bend_plasma_dp`, `bend_pool_recency`, `bend_elections_index`, `bend_ledger`, `bend_escrow`, `bend_rewards`, `bend_bridge_swap`, `bend_sync_reorg`, and `bend_selector_rpc` in `zenon-pillar` and `zenon-node`) |
 | **5** | Overlay Faults | Each of the **48** deliberate faults is written into a throw-away hardlinked mirror of the workspace and must make its Bend comparison test fail with the pinned evidence |
 | **6** | Exhaustive Traces | Sharded exhaustive short-sequence equivalence across every action alphabet |
@@ -57,7 +57,7 @@ Nothing in `test/bend/` is compiled into `znnd` or `libznn`, and `crates/**` con
 ## Running Locally
 
 ```bash
-# Steps 1–3 only (proofs, Lean 4.34.0 verdict, 208 witnessed mutants):
+# Steps 1–3 only (proofs, Lean 4.34.0 verdict, 250 witnessed mutants):
 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
 # Full 6-step verification (node differential, 48 overlay faults, exhaustive depth 2):

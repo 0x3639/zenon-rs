@@ -2,45 +2,33 @@
 //! (`node/config.go`).
 
 use std::fmt;
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zenon_chain::store::Genesis;
-use zenon_common::logs::targets;
-use zenon_common::metadata;
-use zenon_common::params::ProtocolParams;
+use serde::{Serialize, Serializer};
+use tokio::sync::Semaphore;
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
+use zenon_common::go_net::{go_join_host_port, go_split_host_port};
+use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
-use zenon_genesis::{
-    make_embedded_genesis_config, read_genesis_config_from_file, GenesisErrorKind,
-};
 use zenon_p2p::{
-    Net, P2pBackend, DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_PEERSTORE_DIR_NAME,
+    Net, P2pBackend, DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_NODE_NAME,
+    DEFAULT_PEERSTORE_DIR_NAME,
 };
-use zenon_wallet::{Config as WalletConfig, KeyPair, Manager as WalletManager};
+use zenon_wallet::{KeyPair, Manager as WalletManager};
 
 use crate::node::defaults::{
-    default_data_dir, default_node_config, replace_home_variable, DEFAULT_WALLET_DIR,
+    default_data_dir, default_node_config, expand_path_in, home_dir, DEFAULT_HTTP_HOST,
+    DEFAULT_LOG_LEVEL, DEFAULT_WALLET_DIR, DEFAULT_WS_HOST,
 };
 use crate::node::errors::NodeError;
-use crate::zenon::{NodeFatalPolicy, ZenonConfig};
-
-/// `zenon-store` configuration scaled to the host's RAM (`StoreConfig::for_system_ram`), or the
-/// default sizing when the total is unknown.
-fn production_store_config() -> zenon_store::StoreConfig {
-    match crate::os_info::host_info().memory_total {
-        0 => zenon_store::StoreConfig::default(),
-        total => zenon_store::StoreConfig::for_system_ram(total),
-    }
-}
-use zenon_common::{zerror, zinfo};
+use crate::zenon::ZenonConfig;
 
 /// Fixed redaction marker rendered by [`Secret`] when non-empty (`redactedMarker`).
 pub const REDACTED_MARKER: &str = "[redacted]";
 
-/// A string that redacts itself on [`fmt::Display`], [`fmt::Debug`], and JSON serialization,
-/// while deserializing from plain JSON strings so `config.json` keeps working (`node.Secret`).
+/// A string that redacts itself on [`fmt::Display`], [`fmt::Debug`], and JSON serialization
+/// (`node.Secret`).
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Secret(String);
 
@@ -104,13 +92,6 @@ impl Serialize for Secret {
     }
 }
 
-impl<'de> Deserialize<'de> for Secret {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(Self(s))
-    }
-}
-
 /// Pillar coinbase producer configuration (`node.ProducerConfig`).
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -171,10 +152,31 @@ pub struct RPCConfig {
     pub max_ws_connections_per_ip: i64,
     #[serde(rename = "MaxConcurrentHTTPRequests", default)]
     pub max_concurrent_http_requests: i64,
+    #[serde(rename = "MaxConcurrentWSRequests", default)]
+    pub max_concurrent_ws_requests: i64,
     #[serde(rename = "MaxHTTPConnections", default)]
     pub max_http_connections: i64,
     #[serde(rename = "MaxWSConnections", default)]
     pub max_ws_connections: i64,
+}
+
+impl RPCConfig {
+    /// The host the HTTP server listens on. Without one it is the default host, and the server
+    /// still runs (go-zenon-v1 `RPCConfig.ToServerConfig`).
+    pub fn http_listen_host(&self) -> &str {
+        if self.http_host.is_empty() {
+            return DEFAULT_HTTP_HOST;
+        }
+        &self.http_host
+    }
+
+    /// [`RPCConfig::http_listen_host`] for the WebSocket server.
+    pub fn ws_listen_host(&self) -> &str {
+        if self.ws_host.is_empty() {
+            return DEFAULT_WS_HOST;
+        }
+        &self.ws_host
+    }
 }
 
 /// P2P networking configuration (`node.NetConfig`).
@@ -204,10 +206,9 @@ pub struct NetConfig {
     #[serde(rename = "NATPortMap", default)]
     pub nat_port_map: bool,
 
-    /// Optional override for the libp2p peerstore directory:
-    /// - `None` (omitted in JSON) -> `<DataPath>/network/libp2p-peerstore`
-    /// - `Some("")` -> disables peer persistence
-    /// - `Some(path)` -> uses `path` verbatim
+    /// Directory of the peer databases: the one of the legacy backend, with the one of libp2p in
+    /// `libp2p-peerstore` below it. `<DataPath>/network` when omitted; with `""` neither backend
+    /// keeps its peers on disk.
     #[serde(rename = "PeerstoreDir", default)]
     pub peerstore_dir: Option<String>,
 }
@@ -226,6 +227,20 @@ pub struct Config {
     pub name: String,
     #[serde(rename = "LogLevel", default)]
     pub log_level: String,
+    /// Dynamic Plasma defaults of a network other than Alphanet, as written by the operator
+    /// (see [`PlasmaProfile`]).
+    #[serde(
+        rename = "PlasmaProfile",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub plasma_profile: String,
+    /// Size of the database page cache; the default size when `0`.
+    #[serde(rename = "SharedCacheBytes", default, skip_serializing_if = "is_zero")]
+    pub shared_cache_bytes: i64,
+    /// Size of the state cache above it, at most `SharedCacheBytes`; the default size when `0`.
+    #[serde(rename = "HotCacheBytes", default, skip_serializing_if = "is_zero")]
+    pub hot_cache_bytes: i64,
 
     #[serde(rename = "Producer", default)]
     pub producer: Option<ProducerConfig>,
@@ -233,6 +248,10 @@ pub struct Config {
     pub rpc: RPCConfig,
     #[serde(rename = "Net", default)]
     pub net: NetConfig,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 /// Alias matching Go's `node.Config` / `NodeConfig` naming.
@@ -245,15 +264,28 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Applies a Go-compatible JSON overlay onto `self` in place (`json.Unmarshal(data, cfg)`).
+    /// Overlays the text of a config file, normalizes the result and checks it (go-zenon-v1
+    /// `node.OverlayConfigJSON`).
     ///
     /// Keys match fields case-insensitively exactly like Go `encoding/json` (document order,
     /// last occurrence wins), nested `RPC`/`Net`/`Producer` objects are merged into the existing
-    /// values, non-pointer fields stay unchanged on JSON `null` (including `Producer.Password`),
-    /// and malformed JSON or field type mismatches return the earliest error (see
-    /// [`crate::node::config_json`]).
-    pub fn apply_json_overlay(&mut self, data: &[u8]) -> Result<(), serde_json::Error> {
-        crate::node::config_json::unmarshal_into_config(self, data)
+    /// values, and non-pointer fields stay unchanged on JSON `null` (including
+    /// `Producer.Password`). See [`crate::node::config_json`].
+    pub fn apply_json_overlay(&mut self, data: &[u8]) -> Result<(), NodeError> {
+        self.apply_json_overlay_in(data, &home_dir())
+    }
+
+    fn apply_json_overlay_in(&mut self, data: &[u8], home: &str) -> Result<(), NodeError> {
+        let (data_path, wallet_path) = (self.data_path.clone(), self.wallet_path.clone());
+        crate::node::config_json::decode_config(self, data)
+            .map_err(|err| NodeError::InvalidConfigJson(err.to_string()))?;
+        // A wallet directory that is still the default one moves along with the data directory.
+        if self.data_path != data_path && self.wallet_path == wallet_path {
+            self.wallet_path.clear();
+            self.wallet_path = self.wallet_dir();
+        }
+        self.normalize_in(home);
+        self.validate()
     }
 
     /// Returns the Go zero value of [`Config`] (`node.Config{}`), the target `json.Unmarshal`
@@ -265,114 +297,134 @@ impl Config {
             genesis_file: String::new(),
             name: String::new(),
             log_level: String::new(),
+            plasma_profile: String::new(),
+            shared_cache_bytes: 0,
+            hot_cache_bytes: 0,
             producer: None,
             rpc: RPCConfig::default(),
             net: NetConfig::default(),
         }
     }
 
-    /// Resolves `data_path`, `wallet_path`, and `genesis_file` to absolute paths in place
-    /// (`Config.MakePathsAbsolute`).
-    ///
-    /// A leading `"~"` is expanded for `wallet_path` and `genesis_file` only; `data_path`
-    /// is resolved via `abs_path` without tilde expansion (matching Go).
-    pub fn make_paths_absolute(&mut self) -> Result<(), NodeError> {
-        if self.data_path.is_empty() {
-            self.data_path = default_data_dir();
-        } else {
-            self.data_path = abs_path(&self.data_path)?;
-        }
+    /// Refuses settings no node can run with (go-zenon-v1 `Config.Validate`). An unknown `LogLevel`
+    /// is none of them: it means `info`.
+    pub fn validate(&self) -> Result<(), NodeError> {
+        let invalid = |reason: String| Err(NodeError::InvalidConfig(reason));
+        let (net, rpc) = (&self.net, &self.rpc);
 
-        if self.wallet_path.is_empty() {
-            self.wallet_path = PathBuf::from(&self.data_path)
-                .join(DEFAULT_WALLET_DIR)
-                .to_string_lossy()
-                .into_owned();
-        } else {
-            let expanded = replace_home_variable(&self.wallet_path);
-            self.wallet_path = abs_path(&expanded)?;
+        let backend = P2pBackend::from(net.p2p_backend.as_str());
+        if backend.normalized().is_none() {
+            let backend = go_quote(backend.as_str());
+            return invalid(format!("unsupported P2PBackend {backend}"));
         }
-
-        if !self.genesis_file.is_empty() {
-            let expanded = replace_home_variable(&self.genesis_file);
-            self.genesis_file = abs_path(&expanded)?;
+        for (name, port) in [
+            ("Net.ListenPort", net.listen_port),
+            ("RPC.HTTPPort", rpc.http_port),
+            ("RPC.WSPort", rpc.ws_port),
+        ] {
+            if u16::try_from(port).is_err() {
+                return invalid(format!("invalid {name} {port}"));
+            }
         }
-
+        let peer_limits = [
+            net.max_peers,
+            net.max_pending_peers,
+            net.min_peers,
+            net.min_connected_peers,
+        ];
+        if peer_limits.iter().any(|&limit| limit < 0) {
+            return invalid("negative peer limit".into());
+        }
+        if self.shared_cache_bytes < 0 || self.hot_cache_bytes < 0 {
+            return invalid("negative cache size".into());
+        }
+        if PlasmaProfile::from_name(&self.plasma_profile).is_none() {
+            let profile = go_quote(&self.plasma_profile);
+            return invalid(format!(
+                "unsupported PlasmaProfile {profile} (want default, flat, stress, or high)"
+            ));
+        }
         Ok(())
     }
 
-    /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`).
-    pub fn make_zenon_config(
-        &self,
-        wallet_manager: &mut WalletManager,
-    ) -> Result<ZenonConfig, NodeError> {
-        self.make_zenon_config_with_params(wallet_manager, Arc::new(ProtocolParams::default()))
+    /// Expands `~` in every configured path, cleans it, and fills in the default directories, name
+    /// and log level (go-zenon-v1 `Config.Normalize`). A relative path stays relative.
+    ///
+    /// Go does this after reading the config file, after the flags, and in `node.New`. More than
+    /// once matters: `./~/a` is cleaned to `~/a`, which the next time is below the home directory.
+    pub fn normalize(&mut self) {
+        self.normalize_in(&home_dir());
     }
 
-    /// Builds [`ZenonConfig`] with explicit per-instance [`ProtocolParams`].
-    pub fn make_zenon_config_with_params(
-        &self,
-        wallet_manager: &mut WalletManager,
-        params: Arc<ProtocolParams>,
-    ) -> Result<ZenonConfig, NodeError> {
-        let pillar_coinbase = self.parse_producer(wallet_manager)?;
-        let genesis_config = self.make_genesis_config()?;
-        Ok(ZenonConfig {
-            min_peers: self.net.min_peers.max(0) as usize,
-            min_connected_peers: self.net.min_connected_peers.max(0) as usize,
+    fn normalize_in(&mut self, home: &str) {
+        let normalize = |path: &mut String| {
+            if !path.is_empty() {
+                *path = go_filepath_clean(&expand_path_in(path, home));
+            }
+        };
+        if self.data_path.is_empty() {
+            self.data_path = default_data_dir();
+        }
+        normalize(&mut self.data_path);
+        normalize(&mut self.wallet_path);
+        self.wallet_path = self.wallet_dir();
+        normalize(&mut self.genesis_file);
+        if let Some(producer) = &mut self.producer {
+            normalize(&mut producer.key_file_path);
+        }
+        if let Some(dir) = &mut self.net.peerstore_dir {
+            normalize(dir);
+        }
+        if self.name.is_empty() {
+            self.name = DEFAULT_NODE_NAME.into();
+        }
+        if self.log_level.is_empty() {
+            self.log_level = DEFAULT_LOG_LEVEL.into();
+        }
+    }
+
+    /// The configured cache sizes over the default ones. Like in go-zenon-v1, a state cache is not
+    /// larger than the page cache.
+    pub(crate) fn store_config(&self) -> zenon_store::StoreConfig {
+        let mut store = zenon_store::StoreConfig::default();
+        if self.shared_cache_bytes > 0 {
+            store.redb_cache_bytes = count(self.shared_cache_bytes);
+        }
+        if self.hot_cache_bytes > 0 {
+            store.hot_cache_bytes = count(self.hot_cache_bytes);
+        }
+        store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
+        store
+    }
+
+    /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`), for a config
+    /// that [`Config::validate`] accepts.
+    pub fn make_zenon_config(&self) -> ZenonConfig {
+        let net = self.make_net_config();
+        let peer_dirs = [
+            ("network", net.node_database),
+            ("libp2p-peerstore", net.peerstore_dir),
+        ];
+        ZenonConfig {
+            min_peers: slots(self.net.min_peers),
+            min_connected_peers: slots(self.net.min_connected_peers),
             data_dir: PathBuf::from(&self.data_path),
-            producing_key_pair: pillar_coinbase.map(Arc::new),
-            genesis_config: Some(genesis_config),
-            max_subscriptions: self.rpc.max_subscriptions.max(0) as usize,
-            params,
-            fatal_policy: NodeFatalPolicy::default(),
-            fatal_handler: None,
-            store_config: production_store_config(),
-        })
-    }
-
-    /// Loads the configured genesis file or falls back to the embedded genesis
-    /// (`Config.makeGenesisConfig`).
-    pub fn make_genesis_config(&self) -> Result<Arc<dyn Genesis>, NodeError> {
-        if !self.genesis_file.is_empty() {
-            let path = &self.genesis_file;
-            match read_genesis_config_from_file(Path::new(path)) {
-                Ok(Some(genesis_cfg)) => {
-                    println!("Loaded a valid genesis config from path '{path}'");
-                    zinfo!(target: targets::NODE, "loaded a valid genesis config");
-                    return Ok(genesis_cfg);
-                }
-                Ok(None) => {
-                    return Err(NodeError::Other(format!(
-                        "invalid genesis file {path:?}: empty genesis config"
-                    )));
-                }
-                Err(err) => {
-                    zerror!(target: targets::NODE, reason = %err, "no valid genesis file");
-                    println!("no valid genesis file. Reason: '{err}'. Stopping ...");
-                    return Err(NodeError::Other(format!(
-                        "invalid genesis file {path:?}: {err}"
-                    )));
-                }
-            }
-        }
-
-        match make_embedded_genesis_config() {
-            Ok(genesis_cfg) => {
-                zinfo!(target: targets::NODE, "using embedded genesis");
-                Ok(genesis_cfg)
-            }
-            Err(err) if err.kind() == GenesisErrorKind::NoEmbeddedGenesis => {
-                zerror!(target: targets::NODE, "no embedded genesis found and no genesis was specified");
-                Err(NodeError::Other(
-                    "no embedded genesis and no genesis file specified".into(),
-                ))
-            }
-            Err(err) => Err(NodeError::Other(err.to_string())),
+            peer_dirs: peer_dirs
+                .into_iter()
+                .filter(|(_, dir)| !dir.is_empty())
+                .map(|(name, dir)| (name, dir.into()))
+                .collect(),
+            genesis_config: None,
+            genesis_file: self.genesis_file.clone(),
+            plasma_profile: self.plasma_profile.clone(),
+            max_subscriptions: count(self.rpc.max_subscriptions),
+            params: None,
+            store_config: self.store_config(),
         }
     }
 
-    /// Unlocks and derives the configured pillar producing [`KeyPair`] (`Config.parseProducer`).
+    /// Opens the producer keyfile and derives the [`KeyPair`] of `Producer.Address`, or without an
+    /// address the one of `Producer.Index` (go-zenon-v1 `Node.initProducerKey`).
     pub fn parse_producer(
         &self,
         wallet_manager: &mut WalletManager,
@@ -381,167 +433,132 @@ impl Config {
             return Ok(None);
         };
 
-        if let Err(err) = wallet_manager.get_key_file(&producer.key_file_path) {
-            zerror!(target: targets::NODE, key_file_path = %producer.key_file_path, reason = %err, "unable to get keyFile");
-            return Err(NodeError::Other(err.to_string()));
-        }
-        if let Err(err) = wallet_manager.unlock(&producer.key_file_path, producer.password.expose())
-        {
-            zerror!(target: targets::NODE, key_file_path = %producer.key_file_path, reason = %err, "unable to unlock keyFile");
-            return Err(NodeError::Other(err.to_string()));
-        }
-
-        if producer.address.is_empty() {
-            return Err(NodeError::Other(
-                "unable to parse producer address. Reason:missing".into(),
+        if producer.key_file_path.is_empty() {
+            return Err(NodeError::InvalidConfig(
+                "Producer.KeyFilePath is required when Producer is configured".into(),
             ));
         }
-        let address = Address::parse(&producer.address).map_err(|err| {
-            NodeError::Other(format!("unable to parse producer address. Reason:{err}"))
-        })?;
-
         let key_store = wallet_manager
-            .get_key_store(&producer.key_file_path)
-            .map_err(|err| NodeError::Other(err.to_string()))?;
+            .open(&producer.key_file_path, producer.password.expose())
+            .map_err(|err| {
+                NodeError::Other(format!(
+                    "node: open producer keyfile {}: {err}",
+                    go_quote(&producer.key_file_path)
+                ))
+            })?;
 
-        let (_path, key_pair) = key_store
-            .derive_for_index_path(producer.index)
-            .map_err(|err| NodeError::Other(err.to_string()))?;
-
-        if key_pair.address != address {
-            return Err(NodeError::Other(format!(
-                "producer address doesn't match. Expected {address} but got {}",
-                key_pair.address
-            )));
+        let index = producer.index;
+        let derive = || {
+            let key_pair = key_store.derive_for_index(index);
+            key_pair.map_err(|err| {
+                NodeError::Other(format!("node: derive producer index {index}: {err}"))
+            })
+        };
+        if producer.address.is_empty() {
+            return derive().map(Some);
         }
-
+        let address = Address::parse(&producer.address).map_err(|err| {
+            let address = go_quote(&producer.address);
+            NodeError::Other(format!("node: invalid Producer.Address {address}: {err}"))
+        })?;
+        let key_pair = derive()?;
+        if key_pair.address == address {
+            return Ok(Some(key_pair));
+        }
+        drop(key_pair);
+        let (key_pair, _) = key_store.find_address(address).map_err(|err| {
+            NodeError::Other(format!(
+                "node: producer address {address} not found in keyfile: {err}"
+            ))
+        })?;
         Ok(Some(key_pair))
     }
 
-    /// Derives the wallet manager configuration (`Config.makeWalletConfig`).
-    pub fn make_wallet_config(&self) -> WalletConfig {
-        WalletConfig {
-            wallet_dir: self.wallet_path.clone(),
-            max_search_index: zenon_wallet::DEFAULT_MAX_INDEX,
+    /// The wallet directory; `<DataPath>/wallet` unless configured. The default one is cleaned even
+    /// where `DataPath` is not yet, because it is compared with the configured one.
+    pub fn wallet_dir(&self) -> String {
+        if self.wallet_path.is_empty() {
+            return go_filepath_join(&self.data_path, DEFAULT_WALLET_DIR);
         }
+        self.wallet_path.clone()
     }
 
-    /// Derives the P2P networking configuration (`Config.makeNetConfig`).
+    /// Derives the P2P networking configuration (`Config.makeNetConfig`) from a config that
+    /// [`Config::validate`] accepts.
     pub fn make_net_config(&self) -> Net {
-        let network_data_dir = PathBuf::from(&self.data_path).join(DEFAULT_NET_DIR_NAME);
-        let private_key_file = PathBuf::from(&self.data_path).join(DEFAULT_NET_PRIVATE_KEY_FILE);
-
-        let peerstore_dir = match &self.net.peerstore_dir {
-            Some(override_dir) => override_dir.clone(),
-            None => network_data_dir
-                .join(DEFAULT_PEERSTORE_DIR_NAME)
-                .to_string_lossy()
-                .into_owned(),
+        let node_database = match &self.net.peerstore_dir {
+            Some(dir) => dir.clone(),
+            None => go_filepath_join(&self.data_path, DEFAULT_NET_DIR_NAME),
+        };
+        let peerstore_dir = if node_database.is_empty() {
+            String::new()
+        } else {
+            go_filepath_join(&node_database, DEFAULT_PEERSTORE_DIR_NAME)
         };
 
         Net {
             private_key: None,
-            private_key_file: private_key_file.to_string_lossy().into_owned(),
-            max_peers: self.net.max_peers.max(0) as usize,
-            max_pending_peers: self.net.max_pending_peers.max(0) as usize,
-            min_connected_peers: self.net.min_connected_peers.max(0) as usize,
-            name: format!("{} {}", metadata::VERSION, self.name),
+            private_key_file: go_filepath_join(&self.data_path, DEFAULT_NET_PRIVATE_KEY_FILE),
+            max_peers: slots(self.net.max_peers),
+            max_pending_peers: slots(self.net.max_pending_peers),
+            min_peers: slots(self.net.min_peers),
+            min_connected_peers: slots(self.net.min_connected_peers),
+            name: self.name.clone(),
             seeders: self.net.seeders.clone(),
             bootstrap_peers: self.net.bootstrap_peers.clone(),
             nat_port_map: self.net.nat_port_map,
             peerstore_dir,
-            node_database: network_data_dir.to_string_lossy().into_owned(),
+            node_database,
             p2p_backend: P2pBackend::from(self.net.p2p_backend.as_str()),
             listen_addr: self.net.listen_host.clone(),
-            listen_port: self.net.listen_port.clamp(0, i64::from(u16::MAX)) as u16,
+            listen_port: self.net.listen_port as u16,
         }
     }
 
-    /// Returns the `"host:port"` the HTTP RPC server listens on, or `""` when no HTTP host is
-    /// configured or the host is malformed (`Config.HTTPEndpoint`).
+    /// Returns the `"host:port"` the HTTP RPC server listens on, or `""` when the host is
+    /// malformed (`Config.HTTPEndpoint`).
     pub fn http_endpoint(&self) -> String {
-        if self.rpc.http_host.is_empty() {
-            return String::new();
-        }
-        join_host_port(&self.rpc.http_host, self.rpc.http_port).unwrap_or_default()
+        join_host_port(self.rpc.http_listen_host(), self.rpc.http_port).unwrap_or_default()
     }
 
-    /// Returns the `"host:port"` the WebSocket RPC server listens on, or `""` when no WS host
-    /// is configured or the host is malformed (`Config.WSEndpoint`).
+    /// Returns the `"host:port"` the WebSocket RPC server listens on, or `""` when the host is
+    /// malformed (`Config.WSEndpoint`).
     pub fn ws_endpoint(&self) -> String {
-        if self.rpc.ws_host.is_empty() {
-            return String::new();
-        }
-        join_host_port(&self.rpc.ws_host, self.rpc.ws_port).unwrap_or_default()
+        join_host_port(self.rpc.ws_listen_host(), self.rpc.ws_port).unwrap_or_default()
     }
 }
 
-fn abs_path(p: &str) -> Result<String, NodeError> {
-    let path = Path::new(p);
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    Ok(clean_path(&joined).to_string_lossy().into_owned())
+/// A configured limit or size, zero for a negative one. One that this machine has no number for is
+/// as good as none.
+pub(crate) fn count(limit: i64) -> usize {
+    usize::try_from(limit.max(0)).unwrap_or(usize::MAX)
 }
 
-fn clean_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
+/// A configured limit, as far as a semaphore can count.
+pub(crate) fn slots(limit: i64) -> usize {
+    count(limit).min(Semaphore::MAX_PERMITS)
 }
 
-/// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting
-/// empty (`"[]"`), unbalanced, or nested brackets (`node.normalizeListenHost`).
-pub fn normalize_listen_host(host: &str) -> Option<&str> {
-    if host.is_empty() {
-        return Some("");
-    }
-    if host.starts_with('[') {
-        if !host.ends_with(']') {
-            return None;
-        }
-        let inner = &host[1..host.len() - 1];
-        if inner.is_empty() || inner.contains(['[', ']']) {
-            return None;
-        }
-        return Some(inner);
-    }
-    if host.contains(['[', ']']) {
-        return None;
-    }
-    Some(host)
-}
-
-/// Builds a `"host:port"` listen address handling IPv4, hostnames, and IPv6 literals (both raw
-/// and pre-bracketed), rejecting malformed bracketed inputs (`node.joinHostPort`).
+/// The address that go-zenon-v1 listens on for `host` and `port`, which it passes on through
+/// `net.JoinHostPort`. So an IPv6 address is configured without brackets: `[::1]` is an error.
+/// Brackets around anything else have no meaning, and `[]` stands for all addresses.
 pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
-    let Some(normalized) = normalize_listen_host(host) else {
-        return Err(NodeError::Other(format!("malformed listen host {host:?}")));
-    };
-    if normalized.contains(':') || normalized.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-        Ok(format!("[{normalized}]:{port}"))
-    } else {
-        Ok(format!("{normalized}:{port}"))
-    }
+    let address = go_join_host_port(host, port);
+    let (host, port) = go_split_host_port(&address)
+        .map_err(|err| NodeError::Other(format!("listen tcp: {err}")))?;
+    Ok(go_join_host_port(host, port))
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    #[cfg(unix)]
+    use serde_json::Value;
+
     use super::*;
-    use std::fs;
-    use std::net::ToSocketAddrs;
-    use zenon_common::fs_lock::ScratchDir as TempDir;
 
     const SENTINEL: &str = "sentinel-producer-password-7f3a";
 
@@ -556,37 +573,188 @@ mod tests {
         cfg
     }
 
-    /// Port of Go `TestMakeNetConfig_PeerstoreDirResolution` (`node/config_test.go:13-55`).
+    /// go-zenon-v1 `EffectivePeerstoreDir` and `EffectiveLibp2pPeerstoreDir`: `PeerstoreDir` holds
+    /// the databases of both backends. (In go-zenon it was the one of libp2p itself.)
     #[test]
     fn test_make_net_config_peerstore_dir_resolution() {
-        let cases = [
-            ("omitted falls back to default path", None, None),
-            (
-                "explicit empty string disables persistence",
-                Some(String::new()),
-                Some(String::new()),
-            ),
-            (
-                "explicit custom path is used verbatim",
-                Some("/custom/peerstore/path".to_string()),
-                Some("/custom/peerstore/path".to_string()),
-            ),
-        ];
-
-        for (name, peerstore_dir, want_persisted) in cases {
+        for (peerstore_dir, node_db, peer_db) in [
+            (None, "/data/network", "/data/network/libp2p-peerstore"),
+            (Some(""), "", ""),
+            (Some("/peers"), "/peers", "/peers/libp2p-peerstore"),
+        ] {
             let mut c = default_node_config();
             c.data_path = "/data".into();
-            c.net.peerstore_dir = peerstore_dir.clone();
-            let net_cfg = c.make_net_config();
+            c.net.peerstore_dir = peerstore_dir.map(Into::into);
+            let net = c.make_net_config();
+            let got = (Path::new(&net.node_database), Path::new(&net.peerstore_dir));
+            assert_eq!(got, (Path::new(node_db), Path::new(peer_db)));
+        }
+    }
 
-            let want = want_persisted.unwrap_or_else(|| {
-                PathBuf::from("/data")
-                    .join(DEFAULT_NET_DIR_NAME)
-                    .join(DEFAULT_PEERSTORE_DIR_NAME)
-                    .to_string_lossy()
-                    .into_owned()
+    /// Other nodes see `Name` as it is configured. (go-zenon puts its version before it.)
+    #[test]
+    fn peers_are_told_the_configured_name() {
+        let mut c = default_node_config();
+        assert_eq!(c.make_net_config().name, "znn-node");
+        c.name = "v1.2 pillar".into();
+        assert_eq!(c.make_net_config().name, "v1.2 pillar");
+    }
+
+    /// Every path of the config, against what the real go-zenon-v1 makes of it
+    /// (`tools/go-v1-config/run.sh`).
+    #[cfg(unix)]
+    #[test]
+    fn paths_are_normalized_like_go_v1() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/go_v1_config_paths.json"))
+                .unwrap();
+        let normalized = |path: &str, home: &str| {
+            let mut cfg = Config::zero();
+            cfg.data_path = if path.is_empty() { "d/" } else { path }.into();
+            cfg.wallet_path = path.into();
+            cfg.genesis_file = path.into();
+            cfg.net.peerstore_dir = Some(path.into());
+            cfg.producer = Some(ProducerConfig {
+                key_file_path: path.into(),
+                ..ProducerConfig::default()
             });
-            assert_eq!(net_cfg.peerstore_dir, want, "{name}");
+            cfg.normalize_in(home);
+            let net = cfg.make_net_config();
+            let mut defaults = Config::zero();
+            defaults.data_path = if path.is_empty() { "d/" } else { path }.into();
+            defaults.normalize_in(home);
+            let default_net = defaults.make_net_config();
+            serde_json::json!({
+                "path": path,
+                "expanded": expand_path_in(path, home),
+                "data_path": cfg.data_path,
+                "wallet_path": cfg.wallet_path,
+                "genesis_file": cfg.genesis_file,
+                "key_file_path": cfg.producer.unwrap().key_file_path,
+                "peerstore_dir": cfg.net.peerstore_dir,
+                "node_db_dir": net.node_database,
+                "peer_db_dir": net.peerstore_dir,
+                "defaults": {
+                    "wallet_path": defaults.wallet_path,
+                    "node_db_dir": default_net.node_database,
+                    "peer_db_dir": default_net.peerstore_dir,
+                    "network_key": default_net.private_key_file,
+                },
+            })
+        };
+        let home = fixture["home"].as_str().unwrap();
+        for (section, home) in [("paths", home), ("no_home", "")] {
+            let cases = fixture[section].as_array().unwrap();
+            assert_eq!(cases.len(), 25, "{section}");
+            for case in cases {
+                let path = case["path"].as_str().unwrap();
+                assert_eq!(normalized(path, home), *case, "{section}");
+            }
+        }
+        assert_eq!(normalized("", home), fixture["unset"]);
+    }
+
+    /// go-zenon-v1 `resolvePebbleSizing`: `0` is the default size, and the hot cache is not larger
+    /// than the shared one.
+    #[test]
+    fn cache_sizes_reach_the_store() {
+        let sizes = |shared, hot| {
+            let mut cfg = default_node_config();
+            cfg.shared_cache_bytes = shared;
+            cfg.hot_cache_bytes = hot;
+            let store = cfg.make_zenon_config().store_config;
+            (store.redb_cache_bytes, store.hot_cache_bytes)
+        };
+        let store = zenon_store::StoreConfig::default();
+        let (shared, hot) = (store.redb_cache_bytes, store.hot_cache_bytes);
+        assert_eq!(sizes(0, 0), (shared, hot));
+        assert_eq!(sizes(9000, 0), (9000, 9000));
+        assert_eq!(sizes(9000, 700), (9000, 700));
+        assert_eq!(sizes(9000, 9001), (9000, 9000));
+        assert_eq!(sizes(0, 700), (shared, 700));
+        assert_eq!(sizes(0, shared as i64 + 1), (shared, shared));
+    }
+
+    /// The settings of `cfg` by the path that `go_v1_config_overlay.json` has for them.
+    #[cfg(unix)]
+    fn settings(cfg: &Config) -> BTreeMap<String, Value> {
+        fn walk(path: &str, value: Value, out: &mut BTreeMap<String, Value>) {
+            match value {
+                Value::Object(section) => {
+                    for (key, value) in section {
+                        walk(&format!("{path}.{key}"), value, out);
+                    }
+                }
+                value => {
+                    out.insert(path.into(), value);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk("Config", serde_json::to_value(cfg).unwrap(), &mut out);
+        if let Some(producer) = &cfg.producer {
+            let password = producer.password.expose().into();
+            out.insert("Config.Producer.Password".into(), password);
+        }
+        let hosts = out.remove("Config.RPC.HTTPVirtualHosts").unwrap();
+        out.insert("HTTPVirtualHosts".into(), hosts);
+        if cfg.net.peerstore_dir.is_none() {
+            out.remove("Config.Net.PeerstoreDir");
+        }
+        out.insert("HTTPHost".into(), cfg.rpc.http_listen_host().into());
+        out.insert("WSHost".into(), cfg.rpc.ws_listen_host().into());
+        out
+    }
+
+    /// Every config file of the fixture, against what the real go-zenon-v1 makes of it
+    /// (`tools/go-v1-config/run.sh`).
+    #[cfg(unix)]
+    #[test]
+    fn config_files_are_read_like_go_v1() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/go_v1_config_overlay.json"
+        ))
+        .unwrap();
+        let home = fixture["home"].as_str().unwrap();
+        let mut base = default_node_config();
+        base.data_path = "/base".into();
+        base.wallet_path = "/base/wallet".into();
+
+        let go_settings = |changed: Option<&Value>| {
+            let mut settings: BTreeMap<String, Value> =
+                serde_json::from_value(fixture["base"].clone()).unwrap();
+            if let Some(changed) = changed {
+                settings.extend(changed.as_object().unwrap().clone());
+            }
+            // The server's list says more: it has the default one in place of null.
+            settings.remove("Config.RPC.HTTPVirtualHosts");
+            if settings.contains_key("Config.Producer.Address") {
+                settings.remove("Config.Producer");
+            }
+            for (path, value) in &mut settings {
+                // A list that is not set is null in Go and empty here.
+                if value.is_null() && path != "Config.Producer" {
+                    *value = Value::Array(Vec::new());
+                }
+            }
+            settings
+        };
+        assert_eq!(settings(&base), go_settings(None));
+
+        let files = fixture["files"].as_array().unwrap();
+        assert_eq!(files.len(), 574);
+        for file in files {
+            let raw = match &file["hex"] {
+                Value::String(hex) => zenon_common::encoding::hex::decode_hex(hex).unwrap(),
+                _ => file["json"].as_str().unwrap_or_default().into(),
+            };
+            let mut cfg = base.clone();
+            let error = cfg.apply_json_overlay_in(&raw, home).err();
+            let error = error.map(|err| Value::from(err.to_string()));
+            assert_eq!(error.as_ref(), file.get("error"), "{file}");
+            if error.is_none() {
+                assert_eq!(settings(&cfg), go_settings(file.get("is")), "{file}");
+            }
         }
     }
 
@@ -734,44 +902,6 @@ mod tests {
         assert_eq!(fresh.rpc.http_virtual_hosts, original_vhosts);
     }
 
-    /// Port of Go `TestMakeGenesisConfig_InvalidFile_ReturnsError`
-    /// (`node/config_genesis_test.go:11-21`).
-    #[test]
-    fn test_make_genesis_config_invalid_file_returns_error() {
-        let dir = TempDir::new("zenon-node-config").expect("tempdir");
-        let mut cfg = default_node_config();
-        cfg.genesis_file = dir
-            .path()
-            .join("nonexistent-genesis.json")
-            .to_string_lossy()
-            .into_owned();
-        assert!(cfg.make_genesis_config().is_err());
-    }
-
-    /// Port of Go `TestMakeGenesisConfig_EmptyPath_UsesEmbedded`
-    /// (`node/config_genesis_test.go:23-33`).
-    #[test]
-    fn test_make_genesis_config_empty_path_uses_embedded() {
-        let mut cfg = default_node_config();
-        cfg.genesis_file.clear();
-        let embedded = cfg
-            .make_genesis_config()
-            .expect("embedded genesis must load");
-        assert_eq!(embedded.chain_identifier(), 1);
-    }
-
-    /// Port of Go `TestMakeGenesisConfig_MalformedFile_ReturnsError`
-    /// (`node/config_genesis_test.go:35-48`).
-    #[test]
-    fn test_make_genesis_config_malformed_file_returns_error() {
-        let dir = TempDir::new("zenon-node-config").expect("tempdir");
-        let bad_path = dir.path().join("genesis.json");
-        fs::write(&bad_path, br#"{"invalid": true}"#).expect("write malformed");
-        let mut cfg = default_node_config();
-        cfg.genesis_file = bad_path.to_string_lossy().into_owned();
-        assert!(cfg.make_genesis_config().is_err());
-    }
-
     /// Port of Go `TestProducerPasswordIsRedactedWhenFormatted` (`node/secret_test.go:27-76`).
     #[test]
     fn test_producer_password_is_redacted_when_formatted() {
@@ -824,7 +954,8 @@ mod tests {
         let raw_in = format!(
             r#"{{"Producer":{{"Address":"a","KeyFilePath":"k","Password":"{SENTINEL}"}}}}"#
         );
-        let parsed: Config = serde_json::from_str(&raw_in).expect("parse secret");
+        let mut parsed = default_node_config();
+        parsed.apply_json_overlay(raw_in.as_bytes()).unwrap();
         assert_eq!(
             parsed.producer.as_ref().unwrap().password.expose(),
             SENTINEL
@@ -941,7 +1072,10 @@ mod tests {
     fn test_secret_encoded_form_decodes_to_marker() {
         let cfg = producer_config();
         let pretty = serde_json::to_string_pretty(&cfg).expect("marshal pretty");
-        let decoded_from_redacted: Config = serde_json::from_str(&pretty).expect("unmarshal");
+        let mut decoded_from_redacted = default_node_config();
+        decoded_from_redacted
+            .apply_json_overlay(pretty.as_bytes())
+            .unwrap();
         assert_eq!(
             decoded_from_redacted
                 .producer
@@ -953,110 +1087,16 @@ mod tests {
         );
     }
 
-    /// Port of Go `TestHTTPEndpoint_JoinHostPort` (`node/endpoint_test.go:10-33`).
     #[test]
-    fn test_http_endpoint_join_host_port() {
-        let http_cases = [
-            ("127.0.0.1", 35997, "127.0.0.1:35997"),
-            ("0.0.0.0", 35997, "0.0.0.0:35997"),
-            ("localhost", 35997, "localhost:35997"),
-            ("::1", 35997, "[::1]:35997"),
-            ("::", 35997, "[::]:35997"),
-            ("[::1]", 35997, "[::1]:35997"),
-            ("[::]", 35997, "[::]:35997"),
-        ];
-        for (host, port, want) in http_cases {
-            let mut c = default_node_config();
-            c.rpc.http_host = host.into();
-            c.rpc.http_port = port;
-            assert_eq!(c.http_endpoint(), want);
-            if host != "localhost" {
-                assert!(want.to_socket_addrs().is_ok(), "invalid addr {want}");
-            }
-        }
-    }
-
-    /// Port of Go `TestWSEndpoint_JoinHostPort` (`node/endpoint_test.go:35-56`).
-    #[test]
-    fn test_ws_endpoint_join_host_port() {
-        for (host, port, want) in [
-            ("127.0.0.1", 35997, "127.0.0.1:35997"),
-            ("::1", 35997, "[::1]:35997"),
-            ("[::1]", 35997, "[::1]:35997"),
-        ] {
-            let mut c = default_node_config();
-            c.rpc.ws_host = host.into();
-            c.rpc.ws_port = port;
-            assert_eq!(c.ws_endpoint(), want);
-        }
-    }
-
-    /// Port of Go `TestJoinHostPort_MalformedBrackets` (`node/endpoint_test.go:58-73`).
-    #[test]
-    fn test_join_host_port_malformed_brackets() {
-        let cases = [
-            ("double-nested brackets", "[[]]", 35997),
-            ("only open bracket", "[[", 35997),
-            ("only close bracket", "]]", 35997),
-            ("nested IPv6 wildcard", "[[::]]", 35997),
-            ("unclosed IPv6 wildcard", "[::", 35997),
-            ("truncated IPv4 wildcard", "[0.0.0.0", 35997),
-            ("trailing bracket on IPv4 wildcard", "0.0.0.0]", 35997),
-            ("empty brackets", "[]", 35997),
-        ];
-        for (name, host, port) in cases {
-            assert!(
-                normalize_listen_host(host).is_none(),
-                "{name}: normalize_listen_host({host:?}) should reject"
-            );
-            let res = join_host_port(host, port);
-            assert!(
-                res.is_err(),
-                "{name}: join_host_port({host:?}, {port}) unexpectedly returned {res:?}"
-            );
-            let err_msg = res.unwrap_err().to_string();
-            assert!(
-                !err_msg.is_empty(),
-                "{name}: error message must be non-empty"
-            );
-        }
-    }
-
-    /// Port of Go `TestNormalizeListenHost` (`node/endpoint_test.go:108-131`).
-    #[test]
-    fn test_normalize_listen_host() {
-        let rejected = [
-            "[]", "[[]]", "[[::]]", "[", "]]", "[[", "[::", "[0.0.0.0", "0.0.0.0]",
-        ];
-        for host in rejected {
-            let got = normalize_listen_host(host);
-            assert!(
-                got.is_none(),
-                "normalize_listen_host({host:?}) = {got:?}, want None"
-            );
-        }
-
-        let accepted = [
-            ("", ""),
-            ("127.0.0.1", "127.0.0.1"),
-            ("localhost", "localhost"),
-            ("::1", "::1"),
-            ("[::1]", "::1"),
-            ("::", "::"),
-            ("[::]", "::"),
-            ("0.0.0.0", "0.0.0.0"),
-        ];
-        for (host, want) in accepted {
-            let got = normalize_listen_host(host);
-            assert!(
-                got.is_some(),
-                "normalize_listen_host({host:?}) rejected, want Some({want:?})"
-            );
-            assert_eq!(
-                got.unwrap(),
-                want,
-                "normalize_listen_host({host:?}) mismatch"
-            );
-        }
+    fn rpc_endpoints_are_those_of_the_configured_hosts() {
+        let mut c = default_node_config();
+        (c.rpc.http_host, c.rpc.http_port) = ("::1".into(), 35997);
+        (c.rpc.ws_host, c.rpc.ws_port) = ("[127.0.0.1]".into(), 35998);
+        assert_eq!(c.http_endpoint(), "[::1]:35997");
+        assert_eq!(c.ws_endpoint(), "127.0.0.1:35998");
+        // An empty host is the default one for the RPC servers.
+        (c.rpc.http_host, c.rpc.ws_host) = ("".into(), "[::1]".into());
+        assert_eq!(c.http_endpoint(), "127.0.0.1:35997");
+        assert_eq!(c.ws_endpoint(), "");
     }
 }

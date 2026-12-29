@@ -1,0 +1,157 @@
+package protocol
+
+// Generator for the zenon-rs file crates/zenon-protocol/tests/vectors/request_budget.txt.
+//
+// It runs random sequences of charges through the real RequestBudget and records after each
+// charge the outcome, how long it waited, and what both buckets hold. The rates are 1,000 times
+// the default ones and the longest wait 1/1,000 of it, as AdmitOrPace really sleeps. The second
+// sequence has a quarter of the debt: with all of it, SettlePostWork never waits.
+//
+// Regenerate: copy this file (without the .txt suffix) into internal/protocol/ of a
+// go-zenon-v1 checkout and run
+//   REQUEST_BUDGET_VECTORS_OUT=/abs/path/request_budget.txt \
+//     go test ./internal/protocol -run TestGenerateRequestBudgetVectors -count=1
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// sleepingClock stands still, except that its second reading of a step, which follows the sleep,
+// is late by the time slept.
+type sleepingClock struct {
+	now    time.Time
+	sleep  time.Duration
+	read   int
+	waited time.Duration
+}
+
+func (c *sleepingClock) Now() time.Time {
+	c.read++
+	if c.read == 2 {
+		c.now = c.now.Add(c.sleep)
+		c.waited = c.sleep
+	}
+	return c.now
+}
+
+func TestGenerateRequestBudgetVectors(t *testing.T) {
+	out := os.Getenv("REQUEST_BUDGET_VECTORS_OUT")
+	if out == "" {
+		t.Skip("REQUEST_BUDGET_VECTORS_OUT not set")
+	}
+	var b strings.Builder
+	rng := rand.New(rand.NewSource(1))
+	recordCharges(t, &b, rng, LookupBurst, ReplyBytesBurst)
+	recordCharges(t, &b, rng, LookupBurst/4, ReplyBytesBurst/4)
+	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func recordCharges(t *testing.T, b *strings.Builder, rng *rand.Rand, lookupMaxDebt, replyBytesMaxDebt uint64) {
+	cfg := BudgetConfig{
+		LookupRatePerSec:     LookupRatePerSec * 1_000,
+		LookupBurst:          LookupBurst,
+		LookupMaxDebt:        lookupMaxDebt,
+		ReplyBytesRatePerSec: ReplyBytesRatePerSec * 1_000,
+		ReplyBytesBurst:      ReplyBytesBurst,
+		ReplyBytesMaxDebt:    replyBytesMaxDebt,
+		MaxPaceWait:          DefaultMaxPaceWait / 1_000,
+	}
+	clock := &sleepingClock{now: time.Unix(1_700_000_000, 0)}
+	cfg.Clock = clock
+	rb := NewRequestBudget(cfg)
+
+	fmt.Fprintf(b, "config %d %d %d %d %d %d %d\n",
+		cfg.LookupRatePerSec, cfg.LookupBurst, cfg.LookupMaxDebt,
+		cfg.ReplyBytesRatePerSec, cfg.ReplyBytesBurst, cfg.ReplyBytesMaxDebt,
+		cfg.MaxPaceWait.Nanoseconds())
+
+	upTo := func(n uint64) uint64 { return uint64(rng.Int63n(int64(n) + 1)) }
+	lookups := func() uint64 {
+		switch rng.Intn(12) {
+		case 0:
+			return 0
+		case 1:
+			return LookupBurst + upTo(1)
+		case 2, 3:
+			return upTo(LookupBurst)
+		default:
+			return upTo(4_096)
+		}
+	}
+	replyBytes := func() uint64 {
+		switch rng.Intn(12) {
+		case 0:
+			return ReplyBytesBurst + upTo(1)
+		case 1, 2, 3:
+			return upTo(ReplyBytesBurst)
+		case 4, 5, 6:
+			return upTo(4 << 20)
+		default:
+			return 0
+		}
+	}
+	for i := 0; i < 1_000; i++ {
+		var advance time.Duration
+		switch rng.Intn(20) {
+		case 0:
+			advance = time.Duration(upTo(12_000_000))
+		case 1, 2, 3, 4, 5:
+			advance = time.Duration(upTo(500_000))
+		}
+		clock.now = clock.now.Add(advance)
+
+		op, a, r := "admit", lookups(), replyBytes()
+		switch rng.Intn(3) {
+		case 0:
+			op = "settle"
+			if rng.Intn(2) == 0 {
+				a = 0
+			}
+		case 1:
+			if rng.Intn(4) == 0 {
+				op = "charge"
+			}
+		}
+
+		// The sleep the step will ask for, from copies of the buckets.
+		look, reply := rb.lookups, rb.replyB
+		if elapsed := clock.now.Sub(rb.last); elapsed > 0 {
+			look.refill(elapsed)
+			reply.refill(elapsed)
+		}
+		clock.sleep, _ = reply.waitNeeded(r)
+		if op == "admit" {
+			if w, _ := look.waitNeeded(a); w > clock.sleep {
+				clock.sleep = w
+			}
+		}
+		clock.read, clock.waited = 0, 0
+
+		var err error
+		switch op {
+		case "admit":
+			err = rb.AdmitOrPace(context.Background(), a, r)
+		case "settle":
+			err = rb.SettlePostWork(context.Background(), a, r)
+		case "charge":
+			err = rb.Charge(a, r)
+		}
+		outcome := "ok"
+		if errors.Is(err, ErrRequestBudgetExceeded) {
+			outcome = "exceeded"
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(b, "%s %d %d %d %s %d %d %d\n", op, advance.Nanoseconds(), a, r,
+			outcome, clock.waited.Nanoseconds(), rb.lookups.tokens, rb.replyB.tokens)
+	}
+}

@@ -136,8 +136,8 @@ const config: Config = {
               href: 'https://github.com/0x3639/zenon-rs',
             },
             {
-              label: 'zenon-network/go-zenon',
-              href: 'https://github.com/zenon-network/go-zenon',
+              label: '0x3639/go-zenon-v1',
+              href: 'https://github.com/0x3639/go-zenon-v1',
             },
           ],
         },

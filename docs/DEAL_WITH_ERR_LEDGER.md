@@ -39,11 +39,11 @@ pub enum ExecError {
     RevertMsg(String),
 
     /// Deterministic VM execution abort (Go `common.DealWithErr` caught by `Supervisor` on
-    /// non-I/O errors: ABI/proto/RLP decode failure, `StoreError::NotFound` on mandatory state,
-    /// `SubBalance` underflow at `vm/vm_context/balance.go:23` / `balance.rs:23`, unexpected
+    /// non-I/O errors: ABI/key decode failure in a contract, `SubBalance` underflow at `vm/vm_context/balance.go:23` / `balance.rs:23`, unexpected
     /// numeric-bound overflow, or `ChainTicker` `tick > MAX_TICK` overflow).
     /// Action: DISCARD whole `FlatOverlay` (NEVER checkpoint reset!), return `Err` to caller,
-    /// EXCLUDE from `rejected_candidates` and peer quarantine (`sidechain_rejection.go:128`).
+    /// EXCLUDE from `rejected_candidates`. From an account-block it quarantines the delivering
+    /// peer (go-zenon-v1 `momentum_vm.go:187`).
     VmRunPanic(String),
 
     /// Local storage I/O error, CRC32 checksum mismatch, or corrupt B+Tree page
@@ -51,28 +51,41 @@ pub enum ExecError {
     /// Action: Halt/propagate fatal node storage error — NEVER peer-triggerable by untrusted
     /// wire/ABI/tx inputs!
     FatalStore(StoreError),
+
+    /// Any other failure of this node to read its own state (go-zenon-v1 `vmerr.InternalError`):
+    /// a snapshot that can't be opened, a closed or stale store, missing mandatory state, chain
+    /// state that does not decode.
+    /// Action: as for `VmRunPanic`, but it is neither a verdict on the block nor the fault of a peer.
+    Internal(String),
 }
 ```
 
 **Strict Non-Negotiable Dispatch Invariant:**
 1. **`StoreError::Io | StoreError::Corrupt` ONLY -> `ExecError::FatalStore`:** Only genuine local disk I/O, checksum, or corrupt B+Tree page faults may produce `FatalStore`.
-2. **All deterministic / logical / peer-reachable failures -> `ExecError::VmRunPanic`:** Pure ABI/proto/RLP/key decode errors, `StoreError::NotFound` on expected state, `SubBalance` underflow (`vm/vm_context/balance.go:23` / `crates/zenon-vm/src/vm_context/balance.rs:23`), unexpected `Uint<N>`/`Int<N>` overflow, and `ChainTicker` overflow (`tick > MAX_TICK`) MUST produce `ExecError::VmRunPanic` in VM context — NEVER `FatalStore` (no peer-triggerable node halt) and NEVER `Revert` (no silent consensus fork into status-2).
+2. **All deterministic / logical / peer-reachable failures -> `ExecError::VmRunPanic`:** Pure ABI/key decode errors in a contract, `SubBalance` underflow (`vm/vm_context/balance.go:23` / `crates/zenon-vm/src/vm_context/balance.rs:23`), unexpected `Uint<N>`/`Int<N>` overflow, and `ChainTicker` overflow (`tick > MAX_TICK`) MUST produce `ExecError::VmRunPanic` in VM context — NEVER `FatalStore` (no peer-triggerable node halt) and NEVER `Revert` (no silent consensus fork into status-2).
+   **What this node can't read of its own state -> `ExecError::Internal`** (§5.6), because a `VmRunPanic` of a user block quarantines the peer that delivered it.
 3. **Caller-Context Determinism Outside `Supervisor`:** Every helper reachable outside a `Supervisor` boundary (e.g., `consensus/chain_ticker.go:81,94`, `chain/*`, `vm/embedded/definition/*`, `vm/abi/abi.go:169`) returns typed `Result` and maps cleanly per caller context (`VM -> ExecError`, `RPC -> RpcError`, `Chain/Protocol -> StoreError`, `Background ticker -> LogError`, `Startup/Genesis -> StartupFatal`).
-4. **Whole-Overlay Discard on `VmRunPanic`:** On `ExecError::VmRunPanic`, `Supervisor` MUST discard the entire `FlatOverlay` (never partial checkpoint reset), return a non-remembered error matching Go `constants.ErrVmRunPanic` (`sidechain_rejection.go:128`), and neither poison `rejected_candidates` nor quarantine the delivering peer.
+4. **Whole-Overlay Discard on `VmRunPanic`:** On `ExecError::VmRunPanic`, `Supervisor` MUST discard the entire `FlatOverlay` (never partial checkpoint reset), return a non-remembered error matching Go `constants.ErrVmRunPanic` (`sidechain_rejection.go:128`), and never poison `rejected_candidates`. One from an account-block a user signed quarantines the delivering peer (go-zenon-v1 `momentum_vm.go:187`); one from a contract receive is the fault of this node.
 
-### 2.2 All 7 Retained `Supervisor` `recover()` / `catch_unwind` Defense-in-Depth Boundaries
+### 2.2 The 7 `Supervisor` Entry Points, And Which Of Them Recover A Panic
 
-Even after replacing every `deal_with_err` call with explicit `Result<_, ExecError>`, v2 **RETAINS** all `7` `std::panic::catch_unwind(AssertUnwindSafe(...))` boundaries at the exact `Supervisor` entry points of `go-zenon@175f3056` (`vm/supervisor.go` <-> `crates/zenon-vm/src/supervisor.rs`) so any unforeseen panic inside VM execution still discards the overlay cleanly and never poisons node state or crashes a Tokio worker:
+go-zenon recovered a panic at 7 entry points of `vm/supervisor.go`, and v2 kept a boundary at each of them. go-zenon-v1 recovers only the run of the VM on an account-block (`runSafe` at three places of `supervisor.go`, `generateChainedSafe` in `updater.go`). Any other panic in there ends its process: in the check of an account-block, in what is read for it, in its hash and signature, and in the check or the application of a momentum.
+
+So does ours now. A node that turns such a panic into an error does not import the momentum, and looks alive. Entry points 3, 4 and 7 run the VM on an account-block, and `run_vm` recovers a panic of it (`zenon_common::panics::recover`, a `catch_unwind` that also keeps the panic from stopping the node). The panic becomes `ExecError::VmRunPanic`, and the overlay is thrown away. 1, 2, 5 and 6 do not run it, and recover nothing.
+
+The check matters most: a block of a momentum is checked at 7, unless it is a contract receive that this node has executed before (1).
+
+A panic at 2 inside a reorg halts the chain first, because a branch is missing then (go-zenon-v1 `ReorgManager.applyLocked`). See 39 in `TEST_MIGRATION_LEDGER.md`.
 
 | # | Go `Supervisor` Entry Point (`go-zenon/vm/supervisor.go`) | Rust v1 Boundary (`crates/zenon-vm/src/supervisor.rs`) | Go Outcome on Panic | v2 Disposition |
 |---:|---|---|---|---|
-| 1 | `VerifyBlockInMomentum` (`vm/supervisor.go:149`) | `verify_block_in_momentum` (`supervisor.rs:246`) | Logs stack, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (whole overlay discarded) |
-| 2 | `ApplyMomentum` (`vm/supervisor.go:196`) | `apply_momentum` (`supervisor.rs:288`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (excluded from `rejected_candidates` & quarantine) |
-| 3 | `GenerateFromTemplate` (`vm/supervisor.go:236`) | `generate_from_template` (`supervisor.rs:317`) | Logs stack, `transaction = nil`, returns `constants.ErrVmRunPanic` (prevents producer goroutine crash on rollback invalidation) | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` |
-| 4 | `GenerateAutoReceive` (`vm/supervisor.go:267`) | `generate_auto_receive` (`supervisor.rs:340`) | Logs stack, `execution = nil`, returns `constants.ErrVmRunPanic` (**never** `AutoReceiveHashMismatch` — aborts round/block without poisoning peer/candidate!) | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (**never** `AutoReceiveHashMismatch`) |
-| 5 | `GenerateMomentum` (`vm/supervisor.go:318`) | `generate_momentum` (`supervisor.rs:383`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` |
-| 6 | `GenerateGenesisMomentum` (`vm/supervisor.go:350`) | `generate_genesis_momentum_with_patches` (`supervisor.rs:428`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (`StartupFatal` at genesis init) |
-| 7 | `applyBlockWithStatus` (`vm/supervisor.go:383`) | `apply_block_with_status` (`supervisor.rs:476`) | Logs stack, `transaction = nil`, `methodFailed = false`, returns `constants.ErrVmRunPanic` (never turns panic into status-2 revert!) | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (`method_failed = false`, never `Revert`) |
+| 1 | `VerifyBlockInMomentum` (`vm/supervisor.go:149`) | `verify_block_in_momentum` (`supervisor.rs:246`) | Logs stack, returns `constants.ErrVmRunPanic` | **Not recovered.** go-zenon-v1 checks a block of a momentum in `ApplyBlock`, before `runSafe`, on the goroutine of the import |
+| 2 | `ApplyMomentum` (`vm/supervisor.go:196`) | `apply_momentum` (`supervisor.rs:288`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **Not recovered**, in either half (`verify_momentum`, `apply_verified_momentum`). go-zenon-v1 `ApplyMomentum` runs on the goroutine of the import, and the only `recover` above it (`reorg.go:692`) fails the window and panics again |
+| 3 | `GenerateFromTemplate` (`vm/supervisor.go:236`) | `generate_from_template` (`supervisor.rs:317`) | Logs stack, `transaction = nil`, returns `constants.ErrVmRunPanic` (prevents producer goroutine crash on rollback invalidation) | **VM only**, through 7. A block that a rollback has made invalid is an error, not a panic |
+| 4 | `GenerateAutoReceive` (`vm/supervisor.go:267`) | `generate_auto_receive` (`supervisor.rs:340`) | Logs stack, `execution = nil`, returns `constants.ErrVmRunPanic` (**never** `AutoReceiveHashMismatch` — aborts round/block without poisoning peer/candidate!) | **VM only** -> `ExecError::VmRunPanic` (**never** `AutoReceiveHashMismatch`) |
+| 5 | `GenerateMomentum` (`vm/supervisor.go:318`) | `generate_momentum` (`supervisor.rs:383`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **Not recovered.** go-zenon-v1 `ProduceSlot` has no `recover`, only defers that release its locks |
+| 6 | `GenerateGenesisMomentum` (`vm/supervisor.go:350`) | `generate_genesis_momentum_with_patches` (`supervisor.rs:428`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **Not recovered.** go-zenon-v1 `BuildGenesis` runs in the start of the node |
+| 7 | `applyBlockWithStatus` (`vm/supervisor.go:383`) | `apply_block_with_status` (`supervisor.rs:476`) | Logs stack, `transaction = nil`, `methodFailed = false`, returns `constants.ErrVmRunPanic` (never turns panic into status-2 revert!) | **VM only** -> `ExecError::VmRunPanic` (`method_failed = false`, never `Revert`) |
 
 ---
 
@@ -90,7 +103,7 @@ Even after replacing every `deal_with_err` call with explicit `Result<_, ExecErr
 | 7 | `chain/account/sequencer.go:45` | `accountStore.SequencerPopFront` | `crates/zenon-chain/src/account/sequencer.rs:55` (`sequencer_pop_front_impl`) | VM apply / Chain commit | Supervisor (VM) / None (Chain) | ErrVmRunPanic (VM) / panic (Chain) | VM -> `Split(Io/Corrupt -> FatalStore; NotFound/Decode -> VmRunPanic)`; Chain commit -> `StoreError` |
 | 8 | `chain/account/sequencer.go:46` | `accountStore.SequencerPopFront` | `crates/zenon-chain/src/account/sequencer.rs:56` (`sequencer_pop_front_impl`) | VM apply / Chain commit | Supervisor (VM) / None (Chain) | ErrVmRunPanic (VM) / panic (Chain) | VM -> `FatalStore (StoreError::Io \| Corrupt)`; Chain commit -> `StoreError` |
 | 9 | `chain/account/store.go:40` | `accountStore.Identifier` | `crates/zenon-chain/src/account/store.rs:39` (`identifier`) | VM / Chain / Protocol / RPC | Supervisor (VM) / None (Chain, Protocol, RPC) | ErrVmRunPanic (VM) / panic (outside VM) | VM -> `Split(Io/Corrupt -> FatalStore; NotFound/Decode -> VmRunPanic)`; Chain/Protocol -> `StoreError`; RPC -> `RpcError` |
-| 10 | `chain/account_pool.go:1084` | `accountPool.reportOversizedBatch` | `crates/zenon-chain/src/account_pool.rs:1213` (`report_oversized_batch`: const `LruCache::new(1024)`) | Pillar selector / Protocol ingest | None | Panic (unreachable: const 1024 > 0) | Infallible (const `NonZeroUsize::new(1024)`) |
+| 10 | `chain/account_pool.go:1084` | `accountPool.reportOversizedBatch` | removed with the pool's own block filter; `crates/zenon-pillar/src/content_selector.rs` selects before and after Dynamic Plasma | Pillar selector / Protocol ingest | None | Panic (unreachable: const 1024 > 0) | Infallible (no longer there) |
 | 11 | `chain/cache.go:37` | `chainCache.getFrontierStore` | `crates/zenon-chain/src/chain_cache.rs:45` (`get_frontier_store_locked`) | Chain init / VM / Consensus / RPC | Supervisor (VM) / None (Init, Consensus, RPC) | ErrVmRunPanic (VM) / panic (outside VM) | Init -> `StartupFatal`; VM -> `Split(Io/Corrupt -> FatalStore; NotFound/Decode -> VmRunPanic)`; Chain/Consensus -> `StoreError`; RPC -> `RpcError` |
 | 12 | `chain/cache/extractor.go:38` | `cacheExtractor.tryToGetCacheKey` | `crates/zenon-chain/src/cache/extractor.rs:40` (`try_to_get_cache_key`) | Chain commit (cache apply) | None (Chain commit) | Panic on corrupt KV key bytes | Chain commit -> `StoreError::Corrupt` (aborts commit cleanly) |
 | 13 | `chain/cache/extractor.go:65` | `cacheExtractor.tryToGetCacheKey` | `crates/zenon-chain/src/cache/extractor.rs:64` (`try_to_get_cache_key`) | Chain commit (cache apply) | None (Chain commit) | Panic on cache plasma read err | Chain commit -> `StoreError` (aborts commit cleanly) |
@@ -341,7 +354,7 @@ Even after replacing every `deal_with_err` call with explicit `Result<_, ExecErr
 | # | Go File:Line | Go Symbol | Rust v1 Counterpart (Semantically Matched) | Calling Paths | Go Recover Boundary | Go Outcome | v2 Rust Disposition (Per-Context, Zero Ambiguity) |
 |---:|---|---|---|---|---|---|---|
 
-| 1 | `app/cli.go:97` | `Stop` | `crates/zenon-app/src/cli.rs:316` (`AppController::stop`: `let _ = m.stop().await;`) | CLI / `libznn` shutdown | None | Unrecovered panic (Manager.Stop returns nil today) | Shutdown -> `LogError` (logs shutdown error cleanly; never panics) |
+| 1 | `app/cli.go:97` | `Stop` | `crates/zenon-app/src/cli.rs` (`run_until`), `controller.rs` (`Controller::stop`) | CLI / `libznn` shutdown | None | Unrecovered panic (Manager.Stop returns nil today) | Shutdown -> message on stderr (`shutdown error: ...`, exit code 1; `libznn: node stop error: ...`); never panics |
 | 2 | `common/db/patch.go:192` | `DebugPatch` | `crates/zenon-common/src/db/patch.rs:293` (`debug_patch`: `patch.replay(&mut printer)` infallible) | Chain commit / DB diagnostics | None | Panic on batch replay err | Infallible (`Patch::replay` over validated `Patch`; `rollback_patch` returns `Result<Patch, StoreError>`) |
 | 3 | `common/db/patch.go:214` | `DebugDB` | `crates/zenon-common/src/db/patch.rs:315` (`debug_db`: `panic!` on iterator err) | DB diagnostics (`DebugDB` / `DumpDB`) | None | Panic on iterator err | Diagnostics -> `StoreError` (`Io \| Corrupt`; replaced by `zenon-store` in Phase 1) |
 | 4 | `common/db/patch.go:238` | `DumpDB` | `crates/zenon-common/src/db/patch.rs:335` (`dump_db`: `panic!` on iterator err) | DB diagnostics (`DebugDB` / `DumpDB`) | None | Panic on iterator err | Diagnostics -> `StoreError` (`Io \| Corrupt`; replaced by `zenon-store` in Phase 1) |
@@ -454,9 +467,24 @@ In Phase 4, `zenon-common::errors::deal_with_err` was deleted completely and eve
 - **`zenon-vm` (`197` v1 sites / `221` Go `vm/` sites -> `0`):** All `vm_context/`, `vm.rs`, `supervisor.rs`, `plasma.rs`, `embedded/mod.rs`, `embedded/implementation/{common,group_a/*,group_b/*}.rs` sites were migrated to explicit 3-way `ExecResult<T>` (`ExecError::{Revert, VmRunPanic, FatalStore}`) via `ExecError::from_dwe_{store,kv,def,chain,consensus,abi}` and `ExecError::from_revert_def`:
   - `StoreError::Io | Corrupt` / `KvError::Io | Corrupt` ONLY -> `ExecError::FatalStore` (never status-2 `Revert`, never peer-triggerable).
   - Pure ABI/proto/RLP/key decode errors, `NotFound`/`Closed` on mandatory state, `SubBalance` underflow (`vm_context/balance.rs`), unexpected numeric overflow, and `ChainTicker` overflow -> `ExecError::VmRunPanic` (whole `FlatOverlay` discarded; never status-2 `Revert`, never `FatalStore`).
-  - All `7` retained `Supervisor` `catch_unwind(AssertUnwindSafe(...))` defense-in-depth boundaries (§2.2: `verify_block_in_momentum`, `apply_momentum`, `generate_from_template`, `generate_auto_receive`, `generate_momentum`, `generate_genesis_momentum_with_patches`, `apply_block_with_status`) are verified in `supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert` and mutation-tested individually in `scripts/mutations/p4.json`.
+  - All `7` retained `Supervisor` `catch_unwind(AssertUnwindSafe(...))` defense-in-depth boundaries (§2.2: `verify_block_in_momentum`, `apply_momentum`, `generate_from_template`, `generate_auto_receive`, `generate_momentum`, `generate_genesis_momentum_with_patches`, `apply_block_with_status`) were verified in one test and mutation-tested individually in `scripts/mutations/p4.json`. Only the run of the VM is recovered now, at three of them (§2.2). `supervisor::tests::only_a_panic_of_the_vm_is_recovered` and the same mutations cover all seven.
 - **Workspace audit:** `0` code occurrences of `deal_with_err` across all 10 migrated crates (`L0..L6`). Only `14` legacy sites remained in unmigrated `crates/zenon-genesis/` (`account_block.rs`: 12, `momentum.rs`: 2), eliminated in **Phase 5** (§5.5).
 
 ### 5.5 Phase 5 Eliminated `zenon-genesis` Sites (`14 -> 0` — **100% COMPLETE WORKSPACE-WIDE!**)
 
 In Phase 5, all remaining **`14`** legacy `deal_with_err` sites in `crates/zenon-genesis/` (`account_block.rs`: 12, `momentum.rs`: 2; Section 3 rows `#16`–`#27` + Section 5 row `#2`) were eliminated when `zenon-genesis` migrated onto `GenesisVmCtx`, `FlatOverlay`, `stream_patch_hash`, and fallible `Supervisor::generate_genesis_momentum_with_patches`. Verified `grep -rn "deal_with_err" crates/` returns **`0` code occurrences across all 16 workspace crates** — **`docs/DEAL_WITH_ERR_LEDGER.md` elimination is 100% COMPLETE!**
+
+### 5.6 go-zenon-v1 Error Classes That Differ From the go-zenon Rows Above
+
+The rows in Section 3 describe go-zenon. go-zenon-v1 `dev` is the reference for the cases below, so the Rust port follows it:
+
+| Section 3 row | Site | Error class |
+|---|---|---|
+| `#161` | `compute_detailed_pillar_reward` (`group_b/pillars.rs:569`) | Missing epoch statistics: `VmRunPanic` before `DynamicPlasmaSpork`, `Revert` after it (go-zenon-v1 #165). A pillar in the delegations but not in the statistics, or in the statistics but not in storage, is a `Revert` on both sides. The delegation read itself (`:576`) keeps the class in the row. |
+| `#153`–`#155` | `LegacyRegister` with no slot left (`group_b/pillars.rs`) | `Revert(ErrNotEnoughSlots)` after the spork; the counter wraps before it (go-zenon-v1 #161). |
+| `#229`–`#231` | `IssueToken` / `Mint` credit (`group_a/token.rs`, `credit_created_tokens`) | A balance past `2^256` is a `Revert` on both sides. The VM's own credits still abort with `VmRunPanic`. |
+| `#232`, `#233` | `Burn` (`group_a/token.rs`) | More than the token contract holds is `Revert(ErrInsufficientBalance)` on both sides. A supply that would go below zero is `Revert(ErrTokenInvalidAmount)` after the spork and wraps before it (go-zenon-v1 #160). |
+| — | `add_reward`, `DepositQsr`, `CancelFuse` | A result outside `uint256` is a `Revert` after the spork and wraps before it (`docs/NUMERIC_BOUNDS.md` rule 8). |
+| — | `Vm::apply_descendant_sends` (`vm.rs`) | More than 10,000 sends from one call is a rollback on both sides. |
+| every `Split(..)` row | `ExecError::from_dwe_{store,kv,chain,consensus}` (`error.rs`) | `NotFound`, `Closed`, a stale snapshot or chain state that does not decode is `Internal`, not `VmRunPanic` (go-zenon-v1 `vmerr.InternalError` in `internal/vm/supervisor/context.go`). Contract storage that does not decode stays `VmRunPanic`: only a contract receive reads it, and a failed one is held against nobody. |
+| — | `Supervisor::with_*_context_for` (`supervisor.rs`) | A snapshot that can't be opened is `Internal` (go-zenon-v1 `ErrHistoricalMomentumStoreUnavailable`). |

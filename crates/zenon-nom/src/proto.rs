@@ -144,13 +144,17 @@ impl ProtoSubMsg for AccountHeaderProto {
 // ---------------------------------------------------------------------------
 
 trait ProtoBlockNode: Sized {
-    fn own_len(&self) -> usize;
+    /// Encoded length without descendants, and without base and total plasma if `!with_plasma`.
+    fn own_len(&self, with_plasma: bool) -> usize;
     fn encode_prefix(&self, out: &mut Vec<u8>);
     fn encode_suffix(&self, out: &mut Vec<u8>);
     fn children(&self) -> &[Self];
 }
 
-fn flatten_proto_sizes<T: ProtoBlockNode>(root: &T) -> (Vec<&T>, Vec<Range<usize>>, Vec<usize>) {
+fn flatten_proto_sizes<T: ProtoBlockNode>(
+    root: &T,
+    with_plasma: bool,
+) -> (Vec<&T>, Vec<Range<usize>>, Vec<usize>) {
     let mut nodes: Vec<&T> = vec![root];
     let mut child_ranges: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
@@ -164,7 +168,7 @@ fn flatten_proto_sizes<T: ProtoBlockNode>(root: &T) -> (Vec<&T>, Vec<Range<usize
     }
     let mut total_lens = vec![0usize; nodes.len()];
     for idx in (0..nodes.len()).rev() {
-        let mut len = nodes[idx].own_len();
+        let mut len = nodes[idx].own_len(with_plasma);
         for c in child_ranges[idx].clone() {
             let child_len = total_lens[c];
             len += 1 + varint_len(child_len as u64) + child_len;
@@ -174,16 +178,16 @@ fn flatten_proto_sizes<T: ProtoBlockNode>(root: &T) -> (Vec<&T>, Vec<Range<usize
     (nodes, child_ranges, total_lens)
 }
 
-fn tree_proto_len<T: ProtoBlockNode>(root: &T) -> usize {
+fn tree_proto_len<T: ProtoBlockNode>(root: &T, with_plasma: bool) -> usize {
     if root.children().is_empty() {
-        return root.own_len();
+        return root.own_len(with_plasma);
     }
-    flatten_proto_sizes(root).2[0]
+    flatten_proto_sizes(root, with_plasma).2[0]
 }
 
 fn encode_tree_proto<T: ProtoBlockNode>(root: &T) -> Vec<u8> {
     if root.children().is_empty() {
-        let mut out = Vec::with_capacity(root.own_len());
+        let mut out = Vec::with_capacity(root.own_len(true));
         root.encode_prefix(&mut out);
         root.encode_suffix(&mut out);
         return out;
@@ -195,7 +199,7 @@ fn encode_tree_proto<T: ProtoBlockNode>(root: &T) -> Vec<u8> {
         Suffix(usize),
     }
 
-    let (nodes, child_ranges, total_lens) = flatten_proto_sizes(root);
+    let (nodes, child_ranges, total_lens) = flatten_proto_sizes(root, true);
     let mut out = Vec::with_capacity(total_lens[0]);
     let mut stack = vec![Step::Node(0)];
     while let Some(step) = stack.pop() {
@@ -236,8 +240,13 @@ macro_rules! impl_ab_proto_node {
         changes: $changes:expr
     ) => {
         impl ProtoBlockNode for $ty {
-            fn own_len(&self) -> usize {
+            fn own_len(&self, with_plasma: bool) -> usize {
                 let $s = self;
+                let plasma_len = if with_plasma {
+                    u64_len(19, $s.base_plasma) + u64_len(20, $s.total_plasma)
+                } else {
+                    0
+                };
                 u64_len(1, $s.version)
                     + u64_len(2, $s.chain_identifier)
                     + u64_len(3, $s.block_type)
@@ -255,8 +264,7 @@ macro_rules! impl_ab_proto_node {
                     // Tag 16 intentionally skipped.
                     + u64_len(17, $s.difficulty)
                     + bytes_len(18, $nonce.len())
-                    + u64_len(19, $s.base_plasma)
-                    + u64_len(20, $s.total_plasma)
+                    + plasma_len
                     + opt_bytes_submsg_len(21, $changes)
                     + bytes_len(22, $s.public_key.len())
                     + bytes_len(23, $s.signature.len())
@@ -320,8 +328,8 @@ impl_ab_proto_node!(
     changes: Some(s.changes_hash.as_bytes().as_slice())
 );
 
-pub(crate) fn account_block_proto_encoded_len(root: &AccountBlock) -> usize {
-    tree_proto_len(root)
+pub(crate) fn account_block_proto_encoded_len(root: &AccountBlock, with_plasma: bool) -> usize {
+    tree_proto_len(root, with_plasma)
 }
 
 pub(crate) fn encode_account_block_proto_direct(root: &AccountBlock) -> Vec<u8> {
@@ -493,7 +501,7 @@ impl AccountBlockProto {
 
     #[must_use]
     pub fn encoded_len(&self) -> usize {
-        tree_proto_len(self)
+        tree_proto_len(self, true)
     }
 
     #[must_use]
@@ -607,7 +615,21 @@ impl MomentumProto {
         Self::decode_iterative(data, MAX_DESCENDANT_DEPTH)
     }
 
-    pub fn decode_iterative(mut data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+    pub fn decode_iterative(data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+        Self::decode_fields(data, max_depth, true)
+    }
+
+    /// Decodes every field except `content` (left empty). The length framing of each content
+    /// entry is still checked; the entries themselves are not looked at.
+    pub(crate) fn decode_without_content(data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+        Self::decode_fields(data, max_depth, false)
+    }
+
+    fn decode_fields(
+        mut data: &[u8],
+        max_depth: usize,
+        with_content: bool,
+    ) -> Result<Self, NomError> {
         if max_depth == 0 {
             return Err(NomError::ProtobufRecursionDepth(
                 "exceeded maximum recursion depth".into(),
@@ -625,8 +647,11 @@ impl MomentumProto {
                 (5, WireType::Varint) => pb.height = read_u64(&mut data)?,
                 (6, WireType::Varint) => pb.timestamp = read_u64(&mut data)?,
                 (7, WireType::Bytes) => pb.data = read_vec(&mut data)?,
-                (8, WireType::Bytes) => {
+                (8, WireType::Bytes) if with_content => {
                     merge_account_header_field(&mut pb.content, &mut data, budget)?;
+                }
+                (8, WireType::Bytes) => {
+                    decode_bytes(&mut data).map_err(map_proto_err)?;
                 }
                 (9, WireType::Bytes) => merge_hash_field(&mut pb.changes_hash, &mut data, budget)?,
                 (10, WireType::Bytes) => pb.public_key = read_vec(&mut data)?,
@@ -796,7 +821,13 @@ fn merge_account_block_field(
         }
         (8, WireType::Bytes) => merge_address_field(&mut pb.address, src, budget)?,
         (9, WireType::Bytes) => merge_address_field(&mut pb.to_address, src, budget)?,
-        (10, WireType::Bytes) => pb.amount = read_vec(src)?,
+        (10, WireType::Bytes) => {
+            pb.amount = read_vec(src)?;
+            // Every one is checked, since a later one takes its place.
+            if pb.amount.len() > 32 {
+                return Err(NomError::AmountBytesTooLong);
+            }
+        }
         (11, WireType::Bytes) => pb.token_standard = read_vec(src)?,
         (12, WireType::Bytes) => merge_hash_field(&mut pb.from_block_hash, src, budget)?,
         (14, WireType::Bytes) => pb.data = read_vec(src)?,

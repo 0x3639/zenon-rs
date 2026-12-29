@@ -12,7 +12,6 @@
 //! - `subscription_test.go` & `subscription_teardown_test.go`
 //! - `teardown_test.go`, `websocket_origin_test.go`, `websocket_teardown_test.go`
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,12 +19,11 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::Body;
-use crate::rpc::transport::http::{header, HeaderMap, Method, Request, Response, StatusCode};
-use crate::rpc::transport::ws::WebSocketUpgrade;
+use crate::rpc::transport::http::{header, Method, Request, Response, StatusCode};
 use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -35,11 +33,9 @@ use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS;
 use crate::rpc::server::client::{BatchElem, Client};
-use crate::rpc::server::errors::{
-    RpcCallError, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE, SERVER_OVERLOADED_CODE,
-};
-use crate::rpc::server::handler::{Handler, MAX_CONCURRENT_CALLS_PER_CONN};
-use crate::rpc::server::http::{overloaded_http_response, serve_http, MAX_HTTP_ERROR_BODY_SIZE};
+use crate::rpc::server::errors::{RpcCallError, INVALID_REQUEST_CODE, SERVER_OVERLOADED_CODE};
+use crate::rpc::server::handler::{ConnLimits, Handler, MAX_CONCURRENT_CALLS_PER_CONN};
+use crate::rpc::server::http::{serve_http, RpcHttpHandler, MAX_HTTP_ERROR_BODY_SIZE};
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::json::{
     parse_message, read_next_json_value, read_next_json_value_with_limit, StreamCodec,
@@ -48,18 +44,14 @@ use crate::rpc::server::json::{
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{
-    check_max_args, decode_arg, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
-    random_id_generator, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
-    ERR_DUPLICATE_SUBSCRIPTION_ID, ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS,
-    ERR_UNSUBSCRIBE_NOT_CONFIRMED, MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES, MAX_PENDING_NOTIFICATIONS,
+    random_id_generator, PreparedClientSub, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
+    ERR_DUPLICATE_SUBSCRIPTION_ID, ERR_TOO_MANY_SUBSCRIPTIONS, ERR_UNSUBSCRIBE_NOT_CONFIRMED,
+    MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES,
 };
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
-use crate::rpc::server::websocket::{
-    handle_websocket_upgrade, origin_is_allowed, parse_origin_url, rule_allows_origin,
-    WsOriginValidator,
-};
 
 async fn body_bytes(body: Body) -> Vec<u8> {
     crate::rpc::transport::http::to_bytes(body, usize::MAX)
@@ -114,8 +106,8 @@ impl RpcService for BlockingService {
             }
         });
 
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(json!(s))
         });
@@ -150,7 +142,7 @@ impl RpcService for SubLimitService {
         let fa = Arc::clone(&self.fail_after_create);
         let pb = Arc::clone(&self.panic_before_create);
         let pa = Arc::clone(&self.panic_after_create);
-        builder.subscription("events", move |ctx, _args| {
+        builder.subscription("events", 1, move |ctx, _args| {
             if pb.load(Ordering::Acquire) {
                 panic!("panic before create");
             }
@@ -158,7 +150,7 @@ impl RpcService for SubLimitService {
                 return Err(RpcCallError::default_code("service rejected"));
             }
             let notifier = ctx.notifier().unwrap();
-            let sub = notifier.create_subscription();
+            let sub = notifier.create_subscription()?;
             if pa.load(Ordering::Acquire) {
                 panic!("panic after create");
             }
@@ -194,7 +186,7 @@ impl JsonWriter for ScriptedWriter {
         &self,
         _cancel: CancellationToken,
         _timeout: Option<Duration>,
-        value: String,
+        value: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if self.fail_writes.load(Ordering::Acquire) {
@@ -202,7 +194,7 @@ impl JsonWriter for ScriptedWriter {
                 self.abort(err.clone());
                 return Err(err);
             }
-            let parsed = serde_json::from_str(&value).unwrap_or(Value::String(value));
+            let parsed = serde_json::from_slice(&value).unwrap();
             self.written.lock().push(parsed);
             Ok(())
         })
@@ -264,7 +256,7 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
         .await
         .expect("first request should enter handler");
 
-    // Second request must be refused immediately with 503, Connection: close, -32005, id: null.
+    // Second request must be refused immediately with 503, -32005, id: null.
     let req2 = Request::builder()
         .method(Method::POST)
         .uri("/")
@@ -275,19 +267,12 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
         .unwrap();
     let resp2 = serve_http(&srv, req2).await;
     assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        resp2
-            .headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok()),
-        Some("close")
-    );
     let body2 = body_bytes(resp2.into_body()).await;
     let json2: Value = serde_json::from_slice(&body2).unwrap();
     assert_eq!(json2["id"], Value::Null);
     assert_eq!(json2["error"]["code"], json!(SERVER_OVERLOADED_CODE));
 
-    // Even early-answer requests (OPTIONS / invalid content-type) are covered by admission.
+    // OPTIONS needs no slot.
     let opt_req = Request::builder()
         .method(Method::OPTIONS)
         .uri("/")
@@ -295,7 +280,7 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
         .unwrap();
     assert_eq!(
         serve_http(&srv, opt_req).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::NO_CONTENT
     );
 
     // Release first request; slot is returned.
@@ -333,9 +318,10 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
     // Overloaded HTTP error flows through HTTP Client cleanly.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = Router::new().route("/", no_args(|| async { overloaded_http_response() }));
+    let _held = srv.try_acquire_http_slot().expect("slot available");
+    let handler = RpcHttpHandler(Arc::clone(&srv));
     let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, router).await;
+        let _ = crate::rpc::transport::conn::serve(listener, handler).await;
     });
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
     let err = client
@@ -487,39 +473,34 @@ async fn test_batch_request_limit_and_client_refuses_oversized_batch() {
 async fn test_batch_response_limit_counts_errors_and_invalid_elements() {
     let reg = Arc::new(ServiceRegistry::new());
     reg.register_name("test", &BlockingService::new()).unwrap();
-    let writer = ScriptedWriter::new();
+    // The first answer, an error, uses up the whole budget.
+    let first = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method test.doesNotExist does not exist/is not available"}}"#;
     let handler = Handler::new(
         RpcContext::new(CancellationToken::new()),
-        writer,
+        ScriptedWriter::new(),
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            batch_response_bytes: first.len() + "[]".len(),
+            ..ConnLimits::default()
+        },
         false,
     );
-    handler.set_max_batch_response_bytes_for_test(20);
 
-    // 1st call returns an error response > 20 bytes; 2nd is an invalid element; 3rd is a normal call.
-    let raw = br#"[
+    // The 2nd element is invalid and crosses the budget; the 3rd is a normal call.
+    let batch = br#"[
         {"jsonrpc":"2.0","id":1,"method":"test.doesNotExist","params":[]},
         {"jsonrpc":"2.0","id":2,"method":123},
         {"jsonrpc":"2.0","id":3,"method":"test.echo","params":["hi"]}
     ]"#;
-    let (msgs, is_b) = parse_message(raw).unwrap();
-    assert!(is_b);
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let resp_val: Value = serde_json::from_str(&resp).unwrap();
-    let arr = resp_val.as_array().unwrap();
-    assert_eq!(arr.len(), 3);
-    assert_eq!(arr[0]["error"]["code"], json!(-32601));
-    // Go parity (`TestBudgetFallbackAnswersInvalidElements`): invalid elements with valid id
-    // receive -32600 while valid calls receive -32003.
-    assert_eq!(arr[1]["id"], json!(2));
-    assert_eq!(arr[1]["error"]["code"], json!(INVALID_REQUEST_CODE));
-    assert_eq!(arr[2]["id"], json!(3));
+    let resp = handler.answer_payload(batch).await.unwrap();
+    // go-zenon-v1 gives every element past the budget the same error, invalid ones included.
     assert_eq!(
-        arr[2]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
+        String::from_utf8(resp).unwrap(),
+        format!(
+            r#"[{first},{{"jsonrpc":"2.0","id":2,"error":{{"code":-32003,"message":"response too large"}}}},{{"jsonrpc":"2.0","id":3,"error":{{"code":-32003,"message":"response too large"}}}}]"#
+        )
     );
 }
 
@@ -558,24 +539,22 @@ async fn test_batch_stops_when_context_cancelled_and_keeps_what_it_ran() {
     .unwrap();
 
     let handler = Handler::new(
-        RpcContext::new(cancel),
+        // The client has only closed its side of the connection.
+        RpcContext::new(cancel).with_reader(CancellationToken::new()),
         ScriptedWriter::new(),
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         false,
     );
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"t.step","params":[]},
             {"jsonrpc":"2.0","id":2,"method":"t.step","params":[]},
             {"jsonrpc":"2.0","id":3,"method":"t.step","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let resp_val: Value = serde_json::from_str(&resp).unwrap();
+        ]"#;
+    let resp = handler.answer_payload(batch).await.unwrap();
+    let resp_val: Value = serde_json::from_slice(&resp).unwrap();
     let arr = resp_val.as_array().unwrap();
     // Only the first call ran; remaining calls were skipped cleanly without budget errors.
     assert_eq!(calls_run.load(Ordering::Acquire), 1);
@@ -791,6 +770,34 @@ async fn test_dropped_idle_client_subscription_cleans_up_without_leak() {
 }
 
 #[tokio::test]
+async fn test_ended_client_subscriptions_are_forgotten() {
+    let handler = Handler::new(
+        RpcContext::new(CancellationToken::new()),
+        ScriptedWriter::new(),
+        random_id_generator(),
+        Arc::new(ServiceRegistry::new()),
+        Arc::new(RpcMetrics::new()),
+        ConnLimits::default(),
+        false,
+    );
+    let (ended, active, new) = (
+        PreparedClientSub::new(),
+        PreparedClientSub::new(),
+        PreparedClientSub::new(),
+    );
+    for (id, entry) in [("ended", ended.entry), ("active", active.entry)] {
+        handler.register_client_sub(id.to_owned(), entry).unwrap();
+    }
+    ended.forward_done.cancel();
+    // Nothing comes for a subscription after its end, so the next one has to remove it.
+    handler
+        .register_client_sub("new".to_owned(), new.entry)
+        .unwrap();
+    assert!(ended.in_rx.is_closed());
+    assert!(!active.in_rx.is_closed() && !new.in_rx.is_closed());
+}
+
+#[tokio::test]
 async fn test_client_rejects_duplicate_sub_id_and_queue_bounded_in_bytes_and_unconfirmed_unsub() {
     // Build a scripted raw server over duplex to control exact sub IDs, notifications, and unsub replies.
     let (client_end, server_end) = tokio::io::duplex(256 * 1024);
@@ -905,50 +912,6 @@ async fn test_client_rejects_duplicate_sub_id_and_queue_bounded_in_bytes_and_unc
 }
 
 // ---------------------------------------------------------------------------
-// 7. notifier_test.go
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_notifier_activation_flush_failure_overflow_and_after_close() {
-    let writer = ScriptedWriter::new();
-    let notifier = Notifier::new(
-        Arc::clone(&writer) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "test",
-    );
-    let sub = notifier.create_subscription();
-
-    // Buffer 3 notifications before activation.
-    for i in 0..3 {
-        notifier.notify(&sub.id, &i).await.unwrap();
-    }
-    // Fail writes on activation flush -> terminal error + connection aborted.
-    writer.fail_writes.store(true, Ordering::Release);
-    let err = notifier.activate().await.unwrap_err();
-    assert!(err.message().contains("broken pipe"));
-    assert!(writer.closed.is_cancelled());
-    // Subsequent notify after close returns error.
-    assert!(notifier.notify(&sub.id, &99).await.is_err());
-
-    // Pre-activation buffer bounded at MAX_PENDING_NOTIFICATIONS.
-    let writer2 = ScriptedWriter::new();
-    let notifier2 = Notifier::new(
-        Arc::clone(&writer2) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "test",
-    );
-    let sub2 = notifier2.create_subscription();
-    for i in 0..MAX_PENDING_NOTIFICATIONS {
-        notifier2.notify(&sub2.id, &i).await.unwrap();
-    }
-    let overflow_err = notifier2.notify(&sub2.id, &999).await.unwrap_err();
-    assert_eq!(overflow_err.message(), ERR_NOTIFICATION_BUFFER_FULL);
-    assert!(writer2.closed.is_cancelled());
-    // Stays failed on activate.
-    assert!(notifier2.activate().await.is_err());
-}
-
-// ---------------------------------------------------------------------------
 // 8. subscription_test.go (all 10 Go tests)
 // ---------------------------------------------------------------------------
 
@@ -975,7 +938,7 @@ async fn test_subscription_limits_rejection_error_slot_validation_and_concurrenc
         assert_ne!(err.message(), ERR_TOO_MANY_SUBSCRIPTIONS);
     }
 
-    // Rejected before create_subscription releases reservation.
+    // Rejected before create_subscription: nothing is taken.
     svc.fail_before_create.store(true, Ordering::Release);
     for _ in 0..5 {
         let err = client
@@ -1056,78 +1019,19 @@ async fn test_subscription_limits_rejection_error_slot_validation_and_concurrenc
 // 9. websocket_origin_test.go & websocket_teardown_test.go + #322 #2 & #4
 // ---------------------------------------------------------------------------
 
-#[test]
-fn test_parse_origin_url_strict_ports_colons_and_lowercasing() {
-    // Regression tests for #322 Finding 4:
-    // Reject extra colons in non-IPv6 hostport.
-    assert!(parse_origin_url("http://evil.com:80:8546").is_err());
-    // Reject non-numeric port.
-    assert!(parse_origin_url("http://localhost:notaport").is_err());
-    assert!(parse_origin_url("http://[::1]:notaport").is_err());
-    assert!(parse_origin_url("localhost:notaport").is_err());
-    // Reject leading colon without scheme.
-    assert!(parse_origin_url(":8546").is_err());
-    // Lowercase bare-host rule matches lowercase browser origin.
-    assert_eq!(
-        parse_origin_url("LOCALHOST").unwrap(),
-        (String::new(), "localhost".to_owned(), String::new())
-    );
-    assert!(rule_allows_origin("LOCALHOST", "http://localhost"));
-    assert!(rule_allows_origin("http://[::1]:8546", "http://[::1]:8546"));
-}
-
-#[test]
-fn test_origin_is_allowed_malformed_rule_and_concurrent_checks() {
-    let allowed: HashSet<String> = ["http://[bad".to_owned(), "http://localhost".to_owned()]
-        .into_iter()
-        .collect();
-    assert!(origin_is_allowed(&allowed, "http://localhost"));
-    assert!(!origin_is_allowed(&allowed, "http://[also-bad"));
-
-    let mut handles = Vec::new();
-    for i in 0..32 {
-        let rules = allowed.clone();
-        handles.push(std::thread::spawn(move || {
-            if i % 2 == 0 {
-                assert!(origin_is_allowed(&rules, "http://localhost"));
-            } else {
-                assert!(!origin_is_allowed(&rules, "http://other.example"));
-            }
-        }));
-    }
-    for h in handles {
-        h.join().unwrap();
-    }
-}
-
 #[tokio::test]
 async fn test_websocket_ping_pong_and_clean_teardown() {
     let srv = Server::new();
     srv.register_name("test", &BlockingService::new()).unwrap();
-    let validator = Arc::new(WsOriginValidator::new(&["http://localhost".to_owned()]));
 
-    let srv_ws = Arc::clone(&srv);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-            let s = Arc::clone(&srv_ws);
-            let v = Arc::clone(&validator);
-            async move { handle_websocket_upgrade(s, &v, ws, &headers, "test".to_owned()).await }
-        }),
-    );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, server_task) = spawn_handler(WsApp::for_origin(&srv, "http://localhost")).await;
 
     // Reject disallowed origin with 403.
-    let bad = Client::dial_websocket(&format!("ws://{addr}/ws"), "http://evil.example").await;
+    let bad = Client::dial_websocket(&format!("ws://{addr}"), "http://evil.example").await;
     assert!(bad.is_err());
 
     // Valid origin succeeds, handles calls, and closes cleanly.
-    let ws_client = Client::dial_websocket(&format!("ws://{addr}/ws"), "http://localhost")
+    let ws_client = Client::dial_websocket(&format!("ws://{addr}"), "http://localhost")
         .await
         .unwrap();
     let echoed: String = ws_client

@@ -4,10 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use zenon_abi::abi::GoString;
 use zenon_abi::constants::PILLAR_NAME_LENGTH_MAX;
-use zenon_abi::definition::WrapTokenRequest as DefWrapTokenRequest;
-use zenon_common::math::{WireInt, I512};
+use zenon_common::math::WireInt;
 use zenon_common::types::{Address, Hash, ZNN_TOKEN_STANDARD};
 use zenon_nom::{
     AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
@@ -17,17 +15,12 @@ use zenon_nom::{
 use zenon_p2p::RemoteAddr;
 
 use crate::rpc::api::embedded::{
-    check_pillar_name, countdown_from, select_unsigned_wrap_requests, AcceleratorApi, BridgeApi,
-    FusionEntry, FusionEntryList, GetRequiredParam, HtlcApi, LiquidityApi, LiquidityStakeList,
-    PillarApi, PillarInfo, PillarStats, PlasmaApi, PlasmaInfo, Project, PtlcApi,
-    RewardHistoryEntry, SentinelApi, SporkApi, StakeApi, StakeEntry, StakeList, SwapApi,
-    SwapAssetEntry, TokenApi,
+    check_pillar_name, countdown_from, AcceleratorApi, BridgeApi, FusionEntry, FusionEntryList,
+    GetRequiredParam, HtlcApi, LiquidityApi, LiquidityStakeList, PillarApi, PillarInfo,
+    PillarStats, PlasmaApi, PlasmaInfo, Project, PtlcApi, RewardHistoryEntry, SentinelApi,
+    SporkApi, StakeApi, StakeEntry, StakeList, SwapApi, SwapAssetEntry, TokenApi,
 };
-use crate::rpc::api::errors::{
-    err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
-    err_list_param_too_big, err_name_param_too_long, err_page_index_param_too_big,
-    err_page_size_param_too_big, err_param_is_null,
-};
+use crate::rpc::api::errors::{err_embedded_address_not_allowed, err_name_param_too_long};
 use crate::rpc::api::ledger::LedgerApi;
 use crate::rpc::api::ledger_types::{
     AccountBlock, AccountBlockList, BalanceInfo, DetailedMomentumList, Token,
@@ -35,10 +28,11 @@ use crate::rpc::api::ledger_types::{
 use crate::rpc::api::stats::{remote_host, StatsApi};
 use crate::rpc::api::subscribe::{
     account_block_events, AccountBlock as SubAccountBlock, Momentum as SubMomentum,
-    SubscribeServer, ERR_SUBSCRIBE_SERVER_STOPPED, ERR_SUBSCRIPTION_LIMIT_REACHED,
+    SubscribeServer, ERR_SUBSCRIPTION_LIMIT_REACHED,
 };
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE};
 use crate::rpc::apis::get_apis;
+use crate::rpc::server::decode::{DecodeError, FromArg};
 use crate::rpc::server::{dial_in_proc, Server};
 use crate::zenon::mock::{new_mock_zenon, MockZenon};
 use crate::zenon::Zenon;
@@ -133,9 +127,9 @@ fn test_ledger_types_json_wire_parity() {
 
     // Token & BalanceInfo stringified BigInt round-trip
     let tok = Token {
-        token_name: "Zenon".to_owned(),
-        token_symbol: "ZNN".to_owned(),
-        token_domain: "zenon.network".to_owned(),
+        token_name: "Zenon".into(),
+        token_symbol: "ZNN".into(),
+        token_domain: "zenon.network".into(),
         total_supply: WireInt::from(1_000_000_000_u64),
         decimals: 8,
         owner: Address::ZERO,
@@ -165,31 +159,6 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     assert_eq!(countdown_from(120, 10, 100), 30);
     assert_eq!(countdown_from(u64::MAX, 10, 0), u64::MAX);
 
-    // select_unsigned_wrap_requests orders oldest-first (reversing storage newest-first)
-    let make_wrap = |height: u64, sig: &str| DefWrapTokenRequest {
-        network_class: 2,
-        chain_id: 1,
-        id: Hash::new(&height.to_be_bytes()),
-        to_address: GoString::from("0xabc"),
-        token_standard: ZNN_TOKEN_STANDARD,
-        token_address: GoString::from("0x111"),
-        amount: I512::from(100_i64),
-        fee: I512::from(1_i64),
-        signature: GoString::from(sig),
-        creation_momentum_height: height,
-    };
-    let storage_order = vec![
-        make_wrap(30, ""),
-        make_wrap(20, "signed"),
-        make_wrap(10, ""),
-        make_wrap(5, ""),
-    ];
-    let (page, count) = select_unsigned_wrap_requests(&storage_order, 0, 2);
-    assert_eq!(count, 3);
-    assert_eq!(page.len(), 2);
-    assert_eq!(page[0].creation_momentum_height, 5);
-    assert_eq!(page[1].creation_momentum_height, 10);
-
     // Pillar name length check
     assert!(check_pillar_name(&"a".repeat(PILLAR_NAME_LENGTH_MAX)).is_ok());
     assert_eq!(
@@ -211,7 +180,7 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     assert_eq!(serde_json::from_value::<RewardHistoryEntry>(v).unwrap(), rh);
 
     let pi = PillarInfo {
-        name: "Alpha".to_owned(),
+        name: "Alpha".into(),
         rank: 0,
         pillar_type: 2,
         stake_address: Address::ZERO,
@@ -298,13 +267,36 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     );
 
     // GetRequiredParam accepts null and base64 data
-    let gp: GetRequiredParam = serde_json::from_value(json!({
+    let raw = json!({
         "address": Address::ZERO,
         "blockType": BLOCK_TYPE_USER_SEND,
         "data": null
-    }))
-    .unwrap();
+    });
+    let gp = GetRequiredParam::from_arg(raw.to_string().as_bytes())
+        .unwrap()
+        .unwrap();
     assert!(gp.data.is_empty());
+
+    // Of an address that is too long only a beginning is read, which is refused as the whole is.
+    for field in ["address", "toAddress"] {
+        for text in [
+            "",
+            "z1",
+            &"z".repeat(90),
+            &"z".repeat(91),
+            &"é".repeat(100_000),
+        ] {
+            let refused = GetRequiredParam::from_arg(json!({ field: text }).to_string().as_bytes());
+            let want = match (field, Address::parse(text)) {
+                ("address", _) if text.is_empty() => Ok(Some(GetRequiredParam::default())),
+                (_, whole) => Err(DecodeError::Text(format!(
+                    "invalid {field}: {}",
+                    whole.unwrap_err()
+                ))),
+            };
+            assert_eq!(refused, want, "{field} of {} bytes", text.len());
+        }
+    }
 
     // Project JSON round-trip
     let proj: Project = serde_json::from_value(json!({
@@ -387,7 +379,6 @@ async fn test_subscribe_server_end_to_end_and_limits() {
     // Per-instance SubscribeServer (zero global singleton!)
     let sub_srv = SubscribeServer::new(Arc::clone(&chain));
     sub_srv.set_max_subscriptions(2);
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -425,9 +416,6 @@ async fn test_subscribe_server_end_to_end_and_limits() {
         .err()
         .expect("expected global subscription limit error");
     assert_eq!(err.message(), ERR_SUBSCRIPTION_LIMIT_REACHED);
-
-    // Wait briefly for worker to install both subscriptions
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Emit a momentum containing a send block from addr_a -> addr_b
     let send = NomAccountBlock {
@@ -469,7 +457,6 @@ async fn test_subscribe_server_end_to_end_and_limits() {
 
     // Unsubscribe frees global slot
     unrecv_sub.unsubscribe().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let all_sub = client
         .subscribe::<Vec<SubAccountBlock>>("ledger", vec![json!("allAccountBlocks")], 4)
         .await
@@ -477,14 +464,13 @@ async fn test_subscribe_server_end_to_end_and_limits() {
     all_sub.unsubscribe().await;
     m_sub.unsubscribe().await;
 
-    // Stopping SubscribeServer rejects new subscriptions cleanly
-    sub_srv.stop().await.unwrap();
-    let stopped_err = client
+    // A client may subscribe after the stop, although nothing will come up.
+    sub_srv.stop();
+    let late = client
         .subscribe::<Vec<SubMomentum>>("ledger", vec![json!("momentums")], 4)
         .await
-        .err()
-        .expect("stopped subscribe server must reject");
-    assert_eq!(stopped_err.message(), ERR_SUBSCRIBE_SERVER_STOPPED);
+        .unwrap();
+    late.unsubscribe().await;
 
     client.close().await;
     rpc_srv.stop();
@@ -599,7 +585,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         .call::<Value>("ledger.getMomentumsByHeight", vec![json!(0), json!(1)])
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_height_param_is_zero().message());
+    assert_eq!(err.message(), "height must be >= 1");
 
     let err = client
         .call::<Value>(
@@ -608,7 +594,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_count_param_too_big().message());
+    assert_eq!(err.message(), "count 1025 exceeds max 1024");
 
     let err = client
         .call::<Value>(
@@ -617,13 +603,13 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_page_size_param_too_big().message());
+    assert_eq!(err.message(), "pageSize 1025 exceeds max 1024");
 
     let err = client
         .call::<Value>("ledger.publishRawTransaction", vec![Value::Null])
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_param_is_null().message());
+    assert_eq!(err.message(), "account block must not be null");
 
     let err = client
         .call::<Value>(
@@ -641,7 +627,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
+    assert_eq!(err.message(), "pageIndex * pageSize must be < 10000");
 
     // Stats calls
     let proc_info: Value = client.call("stats.processInfo", vec![]).await.unwrap();
@@ -722,7 +708,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_list_param_too_big().message());
+    assert_eq!(err.message(), "hashes count 1025 exceeds max 1024");
 
     let htlc_proxy: bool = client
         .call(
@@ -754,7 +740,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
     // Direct Rust API sanity check (ensuring all constructors remain directly callable)
     let _ = LedgerApi::new(Arc::clone(&z));
     let _ = StatsApi::new(Arc::clone(&z), None);
-    let _ = PillarApi::new(&z, true);
+    let _ = PillarApi::new(&z);
     let _ = PlasmaApi::new(&z);
     let _ = SentinelApi::new(&z);
     let _ = StakeApi::new(&z);
@@ -777,7 +763,6 @@ async fn test_ledger_methods_and_subscriptions_coexist_and_pagination() {
     let mock = new_mock_zenon();
     let chain = mock.chain();
     let sub_srv = SubscribeServer::new(Arc::clone(&chain));
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -854,7 +839,7 @@ async fn test_ledger_methods_and_subscriptions_coexist_and_pagination() {
     sub.unsubscribe().await;
     client.close().await;
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -862,7 +847,6 @@ async fn test_ledger_methods_and_subscriptions_coexist_and_pagination() {
 async fn test_phase6_l1_null_positional_args_on_real_apis() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -918,7 +902,7 @@ async fn test_phase6_l1_null_positional_args_on_real_apis() {
 
     client.close().await;
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -926,7 +910,6 @@ async fn test_phase6_l1_null_positional_args_on_real_apis() {
 async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -938,7 +921,7 @@ async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
     srv.register_name("ledger", sub_srv.api().as_ref()).unwrap();
     let client = dial_in_proc(Arc::clone(&srv));
 
-    // Missing required address arg -> "missing value for required argument 1"
+    // Missing required address arg -> "too few arguments, want at least 2"
     let err_missing = match client
         .subscribe::<Value>("ledger", vec![json!("accountBlocksByAddress")], 4)
         .await
@@ -949,7 +932,7 @@ async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
     assert!(
         err_missing
             .to_string()
-            .contains("missing value for required argument 1"),
+            .contains("too few arguments, want at least 2"),
         "expected 'argument 1', got: {err_missing}"
     );
 
@@ -970,7 +953,7 @@ async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
 
     client.close().await;
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -982,7 +965,8 @@ async fn test_phase6_l3_genesis_paired_account_block_data_is_null() {
         hash: Hash::new(b"genesis-receive-block"),
         ..Default::default()
     };
-    let rpc_ab = crate::rpc::api::ledger_account_block_to_rpc(&mock.chain(), &genesis_ab).unwrap();
+    let store = mock.chain().get_frontier_momentum_store().unwrap();
+    let rpc_ab = crate::rpc::api::BlockFormatter::new(&store).format(&genesis_ab);
     let val = serde_json::to_value(&rpc_ab).unwrap();
     // Top-level genesis block has empty non-nil data -> ""
     assert_eq!(val["data"], json!(""));
@@ -1010,7 +994,6 @@ async fn test_phase6_l3_genesis_paired_account_block_data_is_null() {
 async fn test_phase6_l7_publish_raw_transaction_deep_descendants_over_rpc() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -1061,6 +1044,6 @@ async fn test_phase6_l7_publish_raw_transaction_deep_descendants_over_rpc() {
     }
 
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }

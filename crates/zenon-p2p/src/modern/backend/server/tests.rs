@@ -1,9 +1,13 @@
 use zenon_common::fs_lock::ScratchDir;
 
+use super::super::stream_rw::StreamEnd;
+use tokio::sync::oneshot;
+
 use super::*;
 use crate::config::generate_key;
 use crate::message::{expect_msg, send, MsgReader};
 use crate::modern::noise::ModernIdentity;
+use crate::modern::tcp;
 
 fn rand_pid() -> ModernPeerId {
     ModernIdentity::generate_ed25519()
@@ -58,6 +62,17 @@ fn inbound_reservation_and_origin_bounds_math() {
     assert_eq!(srv_nodial.reserved_outbound(), 0);
     assert_eq!(srv_nodial.max_inbound_peers(), 10);
 
+    // `NewServer` reads 0 as "not set".
+    let srv_unset = ModernBackend::new(ModernBackendConfig {
+        private_key: Some(generate_key()),
+        max_peers: 0,
+        min_connected_peers: 0,
+        ..Default::default()
+    });
+    assert_eq!(srv_unset.reserved_outbound(), 16);
+    assert_eq!(srv_unset.max_inbound_peers(), 44);
+    assert_eq!(srv_unset.outbound_deficit(), (16, 0, 0));
+
     // Exempt local/private/link-local/ip6zone origins return ""
     let rand_pid = peer_id_from_ecdsa(&generate_key());
     for exempt in [
@@ -68,6 +83,11 @@ fn inbound_reservation_and_origin_bounds_math() {
         "/ip6/::1/tcp/35995",
         "/ip6/fe80::1/tcp/35995",
         "/ip6zone/en0/ip6/fe80::1/tcp/35995",
+        "/ip4/0.0.0.0/tcp/35995",
+        "/ip4/224.0.0.9/tcp/35995",
+        "/ip6/::/tcp/35995",
+        "/ip6/ff02::1/tcp/35995",
+        "/ip6/::ffff:10.0.0.5/tcp/35995",
     ] {
         let ma: Multiaddr = exempt.parse().unwrap();
         assert_eq!(
@@ -84,14 +104,16 @@ fn inbound_reservation_and_origin_bounds_math() {
 }
 
 #[tokio::test]
-async fn start_rejects_zero_max_peers_and_cleans_up_on_hook_failure() {
+async fn start_takes_zero_max_peers_and_cleans_up_on_hook_failure() {
     let srv_zero = ModernBackend::new(ModernBackendConfig {
         private_key: Some(generate_key()),
         max_peers: 0,
         listen_addr: "127.0.0.1:0".into(),
+        no_dial: true,
         ..Default::default()
     });
-    assert!(srv_zero.start_server().await.is_err());
+    srv_zero.start_server().await.unwrap();
+    srv_zero.stop_server().await;
 
     let dir = ScratchDir::new("p2pa-backend-test").unwrap();
     let pdb_path = dir.path().join("peerdb");
@@ -472,7 +494,6 @@ async fn pending_handshake_cap_per_peer() {
         private_key: Some(generate_key()),
         name: "pending-cap-target".into(),
         max_peers: 8,
-        max_pending_peers: 2,
         no_dial: true,
         listen_addr: "127.0.0.1:0".into(),
         ..Default::default()
@@ -484,7 +505,7 @@ async fn pending_handshake_cap_per_peer() {
         addrs: srv_a.listen_multiaddrs(),
     };
 
-    // Raw attacker P2P-A host opens 5 stalled `/znn/eth/1` streams (> max_pending_peers=2).
+    // Raw attacker P2P-A host opens 5 stalled `/znn/eth/1` streams; only one may be pending.
     let attacker = crate::modern::ModernServer::bind(
         "127.0.0.1:0".parse().unwrap(),
         crate::modern::backend::ecdsa_to_modern_identity(&generate_key()),
@@ -499,9 +520,6 @@ async fn pending_handshake_cap_per_peer() {
         .expect("attacker connect");
 
     let mut held_streams = Vec::new();
-    // The server resets every stream beyond its pending cap; its reset may overtake the
-    // multistream acknowledgement (Yamux control frames are prioritized), so later
-    // negotiations can fail — an attacker does not care, it only needs streams in flight.
     for _ in 0..5 {
         if let Ok(mut s) = attacker_session.open_protocol_stream(PROTO_ID).await {
             use tokio::io::AsyncWriteExt as _;
@@ -517,7 +535,7 @@ async fn pending_handshake_cap_per_peer() {
 
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    // Legitimate peer B must complete handshake well under HANDSHAKE_TIMEOUT (5s).
+    // Legitimate peer B must complete its handshake well under HANDSHAKE_TIMEOUT.
     let srv_b = ModernBackend::new(ModernBackendConfig {
         private_key: Some(generate_key()),
         name: "pending-cap-legit".into(),
@@ -588,9 +606,10 @@ async fn adopted_peer_survives_failed_second_handshake() {
     srv_a.stop_server().await;
 }
 
-/// Port of Go `TestDuplicateStreamAtCapacityIsResetNotClosed` (`p2p/libp2p/server_test.go`).
+/// A duplicate stream of an adopted peer is refused, even with the peer table full, and the
+/// connection survives (`handleInboundStream`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn duplicate_stream_at_capacity_is_reset_not_closed() {
+async fn duplicate_stream_at_capacity_is_refused_not_closed() {
     let key_b = generate_key();
     let srv_a = ModernBackend::new(ModernBackendConfig {
         private_key: Some(generate_key()),
@@ -620,7 +639,7 @@ async fn duplicate_stream_at_capacity_is_reset_not_closed() {
     dial_until_connected(&srv_b, info_a, Duration::from_secs(10)).await;
     wait_for_peers(&srv_a, 1, Duration::from_secs(10)).await;
 
-    // Open a 2nd stream and send a valid handshake so duplicate is caught at peerMap check.
+    // Open a 2nd stream and send a valid handshake.
     let rw2 = open_raw_zenon_stream(&srv_b, &pid_a).await.unwrap();
     let hs = ModernProtoHandshake {
         version: LIBP2P_BASE_PROTOCOL_VERSION,
@@ -631,16 +650,8 @@ async fn duplicate_stream_at_capacity_is_reset_not_closed() {
     };
     send(&*rw2, LIBP2P_HANDSHAKE_MSG, &hs).await.unwrap();
 
-    // A resets the duplicate stream (either before or right after its handshake reply).
-    let read_err = tokio::time::timeout(Duration::from_secs(5), async {
-        if let Err(e) = rw2.read_msg().await {
-            return e;
-        }
-        rw2.read_msg().await.expect_err("expected reset error")
-    })
-    .await
-    .expect("timed out waiting for duplicate stream reset");
-    let _ = read_err;
+    // A refuses the duplicate stream before its handshake.
+    assert_eq!(disc_reason(&rw2).await, Some(DiscReason::ALREADY_CONNECTED));
     rw2.reset_and_drop().await;
 
     assert_eq!(srv_a.peer_count(), 1);
@@ -692,7 +703,9 @@ async fn failed_handshake_closes_unadopted_peer_under_lock() {
         addrs: srv_a.listen_multiaddrs(),
     };
     let handles_b = srv_b.handles.read().clone().unwrap();
-    handles_b.transport.connect(&info_a).await.unwrap();
+    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let connect = handles_b.transport.connect(&info_a, deadline);
+    connect.await.unwrap();
     let rw = handles_b.transport.open_zenon_stream(&pid_a).await.unwrap();
     crate::message::send_empty_list(&*rw, crate::legacy::PING_MSG)
         .await
@@ -718,92 +731,29 @@ async fn failed_handshake_closes_unadopted_peer_under_lock() {
     srv_a.stop_server().await;
 }
 
-/// Port of Go `TestFailedHandshakeSkipsCloseWhileDialInFlight` (`p2p/libp2p/server_test.go`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_handshake_skips_close_while_dial_in_flight() {
-    let srv_a = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(generate_key()),
-        name: "dial-in-flight-target".into(),
-        max_peers: 8,
-        no_dial: true,
-        listen_addr: "127.0.0.1:0".into(),
-        ..Default::default()
+/// While our own handshake with a peer is in progress its streams are refused with
+/// AlreadyConnected, and refusing one never closes the connection the dial runs on
+/// (`handleInboundStream`).
+#[tokio::test]
+async fn inbound_stream_during_our_dial_is_refused_and_the_dial_completes() {
+    let srv = start_node(quiet(8)).await;
+    let raw = RawHost::new().await;
+    let dial = tokio::spawn({
+        let (srv, info) = (Arc::clone(&srv), raw.info());
+        async move { srv.dial_peer(info).await }
     });
-    let srv_b = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(generate_key()),
-        name: "dial-in-flight-dialer".into(),
-        max_peers: 8,
-        no_dial: true,
-        listen_addr: "127.0.0.1:0".into(),
-        ..Default::default()
-    });
+    let dialed = raw.accept().await;
 
-    let in_adopt = Arc::new(tokio::sync::Notify::new());
-    let release = CancellationToken::new();
-    let in_adopt_c = Arc::clone(&in_adopt);
-    let rel_c = release.clone();
-    *srv_a.test_dial_adopt_hook.write() = Some(Arc::new(move || {
-        let in_adopt_c = Arc::clone(&in_adopt_c);
-        let rel_c = rel_c.clone();
-        Box::pin(async move {
-            in_adopt_c.notify_one();
-            rel_c.cancelled().await;
-        })
-    }));
+    let rw = raw.open(&srv).await;
+    assert_eq!(disc_reason(&rw).await, Some(DiscReason::ALREADY_CONNECTED));
 
-    let (dec_tx, mut dec_rx) = mpsc::unbounded_channel::<bool>();
-    *srv_a.test_close_decision_hook.write() = Some(Arc::new(move |closed| {
-        let _ = dec_tx.send(closed);
-    }));
-
-    let in_adopt_fut = in_adopt.notified();
-    tokio::pin!(in_adopt_fut);
-    in_adopt_fut.as_mut().enable();
-
-    srv_b.start_server().await.unwrap();
-    srv_a.start_server().await.unwrap();
-
-    let pid_a = srv_a.local_peer_id().unwrap();
-    let pid_b = srv_b.local_peer_id().unwrap();
-    let info_b = AddrInfo {
-        id: pid_b.clone(),
-        addrs: srv_b.listen_multiaddrs(),
-    };
-
-    let srv_a_dial = Arc::clone(&srv_a);
-    let dial_task = tokio::spawn(async move { srv_a_dial.dial_peer(info_b).await });
-
-    tokio::time::timeout(Duration::from_secs(5), in_adopt_fut)
-        .await
-        .expect("dial did not reach adoption hook");
-
-    // While A's dial to B is in flight, B opens an inbound stream and fails handshake.
-    let rw = open_raw_zenon_stream(&srv_b, &pid_a).await.unwrap();
-    crate::message::send_empty_list(&*rw, crate::legacy::PING_MSG)
-        .await
-        .unwrap();
-
-    let closed = tokio::time::timeout(Duration::from_secs(5), dec_rx.recv())
-        .await
-        .expect("timed out waiting for close decision")
-        .unwrap();
-    assert!(
-        !closed,
-        "close decision = true while dial in flight for same peer, want false"
-    );
-
-    release.cancel();
-    tokio::time::timeout(Duration::from_secs(5), dial_task)
-        .await
-        .expect("dial task timed out")
+    raw.shake(&dialed).await;
+    dial.await
         .unwrap()
-        .expect("dial to B must adopt cleanly");
-    assert_eq!(srv_a.peer_count(), 1);
-    assert!(server_is_connected(&srv_a, &pid_b).await);
-
-    rw.reset_and_drop().await;
-    srv_b.stop_server().await;
-    srv_a.stop_server().await;
+        .expect("the dial must adopt the peer cleanly");
+    assert_eq!(srv.peer_count(), 1);
+    assert!(raw.connected_to(&srv));
+    srv.stop_server().await;
 }
 
 /// Ports Go `TestInboundCannotTakeReservedSlotOverLoopback`,
@@ -956,9 +906,9 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "redial_bootstrap_peers did not reconnect C"
+                "maintain_peers did not reconnect C"
             );
-            srv_a.redial_bootstrap_peers();
+            srv_a.maintain_peers(&mut VecDeque::new());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(srv_a.outbound_deficit().0, 0);
@@ -1022,9 +972,9 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "dial_dht_candidates did not dial outbound candidate C"
+                "maintain_peers did not dial outbound candidate C"
             );
-            srv_a.dial_dht_candidates().await;
+            srv_a.maintain_peers(&mut VecDeque::new());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
@@ -1049,7 +999,7 @@ async fn dht_discovery_connects_indirect_peer() {
         min_connected_peers: 1,
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_a.start_server().await.unwrap();
@@ -1067,7 +1017,7 @@ async fn dht_discovery_connects_indirect_peer() {
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![info_a.clone()],
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_b.start_server().await.unwrap();
@@ -1100,7 +1050,7 @@ async fn dht_discovery_connects_indirect_peer() {
         discovery: true,
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![info_a],
-        dht_discovery_interval: Duration::from_millis(300),
+        dial_loop_interval: Duration::from_millis(300),
         ..Default::default()
     });
     srv_c.start_server().await.unwrap();
@@ -1152,67 +1102,85 @@ async fn dht_discovery_connects_indirect_peer() {
     srv_a.stop_server().await;
 }
 
-/// Regression test (#112.3): `do_proto_handshake` fails fast when remote sends an invalid
-/// frame even if the write side is completely stalled (never waiting 20s FRAME_WRITE_TIMEOUT).
-#[tokio::test]
-async fn do_proto_handshake_fails_fast_on_bad_frame_with_stalled_write() {
-    struct PendingWriter;
-    impl tokio::io::AsyncWrite for PendingWriter {
-        fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Pending
-        }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    let (mut raw_tx, raw_rx) = tokio::io::duplex(256);
-    let rw = StreamRw::from_parts(
-        Box::new(raw_rx),
-        Box::new(PendingWriter),
-        StreamMeta::default(),
-    );
-    // Send an invalid non-handshake code (PING_MSG = 2, empty list 0xc0).
-    let mut frame = Vec::with_capacity(9);
-    frame.extend_from_slice(&(crate::legacy::PING_MSG as u32).to_be_bytes());
-    frame.extend_from_slice(&1u32.to_be_bytes());
-    frame.push(0xc0);
-    use tokio::io::AsyncWriteExt as _;
-    raw_tx.write_all(&frame).await.unwrap();
-
-    let key = generate_key();
-    let srv = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(key.clone()),
-        max_peers: 8,
-        ..Default::default()
-    });
-    let our = ModernProtoHandshake {
+fn slow_writer() -> ModernProtoHandshake {
+    ModernProtoHandshake {
         version: LIBP2P_BASE_PROTOCOL_VERSION,
-        name: "fast-fail".into(),
+        name: "slow writer".into(),
         caps: Vec::new(),
         listen_port: 0,
-        id: pubkey_to_node_id(key.verifying_key()),
-    };
+        id: pubkey_to_node_id(generate_key().verifying_key()),
+    }
+}
 
-    let t0 = Instant::now();
-    let res = tokio::time::timeout(Duration::from_secs(2), srv.do_proto_handshake(&rw, &our))
-        .await
-        .expect("do_proto_handshake stalled on write side despite immediate invalid read");
-    assert!(res.is_err());
-    assert!(t0.elapsed() < Duration::from_secs(1));
+/// Our own half of the handshake has to be out before the remote's is judged (`setupStream` awaits
+/// `writeErrCh`), and a stream that breaks under it is no fault of the remote's.
+#[tokio::test]
+async fn our_handshake_is_sent_before_theirs_is_judged() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let srv = ModernBackend::new(quiet(4));
+    let our = slow_writer();
+    for write_ends in [true, false] {
+        let (mut to_us, reader) = tokio::io::duplex(256);
+        // Our frame does not fit until the other end reads.
+        let (writer, mut from_us) = tokio::io::duplex(1);
+        let rw = StreamRw::from_parts(Box::new(reader), Box::new(writer), StreamMeta::default());
+        // An empty Ping (code 2) instead of a handshake.
+        to_us
+            .write_all(&[0, 0, 0, 2, 0, 0, 0, 1, 0xc0])
+            .await
+            .unwrap();
+
+        let handshake = srv.do_proto_handshake(&rw, &our);
+        tokio::pin!(handshake);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut handshake).await;
+        assert!(early.is_err(), "judged before our write was over");
+        if write_ends {
+            let mut header = [0u8; 8];
+            let read = async {
+                from_us.read_exact(&mut header).await.unwrap();
+                let size = u32::from_be_bytes(header[4..].try_into().unwrap());
+                let mut payload = vec![0; size as usize];
+                from_us.read_exact(&mut payload).await.unwrap();
+            };
+            let (res, ()) = tokio::join!(handshake, read);
+            let Err(HandshakeError::Refused(reason)) = res else {
+                panic!("a Ping must be refused");
+            };
+            assert_eq!(reason, DiscReason::PROTOCOL_ERROR);
+        } else {
+            drop(from_us);
+            assert!(matches!(handshake.await, Err(HandshakeError::Broken(_))));
+        }
+    }
+}
+
+/// A remote that sends its handshake but does not take ours has `StreamWriteTimeout`. Nothing else
+/// ends the wait here, so the test lasts that long.
+#[tokio::test]
+async fn a_stalled_handshake_write_ends_after_20_s() {
+    let srv = ModernBackend::new(quiet(4));
+    let our = slow_writer();
+    let (to_us, reader) = tokio::io::duplex(256);
+    let (writer, _from_us) = tokio::io::duplex(1);
+    let rw = StreamRw::from_parts(Box::new(reader), Box::new(writer), StreamMeta::default());
+    let theirs = StreamRw::from_parts(
+        Box::new(tokio::io::empty()),
+        Box::new(to_us),
+        StreamMeta::default(),
+    );
+    send(&*theirs, LIBP2P_HANDSHAKE_MSG, &our).await.unwrap();
+
+    let started = Instant::now();
+    let Err(HandshakeError::Broken(err)) = srv.do_proto_handshake(&rw, &our).await else {
+        panic!("the write cannot have ended");
+    };
+    let took = started.elapsed();
+    assert!(err.to_string().starts_with("send handshake: "), "{err}");
+    let limit = Duration::from_secs(20);
+    assert!(
+        took >= limit && took < limit + Duration::from_secs(2),
+        "{took:?}"
+    );
 }
 
 /// M3: Exact Go `BasicConnMgr` trim math (`go-libp2p/p2p/net/connmgr/connmgr.go:465-540`)
@@ -1309,12 +1277,16 @@ async fn conn_mgr_trims_unadopted_while_adopted_peer_survives() {
     let srv = ModernBackend::new(ModernBackendConfig {
         private_key: Some(srv_key),
         max_peers: 1,
-        max_pending_peers: 1, // low = 1, high = 2
         listen_addr: "127.0.0.1:0".into(),
         no_dial: true,
         ..Default::default()
     });
-    srv.set_conn_mgr_timings(Duration::from_millis(120), Duration::from_millis(40));
+    *srv.test_conn_mgr_limits.write() = Some(ConnMgrLimits {
+        low: 1,
+        high: 2,
+        grace: Duration::from_millis(120),
+        trim_period: Duration::from_millis(40),
+    });
     srv.start_server().await.unwrap();
     let srv_pid = srv.local_peer_id().unwrap();
     let srv_addrs = srv.listen_multiaddrs();
@@ -1401,154 +1373,6 @@ async fn conn_mgr_trims_unadopted_while_adopted_peer_survives() {
     srv.stop_server().await;
 }
 
-/// B1 + B2 + B3 + loopback guard: Observed external addresses require 4 distinct remote
-/// observer IPs (NOT PeerIds on one IP), are capped at 2 ports per port-zeroed `(IP, transport)`
-/// group key so distinct IPs never compete, promote capped-out quorum addresses via `gc()`
-/// `(added, removed)` when an active address expires, and ignore unspecified / non-local loopback.
-#[test]
-fn observed_addr_tracker_quorum_cap_and_ttl() {
-    let ttl = Duration::from_secs(60);
-    let mut tr = ObservedAddrTracker::new(ttl);
-    let t0 = Instant::now();
-
-    let p1_port1: Multiaddr = "/ip4/203.0.113.1/tcp/35995".parse().unwrap();
-    let p1_port2: Multiaddr = "/ip4/203.0.113.1/tcp/35996".parse().unwrap();
-    let p1_port3: Multiaddr = "/ip4/203.0.113.1/tcp/35997".parse().unwrap();
-    let other_ip: Multiaddr = "/ip4/203.0.113.2/tcp/35995".parse().unwrap();
-    let ip6_addr: Multiaddr = "/ip6/2001:db8::1/tcp/35995".parse().unwrap();
-    let unspec: Multiaddr = "/ip4/0.0.0.0/tcp/35995".parse().unwrap();
-    let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/35995".parse().unwrap();
-
-    let obs = |n: u8| {
-        observer_group_from_multiaddr(&format!("/ip4/198.51.100.{n}/tcp/40000").parse().unwrap())
-            .unwrap()
-    };
-
-    // B1: 4 distinct PeerIds connecting from ONE remote IP all map to the SAME observer_group
-    // and MUST NOT confirm!
-    let single_ip_conns = [
-        format!("/ip4/198.51.100.1/tcp/40001/p2p/{}", rand_pid()),
-        format!("/ip4/198.51.100.1/tcp/40002/p2p/{}", rand_pid()),
-        format!("/ip4/198.51.100.1/tcp/40003/p2p/{}", rand_pid()),
-        format!("/ip6/::ffff:198.51.100.1/tcp/40004/p2p/{}", rand_pid()),
-    ];
-    for conn in &single_ip_conns {
-        let group = observer_group_from_multiaddr(&conn.parse().unwrap()).unwrap();
-        let (added, removed) = tr.record_observation(group, p1_port1.clone(), t0);
-        assert!(added.is_empty());
-        assert!(removed.is_empty());
-    }
-    assert!(tr.confirmed_addrs().is_empty());
-
-    // 2 more distinct IPs (total 3) -> still below quorum of 4.
-    assert!(tr
-        .record_observation(obs(2), p1_port1.clone(), t0)
-        .0
-        .is_empty());
-    assert!(tr
-        .record_observation(obs(3), p1_port1.clone(), t0)
-        .0
-        .is_empty());
-    assert!(tr.confirmed_addrs().is_empty());
-
-    // 4th distinct remote IP confirms `p1_port1`!
-    let (added, removed) = tr.record_observation(obs(4), p1_port1.clone(), t0);
-    assert_eq!(added, vec![p1_port1.clone()]);
-    assert!(removed.is_empty());
-    assert!(tr.confirmed_addrs().contains(&p1_port1));
-
-    // B3: 2nd port on the SAME IP confirms cleanly (at t0 + 10s).
-    let t1 = t0 + Duration::from_secs(10);
-    for i in 1..=3 {
-        assert!(tr
-            .record_observation(obs(i), p1_port2.clone(), t1)
-            .0
-            .is_empty());
-    }
-    let (added, _) = tr.record_observation(obs(4), p1_port2.clone(), t1);
-    assert_eq!(added, vec![p1_port2.clone()]);
-    assert_eq!(tr.confirmed_addrs().len(), 2);
-
-    // B3: 3rd port on the SAME IP (at t0 + 20s) has quorum of 4, but is capped at 2 ports
-    // in the `/ip4/203.0.113.1/tcp/0` port-zeroed group!
-    let t2 = t0 + Duration::from_secs(20);
-    for i in 1..=4 {
-        let (added, removed) = tr.record_observation(obs(i), p1_port3.clone(), t2);
-        assert!(added.is_empty());
-        assert!(removed.is_empty());
-    }
-    assert_eq!(tr.confirmed_addrs().len(), 2);
-    assert!(!tr.confirmed_addrs().contains(&p1_port3));
-
-    // B3: A DIFFERENT IPv4 address (`203.0.113.2`) has a distinct port-zeroed group key
-    // (`/ip4/203.0.113.2/tcp/0`) and confirms cleanly without competing with `203.0.113.1`!
-    for i in 1..=3 {
-        assert!(tr
-            .record_observation(obs(i), other_ip.clone(), t2)
-            .0
-            .is_empty());
-    }
-    let (added, removed) = tr.record_observation(obs(4), other_ip.clone(), t2);
-    assert_eq!(added, vec![other_ip.clone()]);
-    assert!(removed.is_empty());
-    assert_eq!(tr.confirmed_addrs().len(), 3);
-
-    // Distinct IPv6 address confirms independently too.
-    for i in 1..=3 {
-        assert!(tr
-            .record_observation(obs(i), ip6_addr.clone(), t2)
-            .0
-            .is_empty());
-    }
-    let (added, _) = tr.record_observation(obs(4), ip6_addr.clone(), t2);
-    assert_eq!(added, vec![ip6_addr.clone()]);
-    assert_eq!(tr.confirmed_addrs().len(), 4);
-
-    // Unspecified and loopback observed addresses are unconditionally rejected (`obsaddr.go:377`).
-    let loopback_v6: Multiaddr = "/ip6/::1/tcp/35995".parse().unwrap();
-    for i in 1..=4 {
-        assert!(tr
-            .record_observation(obs(i), unspec.clone(), t2)
-            .0
-            .is_empty());
-        assert!(tr
-            .record_observation(obs(i), loopback.clone(), t2)
-            .0
-            .is_empty());
-        assert!(tr
-            .record_observation(obs(i), loopback_v6.clone(), t2)
-            .0
-            .is_empty());
-    }
-    assert!(!tr.confirmed_addrs().contains(&unspec));
-    assert!(!tr.confirmed_addrs().contains(&loopback));
-    assert!(!tr.confirmed_addrs().contains(&loopback_v6));
-
-    // B2: When `p1_port1` (observed at t0) expires at t0 + ttl + 1s while `p1_port2` (t1)
-    // and capped-out `p1_port3` (t2) are still fresh, `gc()` MUST return BOTH
-    // `added = [p1_port3]` (promoted!) AND `removed = [p1_port1]` (expired!).
-    let (gc_added, gc_removed) = tr.gc(t0 + ttl + Duration::from_secs(1));
-    assert_eq!(
-        gc_removed,
-        vec![p1_port1.clone()],
-        "expired p1_port1 must be removed by gc()"
-    );
-    assert_eq!(
-        gc_added,
-        vec![p1_port3.clone()],
-        "capped-out quorum address p1_port3 must be promoted in gc() added!"
-    );
-    assert!(tr.confirmed_addrs().contains(&p1_port2));
-    assert!(tr.confirmed_addrs().contains(&p1_port3));
-    assert!(!tr.confirmed_addrs().contains(&p1_port1));
-
-    // After everything expires, `gc()` removes all remaining confirmed addresses.
-    let (gc_added2, gc_removed2) = tr.gc(t2 + ttl + Duration::from_secs(1));
-    assert!(gc_added2.is_empty());
-    assert_eq!(gc_removed2.len(), 4);
-    assert!(tr.confirmed_addrs().is_empty());
-}
-
 /// M4: Locked `peerstore_dir` propagates open error without quarantining or modifying
 /// the live database directory, leaving stored peers intact once unlocked.
 #[tokio::test]
@@ -1572,32 +1396,34 @@ async fn locked_peerstore_dir_fails_start_without_quarantine() {
         srv.start_server().await.is_err(),
         "locked PeerDb must fail server start rather than quarantining or silently disabling"
     );
-    let quarantined: Vec<_> = [dir.path(), &pdb_path]
-        .into_iter()
-        .flat_map(|d| std::fs::read_dir(d).unwrap())
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
-        .collect();
-    assert!(
-        quarantined.is_empty(),
-        "locked PeerDb must NEVER be quarantined"
-    );
+    // Neither the directory nor, as for a corrupt one, a file in it.
+    for place in [dir.path(), &pdb_path] {
+        let quarantined: Vec<_> = std::fs::read_dir(place)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert!(
+            quarantined.is_empty(),
+            "locked PeerDb must NEVER be quarantined: {quarantined:?}"
+        );
+    }
 
     held.close().unwrap();
     drop(held);
 
     // Once unlocked, server starts cleanly and sees the original stored peer!
     srv.start_server().await.unwrap();
-    let seeds = srv.peerdb().unwrap().seeds(0);
+    let seeds = srv.peerdb().unwrap().seeds(9);
     assert_eq!(seeds.len(), 1);
     assert_eq!(seeds[0].id, pid);
     srv.stop_server().await;
 }
 
-/// M4: A corrupt snapshot in `peerstore_dir` is quarantined and recreated cleanly during
-/// `start_server`, never failing or hanging startup.
+/// M4: A corrupt peer database is quarantined and recreated cleanly during `start_server`,
+/// never failing or hanging startup.
 #[tokio::test]
-async fn corrupt_peerstore_dir_recovers_on_start() {
+async fn corrupt_peerdb_recovers_on_start() {
     let dir = ScratchDir::new("p2pa-backend-test").unwrap();
     let pdb_path = dir.path().join("libp2p-peerstore");
     std::fs::create_dir_all(&pdb_path).unwrap();
@@ -1613,7 +1439,7 @@ async fn corrupt_peerstore_dir_recovers_on_start() {
     });
     srv.start_server()
         .await
-        .expect("server must recover from corrupt peerstore dir");
+        .expect("server must recover from a corrupt peer database");
     assert!(
         srv.peerdb().is_some(),
         "recovered persistent PeerDb should be open"
@@ -1632,10 +1458,9 @@ async fn corrupt_peerstore_dir_recovers_on_start() {
     assert_eq!(quarantined.len(), 1);
 }
 
-/// L8 + L9: Outbound `peer_origins` strips trailing `/p2p/<id>`, and `identified_addrs`
-/// is evicted on `ConnectionClosed`.
+/// The origin of a peer that we dialed is without its ID, and is forgotten when the peer leaves.
 #[tokio::test]
-async fn outbound_origin_strips_p2p_and_clears_identified_on_close() {
+async fn the_origin_of_a_peer_has_no_id_and_goes_with_it() {
     let srv_a = ModernBackend::new(ModernBackendConfig {
         private_key: Some(generate_key()),
         max_peers: 4,
@@ -1664,276 +1489,827 @@ async fn outbound_origin_strips_p2p_and_clears_identified_on_close() {
         .unwrap();
     wait_for_peers(&srv_a, 1, Duration::from_secs(5)).await;
 
+    // The origins are recorded by a task of their own.
     let handles_a = srv_a.handles.read().clone().unwrap();
-    let origin = handles_a
-        .transport
-        .remote_origin(&pid_b)
-        .expect("outbound peer_origins entry");
+    let origin = || handles_a.transport.remote_origin(&pid_b);
+    eventually("outbound peer_origins entry", || origin().is_some()).await;
+    let origin = origin().unwrap();
     assert!(
         !matches!(origin.iter().last(), Some(MaProtocol::P2p(_))),
         "outbound peer_origins must strip trailing /p2p/<id>, got {origin}"
     );
 
-    // Wait briefly for Identify to populate identified_addrs, then shut down B.
-    let id_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while handles_a.transport.peer_addrs(&pid_b).is_empty()
-        && tokio::time::Instant::now() < id_deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     srv_b.stop_server().await;
-
-    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !handles_a.transport.peer_addrs(&pid_b).is_empty()
-        || handles_a.transport.remote_origin(&pid_b).is_some()
-    {
-        assert!(
-            tokio::time::Instant::now() < close_deadline,
-            "identified_addrs/peer_origins were not cleared on ConnectionClosed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        handles_a.transport.peer_addrs(&pid_b).is_empty()
-            && handles_a.transport.remote_origin(&pid_b).is_none()
-    );
+    let gone = || handles_a.transport.remote_origin(&pid_b).is_none();
+    eventually("the origin is forgotten", gone).await;
     srv_a.stop_server().await;
 }
 
-/// B1 regression: `refresh_kad` keeps discovered unconnected peers solely inside the bounded
-/// `KadRoutingTable` and NEVER leaks them into `identified_addrs`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs() {
-    let srv_a = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(generate_key()),
-        max_peers: 8,
-        listen_addr: "127.0.0.1:0".into(),
-        no_dial: true,
+/// A refresh takes connected DHT servers that are missing into the Kademlia table, and out of it all
+/// that do not answer, also those that the lookup does not come to. A failed dial of our own says
+/// nothing about the table, as in go-zenon-v1.
+#[tokio::test]
+async fn a_refresh_looks_after_the_kademlia_table() {
+    let with_kad = || ModernBackendConfig {
         discovery: true,
-        ..Default::default()
-    });
-    let srv_b = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(generate_key()),
-        max_peers: 8,
-        listen_addr: "127.0.0.1:0".into(),
-        no_dial: true,
-        discovery: true,
-        ..Default::default()
-    });
-    srv_a.start_server().await.unwrap();
-    srv_b.start_server().await.unwrap();
+        ..quiet(4)
+    };
+    let (srv, peer) = (start_node(with_kad()).await, start_node(with_kad()).await);
+    let id = peer.local_peer_id().unwrap();
+    let addrs = peer.listen_multiaddrs();
+    let info = AddrInfo {
+        id: id.clone(),
+        addrs,
+    };
+    dial_until_connected(&srv, info, Duration::from_secs(5)).await;
+    let handles = srv.handles.read().clone().unwrap();
+    let transport = &handles.transport;
+    let has = |id| transport.list_kad_peers().iter().any(|(p, _)| p == id);
+    eventually("the peer is in the table", || has(&id)).await;
+    transport.server.remove_kad_peer(&id);
+    srv.trigger_dht_refresh(&handles);
+    eventually("it is in the table again", || has(&id)).await;
 
-    // Seed B's Kademlia routing table with 15 synthetic unconnected peers so B returns them
-    // in `FIND_NODE` responses when A runs `refresh_kad`.
-    let handles_b = srv_b.handles.read().clone().unwrap();
-    let mut synthetic_ids = Vec::new();
-    for i in 0..15u8 {
-        let mut raw_id = vec![0x12, 0x20];
-        raw_id.extend_from_slice(&[0xA0u8.wrapping_add(i); 32]);
-        let pid = ModernPeerId::from_bytes(raw_id).unwrap();
-        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", 1)
-            .parse()
-            .expect("multiaddr");
-        handles_b.transport.add_kad_address(pid.clone(), vec![addr]);
-        synthetic_ids.push(pid);
+    // From here on there is no refresh but ours.
+    let order = std::sync::atomic::Ordering::AcqRel;
+    let free = || !srv.refreshing_dht.swap(true, order);
+    eventually("the refresh is over", free).await;
+    let nowhere: Vec<Multiaddr> = vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()];
+    let dead = AddrInfo {
+        id: peer_id_from_ecdsa(&generate_key()),
+        addrs: nowhere.clone(),
+    };
+    transport.add_kad_address(dead.id.clone(), nowhere.clone());
+    assert!(srv.dial_peer(dead.clone()).await.is_err());
+    assert!(has(&dead.id));
+    for _ in 0..60 {
+        transport.add_kad_address(peer_id_from_ecdsa(&generate_key()), nowhere.clone());
     }
-
-    let pid_b = srv_b.local_peer_id().unwrap();
-    let addrs_b = srv_b.listen_multiaddrs();
-    srv_a
-        .dial_peer(AddrInfo {
-            id: pid_b.clone(),
-            addrs: addrs_b,
-        })
-        .await
-        .unwrap();
-    wait_for_peers(&srv_a, 1, Duration::from_secs(5)).await;
-
-    let handles_a = srv_a.handles.read().clone().unwrap();
-    // Wait until A has B in its Kad table via Identify.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while !handles_a
-        .transport
+    assert!(transport.list_kad_peers().len() > crate::modern::protocols::KAD_K_VALUE + 1);
+    // There has just been a lookup at each distance, so the refresh looks only for ourselves.
+    let table = &transport.server.shared.kad_table;
+    table.write().looked_up_everywhere(Instant::now());
+    transport.refresh_kad().await.unwrap();
+    let left: Vec<_> = transport
         .list_kad_peers()
-        .iter()
-        .any(|(p, _)| p == &pid_b)
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "B never entered A's Kad table"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    // Prove B really returns the synthetic peers over `/znn/kad/1.0.0` FIND_NODE...
-    let wire_found = handles_a
-        .transport
-        .server
-        .session(&pid_b)
-        .expect("connected session to B")
-        .find_node(&[0x12, 0x20, 0x55])
-        .await
-        .expect("FIND_NODE to B");
-    assert!(
-        wire_found
-            .iter()
-            .filter(|kp| synthetic_ids.contains(&kp.peer_id))
-            .count()
-            >= 15,
-        "B must return the 15 synthetic peers in FIND_NODE"
-    );
-
-    handles_a.transport.refresh_kad().await.unwrap();
-    // ...while NONE of the unconnected peers learned via Kademlia leak into `identified_addrs`.
-    for pid in &synthetic_ids {
-        assert!(
-            handles_a.transport.peer_addrs(pid).is_empty(),
-            "unconnected Kad peer {pid} leaked into identified_addrs"
-        );
-    }
-    assert!(
-        handles_a.transport.identified_addrs.read().len() <= 1,
-        "identified_addrs must only track connected peers, got {}",
-        handles_a.transport.identified_addrs.read().len()
-    );
-
-    srv_b.stop_server().await;
-    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !handles_a.transport.identified_addrs.read().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < close_deadline,
-            "identified_addrs not empty after peer disconnect: {}",
-            handles_a.transport.identified_addrs.read().len()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    srv_a.stop_server().await;
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(left, [id]);
+    srv.stop_server().await;
+    peer.stop_server().await;
 }
 
-/// N1 + R2 regression: drives the REAL `run_transport_driver` over its `ModernEvent` channel
-/// (`Connected -> Identified -> Disconnected -> late Identified`) and verifies that a late
-/// `Identified` arriving after `Disconnected` is ignored and leaves zero entries in
-/// `identified_addrs`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn late_identified_after_disconnected_does_not_leak_identified_addrs() {
-    let key = generate_key();
-    let local_id = ecdsa_to_modern_identity(&key);
-    let server = Arc::new(
-        ModernServer::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            local_id.clone(),
-            ModernConfig::default(),
-        )
+/// The first DHT server that we meet is asked soon for others, not only with the next periodic refresh
+/// (`fixRTIfNeeded`).
+#[tokio::test]
+async fn a_new_dht_server_is_soon_asked_for_others() {
+    let with_kad = || ModernBackendConfig {
+        discovery: true,
+        ..quiet(4)
+    };
+    let (srv, peer) = (start_node(with_kad()).await, start_node(with_kad()).await);
+    let transport_of = |node: &ModernBackend| {
+        let handles = node.handles.read().clone().unwrap();
+        Arc::clone(&handles.transport)
+    };
+    let other = peer_id_from_ecdsa(&generate_key());
+    let nowhere = vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()];
+    transport_of(&peer).add_kad_address(other.clone(), nowhere);
+    // Its own refreshes would find out that nobody is there.
+    let busy = std::sync::atomic::Ordering::AcqRel;
+    assert!(!peer.refreshing_dht.swap(true, busy));
+    // The refresh at the start is over by then.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let info = AddrInfo {
+        id: peer.local_peer_id().unwrap(),
+        addrs: peer.listen_multiaddrs(),
+    };
+    dial_until_connected(&srv, info, Duration::from_secs(5)).await;
+    let server = Arc::clone(&transport_of(&srv).server);
+    let told = || server.known_peers().contains(&other);
+    eventually("we know the other one", told).await;
+    srv.stop_server().await;
+    peer.stop_server().await;
+}
+
+/// The refresh after which the first DHT servers do not make way for others so easily any more is
+/// followed by another one, and a minute later nobody makes way at all (`rtPeerLoop`).
+#[tokio::test]
+async fn the_first_refresh_is_followed_by_another_one() {
+    let with_kad = || ModernBackendConfig {
+        discovery: true,
+        ..quiet(4)
+    };
+    let (srv, peer) = (start_node(with_kad()).await, start_node(with_kad()).await);
+    // There is no refresh but ours.
+    let busy = std::sync::atomic::Ordering::AcqRel;
+    assert!(!srv.refreshing_dht.swap(true, busy));
+    let id = peer.local_peer_id().unwrap();
+    let addrs = peer.listen_multiaddrs();
+    let info = AddrInfo {
+        id: id.clone(),
+        addrs,
+    };
+    dial_until_connected(&srv, info, Duration::from_secs(5)).await;
+    let transport = Arc::clone(&srv.handles.read().clone().unwrap().transport);
+    let has = |id| transport.list_kad_peers().iter().any(|(p, _)| p == id);
+    eventually("the peer is in the table", || has(&id)).await;
+    transport.refresh_kad().await.unwrap();
+
+    let table = &transport.server.shared.kad_table;
+    let own = srv.local_peer_id().unwrap();
+    let bits = |id: &ModernPeerId| {
+        let distance = crate::modern::protocols::kad_distance(own.as_bytes(), id.as_bytes());
+        u128::from_be_bytes(distance[..16].try_into().unwrap()).leading_zeros()
+    };
+    let others = std::iter::repeat_with(|| peer_id_from_ecdsa(&generate_key()));
+    let mut alike = others.filter(|other| bits(other) == bits(&id));
+    let now = Instant::now();
+    let use_for = |id: &_, after| {
+        table
+            .read()
+            .has_use_for(id, now + Duration::from_secs(after))
+    };
+    for other in alike
+        .by_ref()
+        .take(crate::modern::protocols::KAD_K_VALUE - 1)
+    {
+        assert!(use_for(&other, 1000));
+        table.write().answered(&other, now);
+    }
+    let next = alike.next().unwrap();
+    assert!(use_for(&next, 50) && !use_for(&next, 60));
+    srv.stop_server().await;
+    peer.stop_server().await;
+}
+
+mod addresses;
+mod dial_hints;
+mod dial_history;
+mod dial_loop;
+mod shared_dial;
+mod simultaneous_dial;
+mod stop;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+/// Waits until `cond` holds.
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A peer driven frame by frame: the transport alone, with no Zenon session logic behind it.
+struct RawHost {
+    key: SigningKey,
+    pid: ModernPeerId,
+    host: ModernServer,
+}
+
+impl RawHost {
+    /// A peer without the tie-break marker, like go-zenon.
+    async fn new() -> Self {
+        Self::with_key(generate_key(), false).await
+    }
+
+    async fn with_key(key: SigningKey, tie_break: bool) -> Self {
+        let any = "127.0.0.1:0".parse().unwrap();
+        Self::at(tcp::listen(any).unwrap(), key, tie_break)
+    }
+
+    fn at(listener: tokio::net::TcpListener, key: SigningKey, tie_break: bool) -> Self {
+        let config = ModernConfig {
+            tie_break,
+            ..ModernConfig::default()
+        };
+        let (addr, identity) = (listener.local_addr(), ecdsa_to_modern_identity(&key));
+        let host = ModernServer::start(listener, addr.unwrap(), identity, config, None);
+        Self {
+            pid: host.local_peer_id().clone(),
+            key,
+            host,
+        }
+    }
+
+    fn info(&self) -> AddrInfo {
+        AddrInfo {
+            id: self.pid.clone(),
+            addrs: vec![socket_to_multiaddr(self.host.listen_addr())],
+        }
+    }
+
+    fn handshake(&self) -> ModernProtoHandshake {
+        ModernProtoHandshake {
+            version: LIBP2P_BASE_PROTOCOL_VERSION,
+            name: "raw".into(),
+            caps: vec![crate::protocol::Cap::new("eth", 61)],
+            listen_port: 0,
+            id: pubkey_to_node_id(self.key.verifying_key()),
+        }
+    }
+
+    /// Opens `/znn/eth/1` to `srv`, connecting first if needed.
+    async fn open(&self, srv: &ModernBackend) -> Arc<StreamRw> {
+        self.try_open(srv).await.unwrap()
+    }
+
+    async fn try_open(&self, srv: &ModernBackend) -> Result<Arc<StreamRw>, ModernError> {
+        let pid = srv.local_peer_id().unwrap();
+        let session = match self.host.session(&pid) {
+            Some(s) => s,
+            None => {
+                let (ip, port) = parse_multiaddr_ip_port(&srv.listen_multiaddrs()[0]).unwrap();
+                self.host
+                    .dial(SocketAddr::new(ip, port), Some(&pid))
+                    .await?
+            }
+        };
+        let stream = session.open_protocol_stream(PROTO_ID).await?;
+        Ok(StreamRw::new(stream, StreamMeta::default()))
+    }
+
+    async fn accept(&self) -> Arc<StreamRw> {
+        let incoming = tokio::time::timeout(WAIT, self.host.accept_eth_stream())
+            .await
+            .expect("no incoming stream")
+            .unwrap();
+        StreamRw::new(incoming.stream.into_inner(), StreamMeta::default())
+    }
+
+    /// Completes the handshake on `rw` and returns the remote's half.
+    async fn shake(&self, rw: &StreamRw) -> ModernProtoHandshake {
+        send(rw, LIBP2P_HANDSHAKE_MSG, &self.handshake())
+            .await
+            .unwrap();
+        next_frame(rw).await.expect("handshake").decode().unwrap()
+    }
+
+    fn connected_to(&self, srv: &ModernBackend) -> bool {
+        self.host.is_connected(&srv.local_peer_id().unwrap())
+    }
+
+    /// Closes every connection to `srv` and waits until it noticed.
+    async fn hang_up(&self, srv: &ModernBackend) {
+        self.host.close_peer(&srv.local_peer_id().unwrap()).await;
+        let handles = srv.handles.read().clone().unwrap();
+        eventually("hang up", || !handles.transport.is_connected(&self.pid)).await;
+    }
+}
+
+async fn next_frame(rw: &StreamRw) -> Result<crate::message::Msg, P2pError> {
+    tokio::time::timeout(WAIT, rw.read_msg())
         .await
-        .unwrap(),
-    );
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let shared = Arc::new(TransportShared {
-        local_peer_id: local_id.peer_id(),
-        server: Arc::clone(&server),
-        peer_origins: RwLock::new(HashMap::new()),
-        peer_local_addrs: RwLock::new(HashMap::new()),
-        identified_addrs: RwLock::new(HashMap::new()),
-        confirmed_external: RwLock::new(Vec::new()),
-        nat_external: RwLock::new(None),
-        cmd_tx: cmd_tx.clone(),
-        has_kad: false,
+        .expect("the remote sent nothing and did not end the stream")
+}
+
+/// Reads up to the remote's `Disc`; `None` when the stream ends without one.
+async fn disc_reason(rw: &StreamRw) -> Option<DiscReason> {
+    loop {
+        let mut msg = next_frame(rw).await.ok()?;
+        if msg.code == LIBP2P_DISC_MSG {
+            return Some(crate::peer_error::decode_disc_reason(&msg.read_all()).unwrap());
+        }
+    }
+}
+
+/// `eth/61` that idles until its peer ends.
+fn idle_eth() -> Protocol {
+    Protocol {
+        name: "eth".into(),
+        version: 61,
+        length: 8,
+        run: Arc::new(|_peer, rw| {
+            Box::pin(async move {
+                if let Some(closed) = rw.closed() {
+                    closed.cancelled().await;
+                }
+                Ok(())
+            })
+        }),
+    }
+}
+
+async fn start_node(mut cfg: ModernBackendConfig) -> Arc<ModernBackend> {
+    if cfg.protocols.is_empty() {
+        cfg.protocols.push(idle_eth());
+    }
+    let srv = ModernBackend::new(ModernBackendConfig {
+        private_key: cfg.private_key.clone().or_else(|| Some(generate_key())),
+        listen_addr: "127.0.0.1:0".into(),
+        ..cfg
     });
-    let peer_mu = Arc::new(RwLock::new(PeerTable::default()));
-    let close_hook = Arc::new(RwLock::new(None));
-    let driver = tokio::spawn(run_transport_driver(
-        Arc::clone(&shared),
-        peer_mu,
-        cmd_rx,
-        events_rx,
-        4,
-        8,
-        Duration::from_secs(10),
-        Duration::from_secs(10),
-        close_hook,
-    ));
+    srv.start_server().await.unwrap();
+    srv
+}
 
-    let mk_pid = |b: u8| {
-        let mut raw = vec![0x12, 0x20];
-        raw.extend_from_slice(&[b; 32]);
-        ModernPeerId::from_bytes(raw).unwrap()
-    };
-    let peer_a = mk_pid(0x5A);
-    let peer_b = mk_pid(0x5B);
-    let listen_ma: Multiaddr = "/ip4/127.0.0.1/tcp/40002".parse().unwrap();
-    let info = crate::modern::protocols::IdentifyInfo {
-        listen_addrs: vec![listen_ma.to_vec()],
+fn quiet(max_peers: usize) -> ModernBackendConfig {
+    ModernBackendConfig {
+        max_peers,
+        min_connected_peers: 0,
+        no_dial: true,
         ..Default::default()
+    }
+}
+
+/// Every refused handshake names its reason (`setupStream`). A peer that is not adopted also loses
+/// its connection, except when it never got as far as a bad handshake.
+#[tokio::test]
+async fn refused_handshakes_name_their_reason() {
+    let srv = start_node(quiet(8)).await;
+    let other_id = pubkey_to_node_id(generate_key().verifying_key());
+    type Edit = Box<dyn Fn(&mut ModernProtoHandshake)>;
+    let cases: Vec<(&str, DiscReason, Edit)> = vec![
+        (
+            "version",
+            DiscReason::INCOMPATIBLE_VERSION,
+            Box::new(|h| h.version = 99),
+        ),
+        (
+            "another node's id",
+            DiscReason::UNEXPECTED_IDENTITY,
+            Box::new(move |h| h.id = other_id),
+        ),
+        (
+            "id off the curve",
+            DiscReason::PROTOCOL_ERROR,
+            Box::new(|h| h.id = NodeId([1; 64])),
+        ),
+        (
+            "zero id",
+            DiscReason::PROTOCOL_ERROR,
+            Box::new(|h| h.id = NodeId::ZERO),
+        ),
+        (
+            "no shared protocol",
+            DiscReason::USELESS_PEER,
+            Box::new(|h| h.caps = vec![crate::protocol::Cap::new("eth", 60)]),
+        ),
+    ];
+    for (what, want, edit) in cases {
+        let raw = RawHost::new().await;
+        let rw = raw.open(&srv).await;
+        let mut hs = raw.handshake();
+        edit(&mut hs);
+        send(&*rw, LIBP2P_HANDSHAKE_MSG, &hs).await.unwrap();
+        assert_eq!(disc_reason(&rw).await, Some(want), "{what}");
+        eventually(what, || !raw.connected_to(&srv)).await;
+    }
+
+    let raw = RawHost::new().await;
+    let rw = raw.open(&srv).await;
+    crate::message::send_empty_list(&*rw, crate::legacy::PING_MSG)
+        .await
+        .unwrap();
+    assert_eq!(disc_reason(&rw).await, Some(DiscReason::PROTOCOL_ERROR));
+    eventually("a Ping before the handshake", || !raw.connected_to(&srv)).await;
+
+    // Leaving during the handshake is no offence: the connection stays.
+    let raw = RawHost::new().await;
+    let rw = raw.open(&srv).await;
+    rw.end_with_disc(DiscReason::QUITTING, StreamEnd::Reset)
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(raw.connected_to(&srv));
+    srv.stop_server().await;
+}
+
+/// Streams refused before the handshake get `Disc` and `FIN` on an open connection
+/// (`rejectStreamWithReason`).
+#[tokio::test]
+async fn refused_streams_name_their_reason_and_keep_the_connection() {
+    let srv = start_node(quiet(1)).await;
+    let first = RawHost::new().await;
+    let stalled = first.open(&srv).await;
+    let pending = first.open(&srv).await;
+    assert_eq!(
+        disc_reason(&pending).await,
+        Some(DiscReason::ALREADY_CONNECTED),
+        "second stream while the first is in its handshake"
+    );
+
+    let late = RawHost::new().await;
+    let rw = late.open(&srv).await;
+    assert_eq!(
+        disc_reason(&rw).await,
+        Some(DiscReason::TOO_MANY_PEERS),
+        "a handshake in progress holds the only inbound slot"
+    );
+
+    first.shake(&stalled).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+    let dup = first.open(&srv).await;
+    assert_eq!(
+        disc_reason(&dup).await,
+        Some(DiscReason::ALREADY_CONNECTED),
+        "second stream of an adopted peer"
+    );
+    let rw = late.open(&srv).await;
+    assert_eq!(
+        disc_reason(&rw).await,
+        Some(DiscReason::TOO_MANY_PEERS),
+        "the peer table is full"
+    );
+    assert!(first.connected_to(&srv) && late.connected_to(&srv));
+    assert_eq!(srv.peer_count(), 1);
+    srv.stop_server().await;
+}
+
+/// Handshakes in progress are bounded by the inbound peer limit alone. They used to share a limit
+/// of 10, so ten silent peers locked everyone else out.
+#[tokio::test]
+async fn stalled_handshakes_do_not_block_other_inbound_peers() {
+    let srv = start_node(quiet(16)).await;
+    let mut held = Vec::new();
+    for _ in 0..15 {
+        let raw = RawHost::new().await;
+        let rw = raw.open(&srv).await;
+        // The server speaks first, so its handshake proves this one is in progress.
+        assert_eq!(next_frame(&rw).await.unwrap().code, LIBP2P_HANDSHAKE_MSG);
+        held.push((raw, rw));
+    }
+    let honest = RawHost::new().await;
+    let rw = honest.open(&srv).await;
+    honest.shake(&rw).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+
+    let late = RawHost::new().await;
+    let rw = late.open(&srv).await;
+    assert_eq!(disc_reason(&rw).await, Some(DiscReason::TOO_MANY_PEERS));
+    srv.stop_server().await;
+}
+
+/// The handshake carries the real listen port (`localProtoHandshake`).
+#[tokio::test]
+async fn handshake_carries_the_listen_port() {
+    let srv = start_node(quiet(4)).await;
+    let (_, port) = parse_multiaddr_ip_port(&srv.listen_multiaddrs()[0]).unwrap();
+    let raw = RawHost::new().await;
+    let rw = raw.open(&srv).await;
+
+    let theirs = raw.shake(&rw).await;
+    assert_eq!(theirs.listen_port, u64::from(port));
+    wait_for_peers(&srv, 1, WAIT).await;
+    srv.stop_server().await;
+}
+
+/// A dial that ends in a refusal or an identity failure is penalised; one that finds the peer
+/// connected is not (`dialAddrInfoClaimed`).
+#[tokio::test]
+async fn failed_dials_back_off_and_connected_peers_do_not() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let key = raw.pid.to_string();
+
+    let dial = tokio::spawn({
+        let (srv, info) = (Arc::clone(&srv), raw.info());
+        async move { srv.dial_peer(info).await }
+    });
+    let rw = raw.accept().await;
+    rw.end_with_disc(DiscReason::TOO_MANY_PEERS, StreamEnd::Fin)
+        .await;
+    assert!(dial.await.unwrap().is_err());
+    assert!(!srv.should_dial(&key), "a refused dial must back off");
+
+    // The same peer then connects to us. That proves nothing about dialling it...
+    raw.hang_up(&srv).await;
+    let rw = raw.open(&srv).await;
+    raw.shake(&rw).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+    srv.dial_peer(raw.info())
+        .await
+        .expect("already connected is a success");
+    assert!(!srv.should_dial(&key), "inbound must not clear the backoff");
+    drop(rw);
+    wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
+
+    // ...and neither does a stream we open over the connection it dialled.
+    let dial = tokio::spawn({
+        let (srv, info) = (Arc::clone(&srv), raw.info());
+        async move { srv.dial_peer(info).await }
+    });
+    let rw = raw.accept().await;
+    raw.shake(&rw).await;
+    dial.await.unwrap().unwrap();
+    assert!(!srv.should_dial(&key));
+    drop(rw);
+    wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
+
+    // A completed dial over our own connection does.
+    raw.hang_up(&srv).await;
+    let dial = tokio::spawn({
+        let (srv, info) = (Arc::clone(&srv), raw.info());
+        async move { srv.dial_peer(info).await }
+    });
+    let rw = raw.accept().await;
+    raw.shake(&rw).await;
+    dial.await.unwrap().unwrap();
+    assert!(srv.should_dial(&key));
+    srv.stop_server().await;
+}
+
+/// How a session ends decides what happens to the connection and the dial backoff
+/// (`shouldCloseConn`, `setupStream` teardown).
+#[tokio::test]
+async fn session_end_closes_the_connection_like_go() {
+    let srv = start_node(quiet(4)).await;
+    let adopt = |raw: Arc<RawHost>| {
+        let srv = Arc::clone(&srv);
+        async move {
+            let rw = raw.open(&srv).await;
+            raw.shake(&rw).await;
+            wait_for_peers(&srv, 1, WAIT).await;
+            let peer = Arc::clone(&srv.peer_mu.read().peer_map[&raw.pid.to_string()]);
+            (rw, peer)
+        }
     };
 
-    // 1. Connected + Identified populates `identified_addrs` for peer_a.
-    events_tx
-        .send(ModernEvent::Connected {
-            peer_id: peer_a.clone(),
-            remote_addr: "127.0.0.1:40001".parse().unwrap(),
-            local_addr: server.listen_addr(),
-            inbound: true,
-            first: true,
+    // We disconnect: the connection goes too.
+    let raw = Arc::new(RawHost::new().await);
+    let (rw, peer) = adopt(Arc::clone(&raw)).await;
+    peer.disconnect(DiscReason::REQUESTED);
+    assert_eq!(disc_reason(&rw).await, Some(DiscReason::REQUESTED));
+    eventually("close after our disconnect", || !raw.connected_to(&srv)).await;
+    assert!(srv.should_dial(&raw.pid.to_string()));
+    wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
+
+    // The stream breaks right after adoption: the connection may carry the surviving stream of a
+    // simultaneous dial, so it stays.
+    let raw = Arc::new(RawHost::new().await);
+    let (rw, _) = adopt(Arc::clone(&raw)).await;
+    rw.reset_and_drop().await;
+    wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(raw.connected_to(&srv));
+
+    // The remote leaves politely: connection kept, no penalty.
+    let raw = Arc::new(RawHost::new().await);
+    let (rw, _) = adopt(Arc::clone(&raw)).await;
+    rw.end_with_disc(DiscReason::QUITTING, StreamEnd::Reset)
+        .await;
+    wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(raw.connected_to(&srv));
+    assert!(srv.should_dial(&raw.pid.to_string()));
+
+    // Either side names a bad-peer reason: every connection closes and dialling backs off.
+    for by_remote in [false, true] {
+        let raw = Arc::new(RawHost::new().await);
+        let (rw, peer) = adopt(Arc::clone(&raw)).await;
+        if by_remote {
+            rw.end_with_disc(DiscReason::USELESS_PEER, StreamEnd::Reset)
+                .await;
+        } else {
+            peer.disconnect(DiscReason::USELESS_PEER);
+        }
+        eventually("close for a bad peer", || !raw.connected_to(&srv)).await;
+        eventually("backoff for a bad peer", || {
+            !srv.should_dial(&raw.pid.to_string())
         })
-        .unwrap();
-    events_tx
-        .send(ModernEvent::Identified {
-            peer_id: peer_a.clone(),
-            info: info.clone(),
-        })
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while shared.peer_addrs(&peer_a) != vec![listen_ma.clone()] {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "driver did not record Identified for connected peer_a"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        .await;
+        wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
     }
+    srv.stop_server().await;
+}
 
-    // 2. Disconnected clears peer_a, followed by a late out-of-order Identified for peer_a.
-    events_tx
-        .send(ModernEvent::Disconnected {
-            peer_id: peer_a.clone(),
-        })
-        .unwrap();
-    events_tx
-        .send(ModernEvent::Identified {
-            peer_id: peer_a.clone(),
-            info,
-        })
-        .unwrap();
-    // Sentinel Connected(peer_b) guarantees the driver has finished processing late Identified(peer_a).
-    events_tx
-        .send(ModernEvent::Connected {
-            peer_id: peer_b.clone(),
-            remote_addr: "127.0.0.1:40003".parse().unwrap(),
-            local_addr: server.listen_addr(),
-            inbound: true,
-            first: true,
-        })
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while shared.remote_origin(&peer_b).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "driver did not process sentinel Connected(peer_b)"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+/// Stopping tells every peer that we quit before the transport closes under it.
+#[tokio::test]
+async fn stop_says_quitting_to_every_peer() {
+    let srv = start_node(quiet(8)).await;
+    let mut peers = Vec::new();
+    for _ in 0..4 {
+        let raw = RawHost::new().await;
+        let rw = raw.open(&srv).await;
+        raw.shake(&rw).await;
+        peers.push((raw, rw));
     }
+    wait_for_peers(&srv, 4, WAIT).await;
+    srv.stop_server().await;
+    for (_raw, rw) in &peers {
+        assert_eq!(disc_reason(rw).await, Some(DiscReason::QUITTING));
+    }
+}
 
-    assert!(
-        shared.peer_addrs(&peer_a).is_empty(),
-        "late Identified after Disconnected leaked peer_a into identified_addrs"
-    );
-    assert!(
-        shared.identified_addrs.read().is_empty(),
-        "identified_addrs must have zero entries, got {}",
-        shared.identified_addrs.read().len()
-    );
+/// The end of a session removes that session from the peer table, never another one that has taken
+/// its place under the same key.
+#[tokio::test]
+async fn session_teardown_never_removes_its_replacement() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let rw = raw.open(&srv).await;
+    raw.shake(&rw).await;
+    wait_for_peers(&srv, 1, WAIT).await;
 
-    let _ = cmd_tx.send(TransportCmd::Shutdown);
-    let _ = driver.await;
-    server.stop().await;
+    let key = raw.pid.to_string();
+    let winner = ModernPeer::new_test(NodeId([7; 64]), "winner", Vec::new());
+    let loser = srv
+        .peer_mu
+        .write()
+        .peer_map
+        .insert(key.clone(), Arc::clone(&winner))
+        .unwrap();
+    loser.disconnect(DiscReason::ALREADY_CONNECTED);
+    assert_eq!(disc_reason(&rw).await, Some(DiscReason::ALREADY_CONNECTED));
+    let loser_weak = Arc::downgrade(&loser);
+    drop(loser);
+    eventually("the loser's session ends", || {
+        loser_weak.strong_count() == 0
+    })
+    .await;
+    let current = srv.peer_mu.read().peer_map.get(&key).cloned();
+    assert!(current.is_some_and(|p| Arc::ptr_eq(&p, &winner)));
+    srv.peer_mu.write().peer_map.clear();
+    srv.stop_server().await;
+}
+
+/// The remote side of a stream that somebody at `addr` opens to `srv`.
+fn stream_from(srv: &Arc<ModernBackend>, addr: &str) -> Arc<StreamRw> {
+    stream_of(srv, peer_id_from_ecdsa(&generate_key()), addr)
+}
+
+fn stream_of(srv: &Arc<ModernBackend>, peer: ModernPeerId, addr: &str) -> Arc<StreamRw> {
+    let (local, remote) = tokio::io::duplex(4096);
+    let meta = StreamMeta {
+        remote_addr: Some(addr.parse().unwrap()),
+        ..StreamMeta::default()
+    };
+    let srv = Arc::clone(srv);
+    tokio::spawn(async move {
+        srv.handle_stream(peer, StreamRw::new(local, meta)).await;
+    });
+    StreamRw::new(remote, StreamMeta::default())
+}
+
+/// The per-origin limit counts handshakes in progress together with adopted peers.
+#[tokio::test]
+async fn origin_limit_counts_handshakes_in_progress() {
+    // 8 inbound slots, so 2 per origin.
+    let srv = start_node(quiet(8)).await;
+    let open_from = |addr: &str| stream_from(&srv, addr);
+    let first = open_from("/ip4/203.0.113.5/tcp/1");
+    let second = open_from("/ip4/203.0.200.9/tcp/1");
+    for rw in [&first, &second] {
+        assert_eq!(next_frame(rw).await.unwrap().code, LIBP2P_HANDSHAKE_MSG);
+    }
+    let third = open_from("/ip4/203.0.113.77/tcp/1");
+    assert_eq!(disc_reason(&third).await, Some(DiscReason::TOO_MANY_PEERS));
+    let elsewhere = open_from("/ip4/198.51.100.1/tcp/1");
+    let code = next_frame(&elsewhere).await.unwrap().code;
+    assert_eq!(code, LIBP2P_HANDSHAKE_MSG);
+
+    // A handshake that ends gives its place back.
+    first.reset_and_drop().await;
+    drop(first);
+    eventually("the first handshake is cleared", || {
+        srv.peer_mu.read().inbound_handshaking.len() == 2
+    })
+    .await;
+    let fourth = open_from("/ip4/203.0.113.78/tcp/1");
+    let code = next_frame(&fourth).await.unwrap().code;
+    assert_eq!(code, LIBP2P_HANDSHAKE_MSG);
+    srv.stop_server().await;
+}
+
+/// Port of `TestOriginGroup6to4ExemptionIgnoresEmbeddedIPv4`, with the same for Teredo: only an
+/// address of our own networks is exempt, not a tunnel that claims to end at one.
+#[test]
+fn tunnels_to_local_addresses_are_not_exempt() {
+    let srv = ModernBackend::new(quiet(8));
+    let group = |ip: &str| {
+        let addr = format!("/ip6/{ip}/tcp/35995").parse().unwrap();
+        srv.inbound_origin_group(&rand_pid(), Some(&addr))
+    };
+    for (ip, want) in [
+        ("2002:0a00:0001::1", "4:10.0"),
+        ("2002:7f00:0001::1", "4:127.0"),
+        ("2002:c0a8:0101::1", "4:192.168"),
+        ("2002:ac10:0001::1", "4:172.16"),
+        ("2002:a9fe:0101::1", "4:169.254"),
+        ("2002:0000:0000::1", "4:0.0"),
+        // Clients 10.0.0.1, 127.0.0.1, 192.168.1.1, 172.16.0.1, 169.254.1.1 and 0.0.0.0.
+        ("2001:0:4136:e378:8000:63bf:f5ff:fffe", "4:10.0"),
+        ("2001:0:4136:e378:8000:63bf:80ff:fffe", "4:127.0"),
+        ("2001:0:4136:e378:8000:63bf:3f57:fefe", "4:192.168"),
+        ("2001:0:4136:e378:8000:63bf:53ef:fffe", "4:172.16"),
+        ("2001:0:4136:e378:8000:63bf:5601:fefe", "4:169.254"),
+        ("2001:0:4136:e378:8000:63bf:ffff:ffff", "4:0.0"),
+        // The server of a tunnel does not matter.
+        ("2001:0:0a00:0001:8000:63bf:34ff:8efa", "4:203.0"),
+        ("::ffff:10.0.0.1", ""),
+        ("::1", ""),
+    ] {
+        assert_eq!(group(ip), want, "{ip}");
+    }
+}
+
+/// Port of `TestInboundOriginCap6to4SharesNativeIPv4Bucket`: a tunnel counts for the network it
+/// ends at, and has no place where that network has none left.
+#[tokio::test]
+async fn tunnels_share_the_limit_of_the_network_they_end_at() {
+    let public = [
+        "/ip4/203.0.113.5/tcp/1",
+        "/ip6/2002:cb00:7101::1/tcp/1",
+        "/ip6/2002:cb00:ffff:1234::5/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:34ff:8efa/tcp/1",
+        "/ip6/2001:0:101:101:8000:63bf:34ff:8efa/tcp/1",
+    ];
+    let private = [
+        "/ip6/2002:0a00:0001::1/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:f5ff:fffe/tcp/1",
+        "/ip6/2002:0a00:0002::1/tcp/1",
+        "/ip6/2001:0:101:101:8000:63bf:f5ff:fffd/tcp/1",
+    ];
+    let loopback = [
+        "/ip6/2002:7f00:0001::1/tcp/1",
+        "/ip6/2002:7f00:0002::1/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:80ff:fffe/tcp/1",
+    ];
+    let elsewhere = [
+        "/ip6/2002:cb01:7105::1/tcp/1",
+        "/ip6/2001:0:4136:e378:8000:63bf:34fe:8efa/tcp/1",
+        "/ip4/10.0.0.1/tcp/1",
+        "/ip4/10.0.0.1/tcp/2",
+        "/ip4/10.0.0.1/tcp/3",
+    ];
+    for same_network in [&public[..], &private, &loopback] {
+        // 8 inbound slots, so 2 per origin.
+        let srv = start_node(quiet(8)).await;
+        let mut admitted = Vec::new();
+        let (first, more) = same_network.split_at(2);
+        for addr in first {
+            admitted.push((addr, stream_from(&srv, addr)));
+            let rw = &admitted.last().unwrap().1;
+            let code = next_frame(rw).await.unwrap().code;
+            assert_eq!(code, LIBP2P_HANDSHAKE_MSG, "{addr}");
+        }
+        for addr in more {
+            let reason = disc_reason(&stream_from(&srv, addr)).await;
+            assert_eq!(reason, Some(DiscReason::TOO_MANY_PEERS), "{addr}");
+        }
+        for addr in &elsewhere {
+            admitted.push((addr, stream_from(&srv, addr)));
+            let rw = &admitted.last().unwrap().1;
+            let code = next_frame(rw).await.unwrap().code;
+            assert_eq!(code, LIBP2P_HANDSHAKE_MSG, "{addr}");
+        }
+        srv.stop_server().await;
+    }
+}
+
+/// Dead addresses in front of a live one do not use up the time for the dial.
+#[tokio::test]
+async fn a_dead_address_does_not_hold_up_the_live_one() {
+    // The kernel accepts these connections and nothing ever answers on them.
+    let silent = [
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+    ];
+    let target = start_node(quiet(4)).await;
+    let srv = start_node(quiet(4)).await;
+    let mut info = AddrInfo {
+        id: target.local_peer_id().unwrap(),
+        addrs: target.listen_multiaddrs(),
+    };
+    for listener in &silent {
+        let port = listener.local_addr().unwrap().port();
+        let addr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        info.addrs.insert(0, addr);
+    }
+    let started = Instant::now();
+    srv.dial_peer(info).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    wait_for_peers(&srv, 1, Duration::from_secs(5)).await;
+    srv.stop_server().await;
+    target.stop_server().await;
+}
+
+/// Refused streams take up nothing on the connection, even if the remote never ends its side, and
+/// every one of them is told why.
+#[tokio::test]
+async fn refused_streams_do_not_use_up_the_connection() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let adopted = raw.open(&srv).await;
+    raw.shake(&adopted).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+    let handles = srv.handles.read().clone().unwrap();
+    let ours = handles.transport.server.session(&raw.pid).unwrap();
+    ours.identified().await;
+
+    let mut held = Vec::new();
+    for _ in 0..200 {
+        let refused = raw.open(&srv).await;
+        let reason = disc_reason(&refused).await;
+        assert_eq!(reason, Some(DiscReason::ALREADY_CONNECTED));
+        held.push(refused);
+    }
+    eventually("only the adopted stream is left", || {
+        ours.yamux().active_streams() == 1
+    })
+    .await;
+    assert!(ours.ping().await.is_ok());
+    srv.stop_server().await;
 }

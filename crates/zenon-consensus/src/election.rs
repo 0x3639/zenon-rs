@@ -17,11 +17,11 @@ use zenon_common::lru::LruMap;
 use zenon_common::params::ConsensusConfig;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{Ticker, TickerError};
+use zenon_common::time::{system_time_to_unix_secs, unix_secs_to_system_time};
 use zenon_common::types::{
-    sort_pdd_by_weight, to_pillar_delegation, Address, Hash, HashHeight, PillarDelegation,
-    PillarDelegationDetail,
+    sort_pdd_by_weight, Address, Hash, HashHeight, PillarDelegation, PillarDelegationDetail,
 };
-use zenon_common::{zdebug, zerror, zinfo};
+use zenon_common::{zdebug, zerror};
 use zenon_nom::{DetailedMomentum, Momentum};
 
 use crate::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
@@ -29,14 +29,33 @@ use crate::context::Context;
 use crate::election_algorithm::{new_algorithm_context, new_election_algorithm, ElectionAlgorithm};
 use crate::error::ConsensusError;
 use crate::events::ProducerEvent;
+use crate::proof_delegations::ProofDelegations;
 use crate::storage::{gen_election_data, ConsensusDb, ElectionData};
 
-/// Capacity of the in-memory per-proof-hash delegation detail LRU (`7` full 288-tick epochs,
-/// matching the `3 x 2,016` L5 LRU budget in `ARCHITECTURE_UPGRADE_PLAN.md`).
-const DELEGATION_DETAIL_CACHE_CAP: usize = 2016;
+/// The proof momentums whose delegations are kept: those of two epochs of 288 ticks each.
+///
+/// Whoever adds up an epoch asks for all of its ticks. That is the update of the rewards, about an
+/// hour after the epoch has ended. go-zenon-v1 keeps none, and walks down the chain for each epoch
+/// that it adds up.
+const DELEGATION_DETAIL_CACHE_CAP: usize = 2 * 288;
 
-type CachedDelegations = Arc<[PillarDelegationDetail]>;
-type EpochProofCacheEntry = (Hash, CachedDelegations);
+type EpochProofCacheEntry = (Hash, Arc<[PillarDelegationDetail]>);
+
+/// The delegations at the last proof momentums, by their hashes.
+struct DelegationCache {
+    by_proof: LruMap<Hash, ProofDelegations>,
+    /// The one that came last. The next one is most like it.
+    last: Option<ProofDelegations>,
+}
+
+impl DelegationCache {
+    fn new() -> Self {
+        Self {
+            by_proof: LruMap::new(DELEGATION_DETAIL_CACHE_CAP),
+            last: None,
+        }
+    }
+}
 
 /// Returns the latest momentum strictly before `t` in `momentum_store`, or
 /// [`ConsensusError::NoBlockBeforeTime`] if absent (`consensus.getMomentumBeforeTime`).
@@ -165,7 +184,7 @@ pub struct ElectionManager {
     algo: Arc<dyn ElectionAlgorithm>,
     db: Arc<ConsensusDb>,
     /// Keyed by proof momentum `Hash` (cryptographically branch-safe); rank `L5`, never held across I/O.
-    delegation_details_cache: Mutex<LruMap<Hash, CachedDelegations>>,
+    delegation_details_cache: Mutex<DelegationCache>,
     /// Maps `epoch -> (last_proof_block_hash, averaged_delegations)` in a `4`-entry LRU
     /// (`DELEGATION_EPOCH_CACHE_CAP`); rank `L5`, never held across I/O.
     epoch_proof_cache: Mutex<LruMap<u64, EpochProofCacheEntry>>,
@@ -186,10 +205,7 @@ impl ElectionManager {
             chain,
             algo,
             db,
-            delegation_details_cache: Mutex::with_rank(
-                LruMap::new(DELEGATION_DETAIL_CACHE_CAP),
-                lock_rank::L5,
-            ),
+            delegation_details_cache: Mutex::with_rank(DelegationCache::new(), lock_rank::L5),
             epoch_proof_cache: Mutex::with_rank(
                 LruMap::new(DELEGATION_EPOCH_CACHE_CAP),
                 lock_rank::L5,
@@ -215,7 +231,7 @@ impl ElectionManager {
 
     /// Clears the per-proof-hash delegation details LRU (used by tests to isolate `epoch_proof_cache`).
     pub fn clear_delegation_details_cache(&self) {
-        self.delegation_details_cache.lock().clear();
+        *self.delegation_details_cache.lock() = DelegationCache::new();
     }
 
     /// Computes the proof cutoff time for `tick` (`genesis + 1s` for ticks 0 and 1,
@@ -236,41 +252,166 @@ impl ElectionManager {
         Ok(end_time)
     }
 
-    /// Resolves detailed pillar delegations at `proof_id`, preferring:
+    /// The slot of `time` and whose it is as seen from the present frontier. `None` before the
+    /// genesis time and without a frontier (`startSlotSchedulerLocked`, `ResolveElection`).
+    ///
+    /// The answer changes in the middle of a tick when the momentum before the proof time does,
+    /// because the chain has caught up or has been reorganized. A pillar therefore asks four times
+    /// a second, and what goes wrong is only returned.
+    pub fn slot_at(&self, time: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+        if time < self.context.genesis_time {
+            return Ok(None);
+        }
+        let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
+            return Ok(None);
+        };
+        let tick = self.context.to_tick(time);
+        let proof_block = get_momentum_before_time(&*momentum_store, self.gen_proof_time(tick)?)?;
+        let data = self.generate_producers(&*momentum_store, &proof_block)?;
+        let slots = generate_producer_events(&self.context, tick, &data.producers)?;
+        let slot = slots.into_iter().find(|slot| time < slot.end_time);
+        Ok(slot.map(|mut slot| {
+            let of_producer = |pillar: &&PillarDelegation| pillar.producing == slot.producer;
+            if let Some(pillar) = data.delegations.iter().find(of_producer) {
+                slot.name.clone_from(&pillar.name);
+            }
+            slot
+        }))
+    }
+
+    /// The pillar elected for the slot that starts exactly at `timestamp_unix`, as seen from
+    /// `momentum_store` (`LegacyDposV1.VerifyMomentumProducer`, `election.VerifySlotProducer`).
+    ///
+    /// Whoever sends a momentum chooses its timestamp, so this counts in seconds that saturate: it
+    /// answers for any time from genesis on, also for one that no [`SystemTime`] can say.
+    pub fn slot_producer_at(
+        &self,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
+        timestamp_unix: u64,
+    ) -> Result<Address, ConsensusError> {
+        let genesis_unix = system_time_to_unix_secs(self.context.genesis_time) as u64;
+        let Some(since_genesis) = timestamp_unix.checked_sub(genesis_unix) else {
+            return Err(ConsensusError::ElectionBeforeGenesis);
+        };
+        let tick_secs = self.context.ticker.interval().as_secs();
+        let tick = since_genesis / tick_secs;
+        let Some(momentum_store) = momentum_store else {
+            return Err(ConsensusError::MissingElectionMomentumStore(tick));
+        };
+
+        let proof_offset = if tick < 2 { 1 } else { (tick - 1) * tick_secs };
+        let proof_unix = genesis_unix.saturating_add(proof_offset);
+        let proof_time = unix_secs_to_system_time(i64::try_from(proof_unix).unwrap_or(i64::MAX));
+        let data = self.election_data(momentum_store, tick, proof_time)?;
+
+        let tick_end =
+            genesis_unix.saturating_add(tick.saturating_add(1).saturating_mul(tick_secs));
+        let in_tick = since_genesis % tick_secs;
+        let slot_secs = self.context.consensus.block_time as u64;
+        if timestamp_unix >= tick_end || !in_tick.is_multiple_of(slot_secs) {
+            return Err(ConsensusError::ProducerNotFoundForTimestamp);
+        }
+        let slot = usize::try_from(in_tick / slot_secs).ok();
+        slot.and_then(|slot| data.producers.get(slot).copied())
+            .ok_or(ConsensusError::ProducerNotFoundForTimestamp)
+    }
+
+    /// Who was elected for `tick`, whose election looks at the last momentum before `proof_time`.
+    fn election_data(
+        &self,
+        momentum_store: &dyn ConsensusMomentumStore,
+        tick: u64,
+        proof_time: SystemTime,
+    ) -> Result<Arc<ElectionData>, ConsensusError> {
+        let proof_block = match get_momentum_before_time(momentum_store, proof_time) {
+            Ok(b) => b,
+            Err(err) => {
+                zerror!(
+                    target: targets::CONSENSUS,
+                    submodule = "election-manager",
+                    reason = %err,
+                    "GetMomentumBeforeTime failed"
+                );
+                return Err(err);
+            }
+        };
+
+        zdebug!(
+            target: targets::CONSENSUS,
+            submodule = "election-manager",
+            tick = tick,
+            hash = %proof_block.hash,
+            "election"
+        );
+
+        self.generate_producers(momentum_store, &proof_block)
+            .inspect_err(|err| {
+                zerror!(
+                    target: targets::CONSENSUS,
+                    submodule = "election-manager",
+                    reason = %err,
+                    "generateProducers failed"
+                );
+            })
+    }
+
+    /// The delegations at `proof_id`, if that takes no read of the store:
     /// 1. In-RAM `delegation_details_cache` (O(1), keyed by cryptographic `proof_id.hash`).
     /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
-    ///    (`compute_pillar_delegations_if_frontier`, `0` DB scans, zero ABA window).
-    /// 3. Historical/pinned `proof_store.compute_pillar_delegations()`.
-    fn delegations_for_proof(
+    ///    (`compute_pillar_delegations_at_id`, `0` DB scans, zero ABA window), which are kept in
+    ///    the cache then.
+    fn delegations_in_ram(
         &self,
         proof_id: HashHeight,
-        tick: Option<u64>,
-    ) -> Result<Arc<[PillarDelegationDetail]>, ConsensusError> {
-        if let Some(cached) = self
-            .delegation_details_cache
-            .lock()
-            .get(&proof_id.hash)
-            .cloned()
-        {
+    ) -> Result<Option<ProofDelegations>, ConsensusError> {
+        let mut cache = self.delegation_details_cache.lock();
+        let cached = cache.by_proof.get(&proof_id.hash).cloned();
+        drop(cache);
+        if cached.is_some() || proof_id.height == 0 {
             return Ok(cached);
         }
-
         // Single-lock canonical `HashHeight` check inside `DelegationIndex` (frontier OR bounded
         // recent undo-ring ancestor such as `H - 1` tick boundaries) prevents ABA same-height
         // sibling-reorg bleed with zero double-read window.
-        if proof_id.height > 0 {
-            if let Some(di) = self.chain.delegation_index() {
-                if let Some(details) = di.compute_pillar_delegations_at_id(&proof_id) {
-                    let arc: CachedDelegations = details.into();
-                    self.delegation_details_cache
-                        .lock()
-                        .put(proof_id.hash, Arc::clone(&arc));
-                    return Ok(arc);
-                }
-            }
+        let index = self.chain.delegation_index();
+        let details = index.and_then(|index| index.compute_pillar_delegations_at_id(&proof_id));
+        let kept = details.map(|details| self.keep_delegations(proof_id, details));
+        kept.transpose()
+    }
+
+    fn keep_delegations(
+        &self,
+        proof_id: HashHeight,
+        details: Vec<PillarDelegationDetail>,
+    ) -> Result<ProofDelegations, ConsensusError> {
+        let last = self.delegation_details_cache.lock().last.clone();
+        let kept = ProofDelegations::new(details, last.as_ref())?;
+        let mut cache = self.delegation_details_cache.lock();
+        cache.by_proof.put(proof_id.hash, kept.clone());
+        cache.last = Some(kept.clone());
+        Ok(kept)
+    }
+
+    /// Resolves detailed pillar delegations at `proof_id`, preferring:
+    /// 1. What is in RAM ([`Self::delegations_in_ram`]).
+    /// 2. Historical/pinned `proof_store.compute_pillar_delegations()`, out of the chain or, if a
+    ///    rollback has taken `proof_id` off it, out of `momentum_store`, where it was found
+    ///    (`PointStore.delegationsAtWithStepper`).
+    fn delegations_for_proof(
+        &self,
+        momentum_store: &dyn ConsensusMomentumStore,
+        proof_id: HashHeight,
+        tick: Option<u64>,
+    ) -> Result<ProofDelegations, ConsensusError> {
+        if let Some(details) = self.delegations_in_ram(proof_id)? {
+            return Ok(details);
         }
 
-        let Some(proof_store) = self.chain.get_momentum_store(proof_id) else {
+        let proof_store = match self.chain.get_momentum_store(proof_id) {
+            Some(store) => Some(store),
+            None => momentum_store.get_momentum_store(proof_id)?,
+        };
+        let Some(proof_store) = proof_store else {
             return Err(match tick {
                 Some(t) => ConsensusError::MissingProofMomentumStoreForTick {
                     identifier: proof_id,
@@ -280,40 +421,74 @@ impl ElectionManager {
             });
         };
 
-        let details: Arc<[PillarDelegationDetail]> =
-            proof_store.compute_pillar_delegations()?.into();
-        self.delegation_details_cache
-            .lock()
-            .put(proof_id.hash, Arc::clone(&details));
-        Ok(details)
+        let details = proof_store.compute_pillar_delegations()?;
+        self.keep_delegations(proof_id, details)
+    }
+
+    /// [`Self::delegations_for_proof`] of each of `proofs`, the ticks of an epoch in ascending
+    /// order with their proof momentums.
+    ///
+    /// Those that are not in RAM, as after a start of the node, come out of one walk down the chain
+    /// (`LegacyDposV1.GetPillarDelegationsByEpoch`). One at a time, each would undo again all that
+    /// is above it. The walk goes over the chain that `momentum_store` ends or, if it can't tell,
+    /// over the one of the node.
+    fn delegations_for_proofs(
+        &self,
+        momentum_store: &dyn ConsensusMomentumStore,
+        proofs: &[(u64, HashHeight)],
+    ) -> Result<HashMap<HashHeight, ProofDelegations>, ConsensusError> {
+        let mut found: HashMap<HashHeight, ProofDelegations> = HashMap::new();
+        let mut stepper = None;
+        for &(tick, proof_id) in proofs.iter().rev() {
+            if found.contains_key(&proof_id) {
+                continue;
+            }
+            let mut details = self.delegations_in_ram(proof_id)?;
+            if details.is_none() {
+                let stepper = stepper.get_or_insert_with(|| {
+                    momentum_store.delegation_stepper().or_else(|| {
+                        let frontier = self.chain.get_frontier_momentum_store()?;
+                        frontier.delegation_stepper()
+                    })
+                });
+                if let Some(stepper) = stepper {
+                    details = stepper
+                        .pillar_delegations_at(proof_id)?
+                        .map(|details| self.keep_delegations(proof_id, details))
+                        .transpose()?;
+                }
+            }
+            let details = match details {
+                Some(details) => details,
+                None => self.delegations_for_proof(momentum_store, proof_id, Some(tick))?,
+            };
+            found.insert(proof_id, details);
+        }
+        Ok(found)
     }
 
     fn generate_producers(
         &self,
+        momentum_store: &dyn ConsensusMomentumStore,
         proof_block: &Momentum,
     ) -> Result<Arc<ElectionData>, ConsensusError> {
         let hash_h = proof_block.identifier();
 
-        // Load from cache / consensus DB
+        // Load from cache / consensus DB. A pillar asks four times a second, so not a word here.
         if let Some(cached) = self.db.get_election_result_by_hash(hash_h.hash)? {
-            zdebug!(
-                target: targets::CONSENSUS,
-                submodule = "election-manager",
-                height = hash_h.height,
-                "hit cache for compute producers"
-            );
             return Ok(cached);
         }
 
         // Compute delegations at proof momentum (O(1) via DelegationIndex / proof LRU when hot)
-        let delegations_detailed = self.delegations_for_proof(hash_h, None)?;
-        let delegations = to_pillar_delegation(&delegations_detailed);
+        let delegations = self
+            .delegations_for_proof(momentum_store, hash_h, None)?
+            .pillars();
 
         let algo_ctx = new_algorithm_context(delegations.clone(), hash_h);
         let final_producers = self.algo.select_producers(&algo_ctx)?;
         let producers: Vec<Address> = final_producers.into_iter().map(|v| v.producing).collect();
 
-        zinfo!(
+        zdebug!(
             target: targets::CONSENSUS,
             submodule = "election-manager",
             proof_hash = %hash_h.hash,
@@ -390,41 +565,7 @@ impl ElectionReader for ElectionManager {
             return Err(ConsensusError::ElectionTickOverflow(tick));
         }
 
-        let proof_time = self.gen_proof_time(tick)?;
-        let proof_block = match get_momentum_before_time(momentum_store, proof_time) {
-            Ok(b) => b,
-            Err(err) => {
-                zerror!(
-                    target: targets::CONSENSUS,
-                    submodule = "election-manager",
-                    reason = %err,
-                    "GetMomentumBeforeTime failed"
-                );
-                return Err(err);
-            }
-        };
-
-        zdebug!(
-            target: targets::CONSENSUS,
-            submodule = "election-manager",
-            tick = tick,
-            hash = %proof_block.hash,
-            "election"
-        );
-
-        let data = match self.generate_producers(&proof_block) {
-            Ok(d) => d,
-            Err(err) => {
-                zerror!(
-                    target: targets::CONSENSUS,
-                    submodule = "election-manager",
-                    reason = %err,
-                    "generateProducers failed"
-                );
-                return Err(err);
-            }
-        };
-
+        let data = self.election_data(momentum_store, tick, self.gen_proof_time(tick)?)?;
         let mut result = gen_election_result(&self.context, tick, &data)?;
 
         // Set name on plan members
@@ -475,8 +616,8 @@ impl ElectionReader for ElectionManager {
         };
 
         Ok(self
-            .delegations_for_proof(proof_block.identifier(), Some(tick))?
-            .to_vec())
+            .delegations_for_proof(momentum_store, proof_block.identifier(), Some(tick))?
+            .details())
     }
 
     fn epoch_delegations_at(
@@ -526,10 +667,7 @@ impl ElectionReader for ElectionManager {
             }
         }
 
-        // Exact Go ascending merge + reduce with per-call + cross-tick proof-hash deduplication.
-        let mut seen_proofs: HashMap<HashHeight, Arc<[PillarDelegationDetail]>> = HashMap::new();
-        let mut result: HashMap<String, PillarDelegationDetail> = HashMap::new();
-
+        let mut proofs = Vec::new();
         for i in 0..multiplier {
             let tick = base_tick
                 .checked_add(i)
@@ -540,27 +678,13 @@ impl ElectionReader for ElectionManager {
                 let proof_time = self.gen_proof_time(tick)?;
                 get_momentum_before_time(momentum_store, proof_time)?
             };
-            let proof_id = proof_block.identifier();
-            let current = match seen_proofs.get(&proof_id) {
-                Some(arc) => Arc::clone(arc),
-                None => {
-                    let loaded = self.delegations_for_proof(proof_id, Some(tick))?;
-                    seen_proofs.insert(proof_id, Arc::clone(&loaded));
-                    loaded
-                }
-            };
-
-            for c in current.iter() {
-                match result.get_mut(&c.delegation.name) {
-                    None => {
-                        result.insert(c.delegation.name.clone(), c.clone());
-                    }
-                    Some(existing) => {
-                        existing.merge(c);
-                    }
-                }
-            }
+            proofs.push((tick, proof_block.identifier()));
         }
+        let delegations = self.delegations_for_proofs(momentum_store, &proofs)?;
+
+        // Exact Go ascending merge + reduce; ticks with the same proof share its delegations.
+        let in_order = proofs.iter().map(|(_, proof_id)| &delegations[proof_id]);
+        let mut result = ProofDelegations::sum(in_order)?;
 
         for detail in result.values_mut() {
             detail.reduce(multiplier as i64);
@@ -599,7 +723,7 @@ impl ElectionReader for ElectionManager {
 }
 
 impl MomentumEventListener for ElectionManager {
-    /// Pre-computes `ElectionData` (and warms `delegation_details_cache`) when a tick completes
+    /// Pre-computes `ElectionData` and warms `delegation_details_cache` when a tick completes
     /// (`electionManager.InsertMomentum`).
     fn insert_momentum(&self, detailed: &DetailedMomentum) {
         let block = &detailed.momentum;
@@ -628,12 +752,23 @@ impl MomentumEventListener for ElectionManager {
             }
         };
 
-        if let Err(err) = self.generate_producers(&header) {
+        if let Err(err) = self.generate_producers(frontier.as_ref(), &header) {
             zerror!(
                 target: targets::CONSENSUS,
                 submodule = "election-manager",
                 reason = %err,
                 "failed to generateProducers"
+            );
+            return;
+        }
+        // An election that was stored before, as after a rollback, has not asked for these. The end
+        // of the epoch does, and here the index still has them.
+        if let Err(err) = self.delegations_in_ram(header.identifier()) {
+            zerror!(
+                target: targets::CONSENSUS,
+                submodule = "election-manager",
+                reason = %err,
+                "failed to keep the delegations"
             );
         }
     }
@@ -656,6 +791,7 @@ mod tests {
     use zenon_chain::momentum::get_account_storage_prefix;
     use zenon_chain::ChainError;
     use zenon_common::bytes::{join_bytes, u256_to_bytes};
+    use zenon_common::fs_lock::ScratchDir;
     use zenon_common::math::{I512, U256};
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{pub_key_to_address, PILLAR_CONTRACT, ZNN_TOKEN_STANDARD};
@@ -739,41 +875,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn election_delegations_for_proof_rejects_sibling_reorg_aba() {
-        let g_unix = 1_700_000_000u64;
-        let pk = vec![0x77u8; 32];
-        let addr = pub_key_to_address(&pk);
+    /// The index at the last of `ids`. At the first, `addr` is pillar "alpha" and backs it with
+    /// `weight`, and at each one after that it has one ZNN more.
+    fn index_at(ids: &[HashHeight], addr: Address, weight: u64) -> Arc<DelegationIndex> {
         let name = GoString::from("alpha");
-
-        let genesis = Momentum {
-            version: 1,
-            chain_identifier: 1,
-            height: 1,
-            hash: Hash::new(b"el-aba-g"),
-            timestamp_unix: g_unix,
-            timestamp: Some(unix_secs_to_system_time(g_unix as i64)),
-            public_key: pk.clone(),
-            ..Default::default()
-        };
-        let m2_a = Momentum {
-            version: 1,
-            chain_identifier: 1,
-            height: 2,
-            hash: Hash::new(b"el-aba-m2-branch-a"),
-            previous_hash: genesis.hash,
-            timestamp_unix: g_unix + 2,
-            timestamp: Some(unix_secs_to_system_time((g_unix + 2) as i64)),
-            public_key: pk,
-            ..Default::default()
-        };
-        let m2_b_id = HashHeight::new(Hash::new(b"el-aba-m2-branch-b"), 2);
-
-        // Populate `DelegationIndex` at sibling Branch B `(2, m2_b_id.hash)` with 25_000 ZNN.
-        let dir = std::env::temp_dir().join(format!("zenon_el_aba_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let hlog = Arc::new(HeightLog::open_with(&dir, HeightLogConfig::default()).unwrap());
+        let dir = ScratchDir::new("zenon_election_index").unwrap();
+        let hlog = Arc::new(HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap());
         let vs = VersionedStore::from_parts_in_dir(
             Arc::new(MemEngine::new()),
             hlog,
@@ -812,18 +919,54 @@ mod tests {
         znn_key[0] = 8;
         znn_key[1..].copy_from_slice(addr.bytes());
 
-        let mut patch_b = Patch::new();
-        patch_b.put(
+        let mut patch = Patch::new();
+        patch.put(
             &join_bytes(&[&pillar_prefix, &get_pillar_info_key(&name)]),
             &pillar_data,
         );
-        patch_b.put(
+        patch.put(
             &join_bytes(&[&pillar_prefix, &get_delegation_info_key(addr)]),
             &deleg_data,
         );
-        patch_b.put(&znn_key, &u256_to_bytes(U256::from_u64(25_000)));
-        di.apply_patch_id(m2_b_id, &patch_b, StateView::Frontier(&empty_view))
-            .unwrap();
+        for (weight, &id) in (weight..).zip(ids) {
+            patch.put(&znn_key, &u256_to_bytes(U256::from_u64(weight)));
+            di.apply_patch_id(id, &patch, StateView::Frontier(&empty_view))
+                .unwrap();
+        }
+        di
+    }
+
+    #[test]
+    fn election_delegations_for_proof_rejects_sibling_reorg_aba() {
+        let g_unix = 1_700_000_000u64;
+        let pk = vec![0x77u8; 32];
+        let addr = pub_key_to_address(&pk);
+
+        let genesis = Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 1,
+            hash: Hash::new(b"el-aba-g"),
+            timestamp_unix: g_unix,
+            timestamp: Some(unix_secs_to_system_time(g_unix as i64)),
+            public_key: pk.clone(),
+            ..Default::default()
+        };
+        let m2_a = Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 2,
+            hash: Hash::new(b"el-aba-m2-branch-a"),
+            previous_hash: genesis.hash,
+            timestamp_unix: g_unix + 2,
+            timestamp: Some(unix_secs_to_system_time((g_unix + 2) as i64)),
+            public_key: pk,
+            ..Default::default()
+        };
+        let m2_b_id = HashHeight::new(Hash::new(b"el-aba-m2-branch-b"), 2);
+
+        // `DelegationIndex` is at sibling Branch B `(2, m2_b_id.hash)` with 25_000 ZNN.
+        let di = index_at(&[m2_b_id], addr, 25_000);
         assert_eq!(di.frontier_id(), m2_b_id);
         assert_eq!(di.frontier_height(), 2);
 
@@ -866,7 +1009,58 @@ mod tests {
             I512::from_u64(10_000),
             "ElectionManager::delegations_for_proof bled sibling Branch B's DelegationIndex!"
         );
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    /// After a rollback the elections are still stored, so nobody asks for the delegations behind
+    /// them when the momentums come again. The epoch needs them later, when the index is past them.
+    #[test]
+    fn delegations_are_kept_for_an_election_that_was_stored_before() {
+        let start = 1_700_000_000u64;
+        let pk = vec![0x77u8; 32];
+        let addr = pub_key_to_address(&pk);
+        let momentum = |height: u64, previous: Hash, time: u64| Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height,
+            hash: Hash::new(&[height as u8]),
+            previous_hash: previous,
+            timestamp_unix: start + time,
+            timestamp: Some(unix_secs_to_system_time((start + time) as i64)),
+            public_key: pk.clone(),
+            ..Default::default()
+        };
+        let genesis = momentum(1, Hash::ZERO, 0);
+        let proof = momentum(2, genesis.hash, 2);
+        // Ticks take 4 s, so this one is the first after tick 0.
+        let next = momentum(3, proof.hash, 4);
+
+        let chain = Arc::new(AbaChain {
+            genesis: genesis.clone(),
+            pinned_a: Arc::new(AbaStore {
+                momentums: vec![genesis, proof.clone(), next.clone()],
+                delegations: Vec::new(),
+            }),
+            m2_a_id: HashHeight::ZERO,
+            // The chain brings it to the new momentum before it tells anybody.
+            delegations: index_at(&[proof.identifier(), next.identifier()], addr, 25_000),
+        });
+        let db = Arc::new(ConsensusDb::in_memory(16, 16));
+        let stored = gen_election_data(vec![addr], Vec::new());
+        db.store_election_result_by_hash(proof.hash, &stored)
+            .unwrap();
+        let config = ConsensusConfig {
+            block_time: 2,
+            node_count: 2,
+            rand_count: 1,
+            counting_zts: ZNN_TOKEN_STANDARD,
+        };
+        let em = ElectionManager::new_with_config(chain, Arc::clone(&db), config);
+
+        em.insert_momentum(&DetailedMomentum::new(next, Vec::new()));
+        let after = db.get_election_result_by_hash(proof.hash).unwrap();
+        assert_eq!(*after.unwrap(), stored);
+        let mut kept = em.delegation_details_cache.lock();
+        let kept = kept.by_proof.get(&proof.hash).expect("kept for the epoch");
+        assert_eq!(kept.pillars()[0].weight, I512::from_u64(25_000));
     }
 }

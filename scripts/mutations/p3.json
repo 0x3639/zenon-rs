@@ -63,15 +63,6 @@
     "test": "api_impl::tests::get_pillar_delegations_by_epoch_hits_zero_loop_cache_and_stays_branch_safe"
   },
   {
-    "name": "consensus_worker_drops_panic_isolation_b11_7",
-    "file": "crates/zenon-consensus/src/consensus.rs",
-    "find": "    match catch_unwind(AssertUnwindSafe(f)) {\n        Ok(val) => Some(val),\n        Err(payload) => {",
-    "replace": "    match Ok::<T, Box<dyn std::any::Any + Send>>(f()) {\n        Ok(val) => Some(val),\n        Err(payload) => {",
-    "package": "zenon-consensus",
-    "lib": true,
-    "test": "consensus::tests::background_worker_isolates_listener_panic_and_continues_b11_7"
-  },
-  {
     "name": "go_rand_perm_skips_i0_tap",
     "file": "crates/zenon-consensus/src/go_rand.rs",
     "find": "        for i in 0..n {\n            let j = self.intn(i + 1);",
@@ -119,8 +110,8 @@
   {
     "name": "seal_verifier_skips_producer_mismatch_check",
     "file": "crates/zenon-consensus/src/seal_verifier.rs",
-    "find": "        let election = self\n            .election_reader\n            .election_by_time(momentum.timestamp_time())?;\n        let expected = producer_at(&election, momentum.timestamp_time())?;\n        let got = momentum.producer();\n        if got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
-    "replace": "        let election = self\n            .election_reader\n            .election_by_time(momentum.timestamp_time())?;\n        let expected = producer_at(&election, momentum.timestamp_time())?;\n        let got = momentum.producer();\n        if false && got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
+    "find": "        let expected = self\n            .election_manager\n            .slot_producer_at(store, momentum.timestamp_unix)?;\n        let got = momentum.producer();\n        if got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
+    "replace": "        let expected = self\n            .election_manager\n            .slot_producer_at(store, momentum.timestamp_unix)?;\n        let got = momentum.producer();\n        if false && got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
     "package": "zenon-consensus",
     "test_target": "consensus_integration",
     "test": "seal_verifier_legacy_dpos_v1_valid_invalid_and_pr350_lengths"
@@ -137,8 +128,8 @@
   {
     "name": "indexed_frontier_skips_hash_guard",
     "file": "crates/zenon-consensus/src/chain_ticker.rs",
-    "find": "            if let Some(details) = self\n                .delegations\n                .compute_pillar_delegations_if_frontier(pinned_id)",
-    "replace": "            if let Some(details) = Some(self.delegations.compute_pillar_delegations())",
+    "find": "            if let Some(details) = self\n                .pool\n                .delegation_index()\n                .compute_pillar_delegations_if_frontier(pinned_id)",
+    "replace": "            if let Some(details) = Some(self.pool.delegation_index().compute_pillar_delegations())",
     "package": "zenon-consensus",
     "lib": true,
     "test": "chain_ticker::tests::indexed_frontier_store_rejects_sibling_reorg_aba_on_delegations_and_timestamps"
@@ -171,12 +162,12 @@
     "test": "api_impl::tests::get_pillar_delegations_by_epoch_hits_zero_loop_cache_and_stays_branch_safe"
   },
   {
-    "name": "consensus_stop_skips_join",
-    "file": "crates/zenon-consensus/src/consensus.rs",
-    "find": "        if let Some(worker) = self.begin_stop() {\n            join_worker_blocking(worker);\n        }\n        zinfo!(target: targets::CONSENSUS, \"stopped\");",
-    "replace": "        if let Some(_worker) = self.begin_stop() {\n        }\n        zinfo!(target: targets::CONSENSUS, \"stopped\");",
+    "name": "consensus_start_decodes_the_period_points",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "match db.has_point(PREFIX_PERIOD_POINT, now as u64) {",
+    "replace": "match db\n                .get_point_by_height(PREFIX_PERIOD_POINT, now as u64)\n                .map(|p| p.is_some())\n            {",
     "package": "zenon-consensus",
     "lib": true,
-    "test": "consensus::tests::stop_waits_for_in_flight_producer_event_inside_tokio_runtime"
+    "test": "a_corrupt_point_does_not_stop_the_start"
   }
 ]

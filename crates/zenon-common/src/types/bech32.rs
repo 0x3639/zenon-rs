@@ -128,22 +128,22 @@ pub fn convert_bits(
 
 /// Parses a Bech32 (or Bech32m) string into `(lowercase_hrp, payload_bytes)`, matching
 /// Go `btcsuite/btcd/btcutil@v1.1.3` `bech32.Decode` + `ConvertBits(5, 8, pad = true)`.
-pub fn parse_bech32(input: &str) -> Result<(String, Vec<u8>), TypeError> {
-    let bytes = input.as_bytes();
+/// The error texts are go-zenon-v1's (`internal/crypto/bech32.go`): RPC clients see them. Like a Go
+/// string, `input` need not be UTF-8.
+pub fn parse_bech32(input: impl AsRef<[u8]>) -> Result<(String, Vec<u8>), TypeError> {
+    let invalid_character = || TypeError::Bech32("crypto: invalid bech32 character".to_string());
+    let bytes = input.as_ref();
     if bytes.len() < 8 || bytes.len() > 90 {
-        return Err(TypeError::Bech32(format!(
-            "invalid bech32 string length {}",
-            bytes.len()
-        )));
+        return Err(TypeError::Bech32(
+            "crypto: invalid bech32 string length".to_string(),
+        ));
     }
 
     let mut has_lower = false;
     let mut has_upper = false;
     for &b in bytes {
         if !(33..=126).contains(&b) {
-            return Err(TypeError::Bech32(format!(
-                "invalid character in bech32 string: 0x{b:02x}"
-            )));
+            return Err(invalid_character());
         }
         if b.is_ascii_lowercase() {
             has_lower = true;
@@ -152,15 +152,15 @@ pub fn parse_bech32(input: &str) -> Result<(String, Vec<u8>), TypeError> {
         }
     }
     if has_lower && has_upper {
-        return Err(TypeError::Bech32("mixed case bech32 string".to_string()));
+        return Err(TypeError::Bech32(
+            "crypto: mixed case in bech32 string".to_string(),
+        ));
     }
 
-    let Some(sep) = bytes.iter().rposition(|&b| b == b'1') else {
-        return Err(TypeError::Bech32("missing separator '1'".to_string()));
-    };
+    let sep = bytes.iter().rposition(|&b| b == b'1').unwrap_or(0);
     if sep < 1 || sep + 7 > bytes.len() {
         return Err(TypeError::Bech32(
-            "invalid separator position in bech32 string".to_string(),
+            "crypto: invalid bech32 human-readable part".to_string(),
         ));
     }
 
@@ -175,17 +175,16 @@ pub fn parse_bech32(input: &str) -> Result<(String, Vec<u8>), TypeError> {
             -1
         };
         if val < 0 {
-            return Err(TypeError::Bech32(format!(
-                "invalid bech32 data character: {:?}",
-                b as char
-            )));
+            return Err(invalid_character());
         }
         data.push(val as u8);
     }
 
     let chk = verify_checksum(&hrp_lower, &data);
     if chk != BECH32_CONST && chk != BECH32M_CONST {
-        return Err(TypeError::Bech32("invalid bech32 checksum".to_string()));
+        return Err(TypeError::Bech32(
+            "crypto: invalid bech32 checksum".to_string(),
+        ));
     }
 
     let payload = convert_bits(&data[..data.len() - 6], 5, 8, true)?;
@@ -257,7 +256,7 @@ mod tests {
         assert_eq!(format_bech32(&hrp2, &bytes2).unwrap(), bech32_str);
 
         // Uppercase accepted & normalized; mixed case rejected; bad checksum rejected.
-        let (hrp_up, bytes_up) = parse_bech32(&bech32_str.to_ascii_uppercase()).unwrap();
+        let (hrp_up, bytes_up) = parse_bech32(bech32_str.to_ascii_uppercase()).unwrap();
         assert_eq!(hrp_up, "z");
         assert_eq!(bytes_up, vec![0u8; 20]);
         assert!(parse_bech32("Z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f").is_err());

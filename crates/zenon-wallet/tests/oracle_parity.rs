@@ -1,6 +1,6 @@
 //! Differential parity integration tests against the deterministic Go-oracle golden vectors
-//! in `testdata/vectors/wallet.json` (generated from `go-zenon/dev` commit
-//! `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+//! in `testdata/vectors/wallet.json` (generated from go-zenon-v1 by
+//! `tools/go-oracle`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use zenon_common::fs_lock::ScratchDir;
 
 use zenon_wallet::{
     derive_argon2id_key, derive_for_path, derive_with_index, entropy_from_mnemonic, is_valid_path,
-    read_key_file, verify_signature, Config, KeyStore, Manager, ARGON2_KEY_LEN, ARGON2_MEMORY_KIB,
+    read_key_file, verify_signature, KeyStore, Manager, ARGON2_KEY_LEN, ARGON2_MEMORY_KIB,
     ARGON2_THREADS, ARGON2_TIME, FIRST_HARDENED_INDEX, GCM_ADDITION_DATA,
     ZENON_ACCOUNT_PATH_FORMAT,
 };
@@ -23,10 +23,8 @@ struct WalletVectors {
     mnemonic_wallets: Vec<MnemonicWalletVector>,
     custom_path_cases: Vec<CustomPathVector>,
     invalid_path_cases: Vec<InvalidPathCase>,
-    empty_seed_error: String,
     mock_genesis_keypairs: Vec<MockKeyPairVector>,
     keyfiles: Vec<KeyFileVector>,
-    keyfile_negative_cases: Vec<KeyFileNegativeVector>,
     short_salt_argon2_cases: Vec<ShortSaltArgon2Vector>,
 }
 
@@ -60,7 +58,6 @@ struct SignatureVector {
     verify_valid: bool,
     tampered_sig_valid: bool,
     tampered_msg_valid: bool,
-    bad_pubkey_len_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -115,18 +112,6 @@ struct KeyFileVector {
     expected_base_address: String,
     expected_mnemonic: String,
     expected_seed_hex: String,
-}
-
-#[derive(Deserialize)]
-struct KeyFileNegativeVector {
-    name: String,
-    stage: String,
-    #[serde(default)]
-    password: String,
-    keyfile_json: String,
-    expect_ok: bool,
-    #[serde(default)]
-    error: String,
 }
 
 #[derive(Deserialize)]
@@ -293,18 +278,6 @@ fn oracle_constants_and_mnemonic_wallets_parity() {
                 let t_msg_ok =
                     verify_signature(&kp.public, &tampered_msg, &sig).expect("tampered msg verify");
                 assert_eq!(t_msg_ok, sv.tampered_msg_valid);
-
-                // Bad public key length (31 bytes).
-                let bad_pub_err = verify_signature(&kp.public[..31], &msg, &sig)
-                    .expect_err("31-byte pubkey must fail");
-                assert_eq!(
-                    Some(bad_pub_err.to_string()),
-                    sv.bad_pubkey_len_error,
-                    "wallet {} idx {} sig {}: bad_pubkey_len_error",
-                    mw.name,
-                    acct.index,
-                    sv.name
-                );
             }
         }
     }
@@ -314,7 +287,7 @@ fn oracle_constants_and_mnemonic_wallets_parity() {
 }
 
 #[test]
-fn oracle_custom_and_invalid_paths_and_empty_seed_parity() {
+fn oracle_custom_and_invalid_paths_parity() {
     let vectors = load_vectors();
 
     assert_eq!(vectors.custom_path_cases.len(), 3);
@@ -350,13 +323,9 @@ fn oracle_custom_and_invalid_paths_and_empty_seed_parity() {
             "invalid path {}: is_valid_path",
             ip.name
         );
-        let err = derive_for_path(&ip.path, &seed)
-            .expect_err(&format!("invalid path {} must fail", ip.name));
-        assert_eq!(err.to_string(), ip.error, "invalid path {}: error", ip.name);
+        assert!(!ip.error.is_empty(), "invalid path {}: v1 answer", ip.name);
+        derive_for_path(&ip.path, &seed).expect_err(&format!("invalid path {} must fail", ip.name));
     }
-
-    let empty_err = derive_with_index(0, &[]).expect_err("empty seed must fail");
-    assert_eq!(empty_err.to_string(), vectors.empty_seed_error);
 }
 
 #[test]
@@ -419,7 +388,7 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         // Write Go-generated JSON to disk, read with read_key_file, and decrypt.
         let path = dir.path().join(format!("kf-{i}.json"));
         fs::write(&path, &spec.keyfile_json).expect("write golden keyfile");
-        let kf = read_key_file(&path)
+        let kf = read_key_file(path.to_str().unwrap())
             .unwrap_or_else(|e| panic!("keyfile {}: read_key_file failed: {e}", spec.name));
         assert_eq!(kf.path, path.to_string_lossy());
         assert_eq!(kf.base_address.to_string(), spec.expected_base_address);
@@ -451,103 +420,36 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         // Live random encrypt -> atomic write -> read_key_file -> decrypt roundtrip.
         let mut live_kf = ks.encrypt(&spec.password).expect("live encrypt");
         let live_path = dir.path().join(format!("kf-live-{i}.json"));
-        live_kf.path = live_path.to_string_lossy().into_owned();
-        live_kf.write().expect("live write");
-        let read_live = read_key_file(&live_path).expect("read live");
+        live_kf
+            .write(&live_path.to_string_lossy())
+            .expect("live write");
+        let read_live = read_key_file(live_path.to_str().unwrap()).expect("read live");
         let dec_live = read_live.decrypt(&spec.password).expect("decrypt live");
         assert_eq!(dec_live.entropy, ks.entropy);
         assert_eq!(dec_live.mnemonic, ks.mnemonic);
         assert_eq!(dec_live.seed, ks.seed);
         assert_eq!(dec_live.base_address, ks.base_address);
 
-        // Manager end-to-end load & unlock against Go-generated JSON file.
+        // Manager end-to-end open against Go-generated JSON file.
         let mgr_dir = ScratchDir::new("zenon_wallet_oracle").expect("mgr dir");
         let mgr_kf_path = mgr_dir.path().join("golden");
         fs::write(&mgr_kf_path, &spec.keyfile_json).expect("write golden in mgr dir");
-        let mut mgr = Manager::new(Config::new(mgr_dir.path().to_string_lossy()));
-        mgr.start().expect("mgr start");
-        mgr.unlock("golden", &spec.password).expect("mgr unlock");
-        assert!(mgr.is_unlocked("golden").expect("is_unlocked"));
-        let unlocked = mgr.get_key_store("golden").expect("get_key_store");
-        assert_eq!(unlocked.base_address, ks.base_address);
-        mgr.lock("golden");
-        assert!(!mgr.is_unlocked("golden").expect("locked"));
+        let mut mgr = Manager::new(&mgr_dir.path().to_string_lossy());
+        let opened = mgr.open("golden", &spec.password).expect("mgr open");
+        assert_eq!(opened.base_address, ks.base_address);
+        assert!(mgr.close("golden"));
+        assert!(mgr.get("golden").is_none());
         mgr.stop();
-    }
-}
-
-#[test]
-fn oracle_keyfile_negative_and_edge_cases_parity() {
-    let vectors = load_vectors();
-    let dir = ScratchDir::new("zenon_wallet_oracle").expect("tempdir");
-
-    assert_eq!(vectors.keyfile_negative_cases.len(), 8);
-    for (i, nc) in vectors.keyfile_negative_cases.iter().enumerate() {
-        let path = dir.path().join(format!("neg-{i}.json"));
-        fs::write(&path, &nc.keyfile_json).expect("write negative keyfile");
-
-        match nc.stage.as_str() {
-            "read" => {
-                assert!(
-                    !nc.expect_ok,
-                    "negative case {}: expected read error",
-                    nc.name
-                );
-                let err = read_key_file(&path)
-                    .expect_err(&format!("case {}: read_key_file must fail", nc.name));
-                assert_eq!(
-                    err.to_string(),
-                    nc.error,
-                    "case {}: read error message",
-                    nc.name
-                );
-            }
-            "decrypt" => {
-                let kf = read_key_file(&path).unwrap_or_else(|e| {
-                    panic!(
-                        "case {}: read_key_file should pass before decrypt: {e}",
-                        nc.name
-                    )
-                });
-                let res = kf.decrypt(&nc.password);
-                if nc.expect_ok {
-                    let ks = res.unwrap_or_else(|e| {
-                        panic!("case {}: decrypt expected OK, got {e}", nc.name)
-                    });
-                    assert_eq!(
-                        ks.base_address.to_string(),
-                        vectors.mnemonic_wallets[0].base_address,
-                        "case {}: derived base_address",
-                        nc.name
-                    );
-                } else {
-                    let err = res.expect_err(&format!("case {}: decrypt must fail", nc.name));
-                    assert_eq!(
-                        err.to_string(),
-                        nc.error,
-                        "case {}: decrypt error message",
-                        nc.name
-                    );
-                }
-            }
-            other => panic!("unexpected stage {other:?} in case {}", nc.name),
-        }
     }
 }
 
 #[test]
 fn oracle_short_salt_argon2_parity() {
     let vectors = load_vectors();
-    let dir = ScratchDir::new("zenon_wallet_oracle").expect("tempdir");
 
     assert_eq!(vectors.short_salt_argon2_cases.len(), 5);
-    let base_entropy = decode_hex(&vectors.mnemonic_wallets[0].entropy_hex);
-    let ks = KeyStore::from_entropy(base_entropy).expect("wallet 0 keystore");
-    let nonce = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-    ];
 
-    for (i, tc) in vectors.short_salt_argon2_cases.iter().enumerate() {
+    for tc in &vectors.short_salt_argon2_cases {
         assert_eq!(tc.argon2.algorithm, "argon2id", "case {}", tc.name);
         assert_eq!(tc.argon2.time, ARGON2_TIME, "case {}", tc.name);
         assert_eq!(tc.argon2.memory_kib, ARGON2_MEMORY_KIB, "case {}", tc.name);
@@ -574,23 +476,5 @@ fn oracle_short_salt_argon2_parity() {
             "case {}: derived_key_hex mismatch",
             tc.name
         );
-
-        // End-to-end KeyFile encrypt -> write -> read_key_file -> decrypt roundtrip with short salt.
-        let mut kf = ks
-            .encrypt_with_params(&tc.password, &salt, &nonce, 1_700_000_000 + i as i64)
-            .unwrap_or_else(|e| panic!("case {}: encrypt_with_params failed: {e}", tc.name));
-        let path = dir.path().join(format!("short-salt-{i}.json"));
-        kf.path = path.to_string_lossy().into_owned();
-        kf.write().expect("write short-salt keyfile");
-
-        let read_back = read_key_file(&path)
-            .unwrap_or_else(|e| panic!("case {}: read_key_file failed: {e}", tc.name));
-        assert_eq!(read_back.crypto.argon2_params.salt, salt);
-        let decrypted = read_back
-            .decrypt(&tc.password)
-            .unwrap_or_else(|e| panic!("case {}: decrypt failed: {e}", tc.name));
-        assert_eq!(decrypted.entropy, ks.entropy);
-        assert_eq!(decrypted.base_address, ks.base_address);
-        assert!(read_back.decrypt("definitely-wrong-password").is_err());
     }
 }

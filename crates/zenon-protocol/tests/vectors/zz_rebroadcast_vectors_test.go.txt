@@ -1,0 +1,110 @@
+package protocol
+
+// Generator for the zenon-rs file crates/zenon-protocol/tests/vectors/rebroadcast.txt.
+//
+// It records the rules of rebroadcast.go that depend on nothing but numbers: the pause after an
+// attempt, when the oldest pending block of an account is due, and what one pass sends at most.
+//
+// Regenerate: copy this file (without the .txt suffix) into internal/protocol/ of a
+// go-zenon-v1 checkout and run
+//   REBROADCAST_VECTORS_OUT=/abs/path/rebroadcast.txt \
+//     go test ./internal/protocol -run TestGenerateRebroadcastVectors -count=1
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+func TestGenerateRebroadcastVectors(t *testing.T) {
+	out := os.Getenv("REBROADCAST_VECTORS_OUT")
+	if out == "" {
+		t.Skip("REBROADCAST_VECTORS_OUT is not set")
+	}
+	var b strings.Builder
+
+	// cooldown <attempts> <momentums>
+	for attempts := 0; attempts <= 255; attempts++ {
+		fmt.Fprintf(&b, "cooldown %d %d\n", attempts, rebroadcastCooldown(uint8(attempts)))
+	}
+
+	// due <admitted> <min pending> <price dropped> <newly eligible> <last sent> <attempts> and a
+	// digit for each frontier from 0 to 47: 1 if the block is due there
+	flag := map[bool]int{true: 1}
+	for _, admitted := range []uint64{0, 3, 20} {
+		for _, minPending := range []uint64{RebroadcastMinPendingMomentums, RebroadcastMinPendingMomentumsPreDP} {
+			for change := 0; change < 4; change++ {
+				dropped, newly := change&1 != 0, change&2 != 0
+				for _, lastSent := range []uint64{0, 5, 21} {
+					for _, attempts := range []uint8{0, 1, 2, 3, 4, 5, 15, 16, 17} {
+						fmt.Fprintf(&b, "due %d %d %d %d %d %d ",
+							admitted, minPending, flag[dropped], flag[newly], lastSent, attempts)
+						for frontier := uint64(0); frontier < 48; frontier++ {
+							due := isHeadEligibleForRebroadcast(
+								frontier, admitted, minPending, dropped, newly, lastSent, attempts)
+							fmt.Fprint(&b, flag[due])
+						}
+						b.WriteByte('\n')
+					}
+				}
+			}
+		}
+	}
+
+	// limits <max base plasma in a momentum> <blocks per account> <blocks> <bytes>
+	for _, max := range []uint64{
+		pow.MinMaxBasePlasmaInMomentum, 4_199_999, 4_200_000, 8_399_999, 8_400_000, 12_600_000,
+		16_800_000, 21_000_000, 25_200_000, 31_500_000, 33_599_999, 33_600_000, 63_000_000,
+		67_199_999, 67_200_000, 71_400_000, pow.MaxMaxBasePlasmaInMomentum,
+	} {
+		perAccount, blocks, bytes := limitsWith(t, max)
+		fmt.Fprintf(&b, "limits %d %d %d %d\n", max, perAccount, blocks, bytes)
+	}
+
+	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// limitsWith asks rebroadcastPassLimits on a chain whose plasma contract has max stored.
+func limitsWith(t *testing.T, max uint64) (int, int, int) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vs.Close()
+	params := common.AlphanetParams()
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore: vs, AccountPool: chain.NewAccountPool(vs), Params: params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mp.Close()
+
+	vars := pow.DefaultPlasmaVariables()
+	vars.MaxBasePlasmaInMomentum = max
+	key := chain.AccountStorePrefix(types.PlasmaContract)
+	patch := storage.NewPatch()
+	patch.Put(append(append(key[:], chain.PrefixAccountContractStorage), rebroadcastPlasmaVarsKey...), vars.EncodeABI())
+	m := &nom.Momentum{Version: 1, ChainIdentifier: params.ChainIdentifier(), Height: 1, TimestampUnix: 1_700_000_000}
+	m.Hash = m.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m}, Changes: patch,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ms, release := mp.GetFrontierMomentumStore()
+	defer release()
+	return rebroadcastPassLimits(ms, params, true)
+}

@@ -18,19 +18,19 @@
 //!   re-raising them.
 
 use std::mem;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use std::time::Duration;
 
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
-use zenon_common::logs::targets;
+use zenon_common::logs::{targets, Level};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::task::{Task, TaskResolver};
 use zenon_common::types::{Address, EMBEDDED_CONTRACTS};
-use zenon_common::{zerror, zinfo};
+use zenon_common::{zinfo, zlog};
 use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_protocol::Broadcaster;
 use zenon_store::PinnedStagedView;
@@ -38,6 +38,7 @@ use zenon_vm::{SignFunc, Supervisor, VmExecError, VmResult};
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
+use crate::manager::slot_end;
 use crate::worker_contract_generator::ReceiptListener;
 
 /// Read-only momentum store over a type-erased KV view, as consumed by embedded VM contexts.
@@ -68,7 +69,10 @@ pub(crate) struct Worker {
     state: Mutex<WorkerState>,
     working: Mutex<()>,
 
-    contracts: Vec<Address>,
+    pub(crate) contracts: Vec<Address>,
+    /// Counts the contracts' turns to receive a block; only used under `working`
+    /// (Go `AutoReceiver.rrIdx`).
+    pub(crate) next_turn: AtomicUsize,
     coinbase: RwLock<Option<Arc<KeyPair>>>,
     /// Observer of generated auto-receives (`L6` leaf; cloned out before it is called).
     receipt_listener: RwLock<Option<ReceiptListener>>,
@@ -100,6 +104,7 @@ impl Worker {
             ),
             working: Mutex::with_rank((), lock_rank::L0),
             contracts: EMBEDDED_CONTRACTS.to_vec(),
+            next_turn: AtomicUsize::new(0),
             coinbase: RwLock::with_rank(None, lock_rank::L6),
             receipt_listener: RwLock::with_rank(None, lock_rank::L6),
             chain,
@@ -124,7 +129,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Closes the worker and waits for every producer task (`worker.Stop`).
+    /// Closes the worker, ends every producer task and waits for it (`worker.Stop`).
     ///
     /// Safe to call on a worker that was never started (the node's cleanup-on-error path stops
     /// sub-components that were never started), and still marks the worker stopped so later
@@ -141,6 +146,7 @@ impl Worker {
 
         zinfo!(target: targets::PILLAR, submodule = "worker", "stop all task");
         for child in children {
+            child.force_stop();
             child.finished_token().cancelled().await;
         }
         zinfo!(target: targets::PILLAR, submodule = "worker", "end stop all task");
@@ -182,13 +188,6 @@ impl Worker {
         self.receipt_listener.read().clone()
     }
 
-    /// Spawns the producer task for `e` (`worker.Process`), or returns `None` if the worker has
-    /// been stopped.
-    ///
-    /// The task first waits for any previous slot to release `working`, then re-checks
-    /// `closed` (Go checks it after `working.Lock()`), so a slot queued behind a stopping
-    /// worker never produces. The returned handle is also tracked by the worker, so dropping it
-    /// does not cancel production; use [`Task::force_stop`] to end the slot early.
     /// Holds the slot lock (`working`) so a test can keep a producer slot from running until
     /// it is force-stopped.
     #[cfg(test)]
@@ -196,6 +195,13 @@ impl Worker {
         self.working.lock()
     }
 
+    /// Spawns the producer task for `e` (`worker.Process`), or returns `None` if the worker has
+    /// been stopped.
+    ///
+    /// The task first waits for any previous slot to release `working`, then re-checks
+    /// `closed` (Go checks it after `working.Lock()`), so a slot queued behind a stopping
+    /// worker never produces. The returned handle is also tracked by the worker, so dropping it
+    /// does not cancel production; use [`Task::force_stop`] to end the slot early.
     pub(crate) fn process(self: &Arc<Self>, e: ProducerEvent) -> Option<Arc<Task>> {
         let mut state = self.state.lock();
         if state
@@ -219,162 +225,101 @@ impl Worker {
         Some(task)
     }
 
-    fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
+    /// Runs one slot (`PillarWorker.ProduceSlot`): the contracts receive, then they are updated,
+    /// and the momentum comes last, so that it has those blocks. What goes wrong before does not
+    /// cost the slot its momentum, unless the slot is over or the chain in an unknown state. Each
+    /// step looks at the clock before every block it makes.
+    pub(crate) fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
+        // The manager has asked too, but before the slot waited for the one before it.
+        let ready = if self.broadcaster.ready_to_produce() {
+            self.chain.check_not_halted().map_err(PillarError::from)
+        } else {
+            Err(PillarError::SyncNotDone)
+        };
+        if let Err(err) = ready {
+            zinfo!(
+                target: targets::PILLAR,
+                submodule = "worker",
+                event = ?e,
+                reason = %err,
+                "do not produce in this slot"
+            );
+            return;
+        }
+
+        zinfo!(
+            target: targets::PILLAR,
+            submodule = "worker",
+            "start creating autoreceive blocks"
+        );
+        if let Err(err) = self.receive_in_turns(task, e) {
+            zlog!(
+                self.level_in_slot(&err, e),
+                target: targets::PILLAR,
+                submodule = "worker",
+                reason = %err,
+                "stopped creating autoreceive blocks"
+            );
+            if err.ends_slot() {
+                return;
+            }
+        }
+
+        zinfo!(
+            target: targets::PILLAR,
+            submodule = "worker",
+            "checking if can update contracts"
+        );
+        if let Err(err) = self.update_contracts(task, e) {
+            zlog!(
+                self.level_in_slot(&err, e),
+                target: targets::PILLAR,
+                submodule = "worker",
+                reason = %err,
+                "failed to update contracts"
+            );
+            if err.ends_slot() {
+                return;
+            }
+        }
+
         zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             event = ?e,
             "producing momentum"
         );
-        let (transaction, detailed) = match self.generate_momentum(e) {
-            Ok(generated) => generated,
-            Err(err) => {
-                zerror!(
-                    target: targets::PILLAR,
-                    submodule = "worker",
-                    reason = %err,
-                    "failed to generate momentum"
-                );
-                return;
-            }
-        };
-
-        if task.should_stop() {
-            return;
-        }
-        if self.should_stop() {
-            return;
-        }
-        let identifier = transaction.momentum.identifier();
-        let is_too_late = e
-            .start_time
-            .checked_add(Duration::from_secs(3))
-            .is_some_and(|too_late| self.params.clock.now() > too_late);
-        if is_too_late {
-            zerror!(
-                target: targets::PILLAR,
-                submodule = "worker",
-                identifier = ?identifier,
-                reason = "too-late",
-                "do not broadcast own momentum"
-            );
-        } else {
-            zinfo!(
-                target: targets::PILLAR,
-                submodule = "worker",
-                identifier = ?identifier,
-                "broadcasting own momentum"
-            );
-            self.broadcaster.create_momentum(transaction, detailed);
-        }
-
-        if task.should_stop() {
-            return;
-        }
-        if self.should_stop() {
-            return;
-        }
-        zinfo!(
-            target: targets::PILLAR,
-            submodule = "worker",
-            "start creating autoreceive blocks"
-        );
-        let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
-            zerror!(
-                target: targets::PILLAR,
-                submodule = "worker",
-                "unable to get frontier momentum store"
-            );
-            return;
-        };
-        // A contract whose queue head cannot be generated is skipped for the rest of the slot
-        // instead of ending it, so it does not also stall every contract after it in
-        // `contracts`. Before this, a stalled Token queue (issue #271) kept the Spork contract
-        // from receiving, so the spork that fixes the stall could never be created or
-        // activated.
-        let mut failed: Vec<Address> = Vec::new();
-        loop {
-            let mut one = false;
-            for &contract_address in &self.contracts {
-                if task.should_stop() {
-                    return;
-                }
-                if self.should_stop() {
-                    return;
-                }
-                if failed.contains(&contract_address) {
-                    continue;
-                }
-
-                let (transaction, receipt) =
-                    match self.generate_next(&momentum_store, contract_address) {
-                        Ok(generated) => generated,
-                        Err(PillarError::NothingToGenerate) => continue,
-                        Err(err) => {
-                            zerror!(
-                                target: targets::PILLAR,
-                                submodule = "worker",
-                                contract_address = %contract_address,
-                                reason = %err,
-                                "unable to generate receive block for contract"
-                            );
-                            failed.push(contract_address);
-                            continue;
-                        }
-                    };
-                let header = transaction.block.header();
-                if let Err(err) = self.broadcaster.create_account_block(transaction) {
-                    zerror!(
-                        target: targets::PILLAR,
-                        submodule = "worker",
-                        contract_address = %contract_address,
-                        reason = %err,
-                        "unable to insert autoreceive block for contract"
-                    );
-                    continue;
-                }
-                zinfo!(
-                    target: targets::PILLAR,
-                    submodule = "worker",
-                    identifier = ?header,
-                    receipt = ?receipt,
-                    "created autoreceive-block"
-                );
-
-                one = true;
-            }
-            if !one {
-                break;
-            }
-        }
-
-        if task.should_stop() {
-            return;
-        }
-        if self.should_stop() {
-            return;
-        }
-        zinfo!(
-            target: targets::PILLAR,
-            submodule = "worker",
-            "checking if can update contracts"
-        );
-        let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
-            zerror!(
-                target: targets::PILLAR,
-                submodule = "worker",
-                "unable to get frontier momentum store"
-            );
-            return;
-        };
-        if let Err(err) = self.update_contracts(&into_dyn_momentum_store(momentum_store)) {
-            zerror!(
+        if let Err(err) = self.produce_momentum(task, e) {
+            zlog!(
+                self.level_in_slot(&err, e),
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
-                "failed to update contracts"
+                "failed to generate momentum"
             );
         }
+    }
+
+    /// The level of a line about the end of a step in the slot of `e`. A slot that is stopped
+    /// after the time for its momentum has missed it.
+    pub(crate) fn level_in_slot(&self, err: &PillarError, e: &ProducerEvent) -> Level {
+        if err.ends_slot() && !err.is_chain_lost() && self.is_too_late(e) {
+            Level::WARN
+        } else {
+            err.level()
+        }
+    }
+
+    /// Fails once `task` was stopped or the slot of `e` has come to its last 250 ms.
+    pub(crate) fn check_slot_end(
+        &self,
+        task: &TaskResolver,
+        e: &ProducerEvent,
+    ) -> Result<(), PillarError> {
+        if task.should_stop() || self.params.clock.now() >= slot_end(e) {
+            return Err(PillarError::SlotEnded);
+        }
+        Ok(())
     }
 }
 

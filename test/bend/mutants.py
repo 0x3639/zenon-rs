@@ -16,8 +16,9 @@ evaluate to True on the unchanged model and False on the mutant.
 A mutant is named within its rule, so two rules may use the same name.
 
 A mutant is chosen so that a law is false with it, not merely so that the
-proof text no longer fits. A mutant replaces one exact piece of text. If the
-model changes and the text is no longer there, --apply stops with an error,
+proof text no longer fits. A mutant replaces one exact piece of text, or a
+tuple of them if the same fault has to go into both sides of an equality. If
+the model changes and a text is no longer there, --apply stops with an error,
 so a mutant cannot go stale without anyone noticing.
 """
 import os
@@ -435,8 +436,8 @@ MUTANTS = {
          "def Pool.priority_ok(+cand: PoolBatch, +comp: PoolBatch, +force: Bool) -> Bool:\n  match force:\n    case True{}:\n      True{}\n    case False{}:\n      Pool.priority_ok.roots(Batch.head(cand), Batch.first(comp))",
          "def Pool.priority_ok(+cand: PoolBatch, +comp: PoolBatch, +force: Bool) -> Bool:\n  match force:\n    case True{}:\n      True{}\n    case False{}:\n      Pool.priority_ok.roots(Batch.first(cand), Batch.first(comp))"),
         ("replace-keeps-old-batch", "AcctPool.insert_replace appends onto old batches instead of dropping competitor and descendants", "pool_recency.bend",
-         "        Bool.pick(PoolStepOut, noop, PoolOk{orig}, AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),\n        Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, kept, b), PoolRefused{orig}))",
-         "        Bool.pick(PoolStepOut, noop, PoolOk{orig}, AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),\n        Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, bs, b), PoolRefused{orig}))"),
+         "        Bool.pick(PoolStepOut, noop, AcctPool.insert_repeat(orig, sh, sb, b, force, SplitFound{above, comp, kept}), AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),\n        Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, kept, b), PoolRefused{orig}))",
+         "        Bool.pick(PoolStepOut, noop, AcctPool.insert_repeat(orig, sh, sb, b, force, SplitFound{above, comp, kept}), AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),\n        Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, bs, b), PoolRefused{orig}))"),
         ("insert-skips-balance-check", "AcctPool.try_push skips stable_bal overspend check allowing pending double-spend", "pool_recency.bend",
          "def AcctPool.try_push(+orig: AcctPool, +sh: Nat, +sb: Nat, +kept: +List<PoolBatch>, +b: PoolBatch) -> PoolStepOut:\n  +new_spend = Nat.add(Batch.spend(b), Batches.spend(kept))\n  +fits = Nat.is_le(new_spend, sb)\n  Bool.pick(PoolStepOut, fits, PoolOk{AcctPool{sh, sb, Con{b, kept}}}, PoolRefused{orig})",
          "def AcctPool.try_push(+orig: AcctPool, +sh: Nat, +sb: Nat, +kept: +List<PoolBatch>, +b: PoolBatch) -> PoolStepOut:\n  PoolOk{AcctPool{sh, sb, Con{b, kept}}}"),
@@ -447,14 +448,35 @@ MUTANTS = {
          "def AcctPool.pop(+ap: AcctPool) -> AcctPool:\n  match ap:\n    case AcctPool{sh, sb, Nil{}}:\n      AcctPool{sh, sb, Nil{}}\n    case AcctPool{sh, sb, Con{top, rest}}:\n      AcctPool{sh, sb, rest}",
          "def AcctPool.pop(+ap: AcctPool) -> AcctPool:\n  match ap:\n    case AcctPool{sh, sb, Nil{}}:\n      AcctPool{sh, sb, Nil{}}\n    case AcctPool{sh, sb, Con{top, rest}}:\n      AcctPool{sh, sb, Batches.drop_one_block_nonatomic(top, rest)}"),
         ("force-add-drops-later-pending", "AcctPool.insert_replace drops later pending batches on same-identifier force_add instead of keeping them", "pool_recency.bend",
-         "      Bool.pick(PoolStepOut, is_same_id,\n        Bool.pick(PoolStepOut, noop, PoolOk{orig}, AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),\n        Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, kept, b), PoolRefused{orig}))",
+         "      Bool.pick(PoolStepOut, is_same_id,\n        Bool.pick(PoolStepOut, noop, AcctPool.insert_repeat(orig, sh, sb, b, force, SplitFound{above, comp, kept}), AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),\n        Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, kept, b), PoolRefused{orig}))",
          "      Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, kept, b), PoolRefused{orig})"),
-        ("insert-ignores-pending-descendant-dup", "AcctPool.insert_replace checks only batch heads skipping Batches.find_by_height duplicate-descendant no-op", "pool_recency.bend",
-         "def AcctPool.insert_replace(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:\n  Bool.pick(PoolStepOut, AcctPool.is_pending_dup_noop(bs, b, force),\n    PoolOk{orig},\n    AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))",
+        ("insert-ignores-pending-descendant-dup", "AcctPool.insert_replace checks only batch heads skipping the repeat of a pending descendant that Batches.find_match_by_height sees", "pool_recency.bend",
+         "def AcctPool.insert_replace(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:\n  Bool.pick(PoolStepOut, AcctPool.is_pending_dup_noop(bs, b, force),\n    AcctPool.insert_repeat(orig, sh, sb, b, force, sp),\n    AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))",
          "def AcctPool.insert_replace(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:\n  AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp)"),
         ("dup-check-compares-head-bytes-only", "AcctPool.match_is_dup_noop.head compares head bytes only ignoring modified descendant stored bytes on force_add", "pool_recency.bend",
          "def AcctPool.match_is_dup_noop.head(+cand: PoolBatch, +cand_head: PoolBlock, +existing_batch: PoolBatch, +existing_head: PoolBlock, +force: Bool) -> Bool:\n  +same_id = PoolBlock.same_id_blocks(cand_head, existing_head)\n  +same_rec = Blocks.equal_bytes(Batch.blocks_of(existing_batch), Batch.blocks_of(cand))\n  Bool.and(same_id, Bool.or(Bool.not(force), same_rec))",
          "def AcctPool.match_is_dup_noop.head(+cand: PoolBatch, +cand_head: PoolBlock, +existing_batch: PoolBatch, +existing_head: PoolBlock, +force: Bool) -> Bool:\n  +same_id = PoolBlock.same_id_blocks(cand_head, existing_head)\n  +same_rec = PoolBlock.equal_bytes(existing_head, cand_head)\n  Bool.and(same_id, Bool.or(Bool.not(force), same_rec))"),
+        ("better-price-replaces-immutable-batch", "a better price replaces an embedded contract's batch with a ChangesHash, as the old Law 3 said", "pool_recency.bend",
+         "      +prio = Bool.and(replaceable, Pool.priority_ok(b, comp, force))",
+         "      +prio = Pool.priority_ok(b, comp, force)"),
+        ("immutable-ignores-changes-hash", "no price replaces an embedded contract's batch even if it has no ChangesHash", "pool_recency.bend",
+         "      Bool.and(SigTag.is_changes_hash(tag), Nat.is_gt(tag, 0n))",
+         "      SigTag.is_changes_hash(tag)"),
+        ("immutable-ignores-embedded", "no price replaces a user's block either", "pool_recency.bend",
+         "      Bool.and(SigTag.is_changes_hash(tag), Nat.is_gt(tag, 0n))",
+         "      Nat.is_gt(tag, 0n)"),
+        ("repeat-is-accepted", "a repeat of a pending block that corrects nothing is accepted and changes nothing, as the old Law 10(b) said", "pool_recency.bend",
+         "    case False{} SplitMiss{}:\n      PoolRefused{orig}\n    case False{} SplitFound{above, comp, kept}:\n      +corrects = Batch.corrects_plasma(b, comp)\n      Bool.pick(PoolStepOut, corrects, PoolOk{AcctPool{sh, sb, Batches.append(above, Con{b, kept})}}, PoolRefused{orig})",
+         "    case False{} SplitMiss{}:\n      PoolOk{orig}\n    case False{} SplitFound{above, comp, kept}:\n      +corrects = Batch.corrects_plasma(b, comp)\n      Bool.pick(PoolStepOut, corrects, PoolOk{AcctPool{sh, sb, Batches.append(above, Con{b, kept})}}, PoolOk{orig})"),
+        ("plasma-correction-refused", "the contract receive without plasma is refused like any other repeat, so a peer's copy with plasma stays", "pool_recency.bend",
+         "      Bool.pick(PoolStepOut, corrects, PoolOk{AcctPool{sh, sb, Batches.append(above, Con{b, kept})}}, PoolRefused{orig})",
+         "      PoolRefused{orig}"),
+        ("any-copy-replaces-contract-receive", "a copy of a contract receive with other plasma takes the place of the correct one", "pool_recency.bend",
+         "      Bool.and(same_changes, Bool.and(forged, cleared))",
+         "      same_changes"),
+        ("plasma-correction-drops-later-pending", "the corrected contract receive drops all that is pending above it", "pool_recency.bend",
+         "PoolOk{AcctPool{sh, sb, Batches.append(above, Con{b, kept})}}, PoolRefused{orig})",
+         "PoolOk{AcctPool{sh, sb, Con{b, kept}}}, PoolRefused{orig})"),
         ("rebase-drops-valid-suffix", "AcctPool.rebase discards all uncommitted batches instead of preserving valid suffix", "pool_recency.bend",
          "def AcctPool.rebase(+ap: AcctPool, +new_sh: Nat, +new_sb: Nat, +mom_fh: Nat) -> AcctPool:\n  match ap:\n    case AcctPool{sh, sb, bs}:\n      +asc = Batches.rev(bs, Nil{})\n      +rem = Batches.drop_confirmed(asc, new_sh)\n      +kept = Batches.take_valid_suffix(rem, new_sh, new_sb, mom_fh, Nil{}, 0n)\n      AcctPool{new_sh, new_sb, kept}",
          "def AcctPool.rebase(+ap: AcctPool, +new_sh: Nat, +new_sb: Nat, +mom_fh: Nat) -> AcctPool:\n  match ap:\n    case AcctPool{sh, sb, bs}:\n      AcctPool{new_sh, new_sb, Nil{}}"),
@@ -611,13 +633,13 @@ MUTANTS = {
         ("preverify-drops-dp-trailing-bytes", "AccountVerify.abi_check returns ErrAbHashInvalid instead of ErrAbTrailingBytes post-DP", "sync_reorg.bend",
          "      match dp_active:\n        case True{}:\n          ErrAbTrailingBytes{}",
          "      match dp_active:\n        case True{}:\n          ErrAbHashInvalid{}"),
-        # S2: Stage-4b off-thread ChangesHash ordering, unwind & split C3 disposition (5)
+        # S2: Stage-4b off-thread ChangesHash ordering, unwind & split C3 disposition (9)
         ("stage4b-skips-lower-height-barrier", "Stage4b.resolve reports higher-height sync error before draining lower-height ChangesHash jobs", "sync_reorg.bend",
          "def Stage4b.resolve(+run: StagedRun) -> BatchOutcome:\n  match run:\n    case StagedRun{spec_i, jobs, sf, si, _, sd}:\n      Stage4b.drain_jobs(jobs, spec_i, sf, si, sd)",
          "def Stage4b.resolve(+run: StagedRun) -> BatchOutcome:\n  match run:\n    case StagedRun{spec_i, jobs, sf, si, _, sd}:\n      match sf:\n        case True{}:\n          BatchOutcome{si, si, True{}, si, sd}\n        case False{}:\n          Stage4b.drain_jobs(jobs, spec_i, sf, si, sd)"),
         ("stage4b-reports-producer-before-ch", "Stage4b.stage_post drops height j ChangesHash job on PostProducerInvalid masking ChangesHash error", "sync_reorg.bend",
-         "    case PostProducerInvalid{}:\n      # Post-changesHash failure: job for idx MUST still be checked before reporting!\n      StagedRun{\n        1n+idx,\n        Con{ChJob{idx, clen, ab_ok, mom_ok}, Nil{}},\n        True{}, idx, True{}, DispPoisoning{}\n      }",
-         "    case PostProducerInvalid{}:\n      StagedRun{\n        idx,\n        Nil{},\n        True{}, idx, True{}, DispPoisoning{}\n      }"),
+         "    case PostProducerInvalid{}:\n      # Post-changesHash failure: job for idx MUST still be checked before reporting!\n      StagedRun{\n        1n+idx,\n        Con{ChJob{idx, clen, ab_ok, mom_ok}, Nil{}},\n        True{}, idx, True{}, DispQuarantineOnly{}\n      }",
+         "    case PostProducerInvalid{}:\n      StagedRun{\n        idx,\n        Nil{},\n        True{}, idx, True{}, DispQuarantineOnly{}\n      }"),
         ("stage4b-forgets-index-unwind", "Stage4b.drain_jobs leaks speculative in-RAM indexes_len instead of unwinding to job_idx on mismatch", "sync_reorg.bend",
          "    case Con{ChJob{jidx, clen, ab_ok, mom_ok}, t}:\n      Stage4b.drain_jobs.step(\n        Stage4b.check_ch(clen, ab_ok, mom_ok),\n        jidx,\n        Stage4b.drain_jobs(t, spec_indexes, sync_failed, sync_idx, sync_disp)\n      )",
          "    case Con{ChJob{jidx, clen, ab_ok, mom_ok}, t}:\n      Stage4b.drain_jobs.step(\n        Stage4b.check_ch(clen, ab_ok, mom_ok),\n        spec_indexes,\n        Stage4b.drain_jobs(t, spec_indexes, sync_failed, sync_idx, sync_disp)\n      )"),
@@ -627,13 +649,58 @@ MUTANTS = {
         ("stage4b-empty-mom-ch-skips-poison", "Stage4b.classify_mom_ch treats empty-content Momentum.ChangesHash mismatch as non-poisoning", "sync_reorg.bend",
          "def Stage4b.classify_mom_ch(+content_len: Nat) -> Disposition:\n  match content_len:\n    case 0n:\n      DispPoisoning{}\n    case 1n+_:\n      DispUncommittedBody{}",
          "def Stage4b.classify_mom_ch(+content_len: Nat) -> Disposition:\n  match content_len:\n    case 0n:\n      DispUncommittedBody{}\n    case 1n+_:\n      DispUncommittedBody{}"),
-        # S3: UncommittedBody anti-poisoning & VmRunPanic non-quarantine (2)
+        ("stage4b-wrong-producer-is-remembered", "Stage4b.stage_post remembers the hash of a momentum by a producer that was not elected, which reorg.go:336 isPureHashCommittedHeaderVerdict leaves out", "sync_reorg.bend",
+         "        True{}, idx, True{}, DispQuarantineOnly{}\n",
+         "        True{}, idx, True{}, DispPoisoning{}\n"),
+        ("stage4b-wrong-producer-spares-peer", "Stage4b.stage_post spares the peer that served a momentum by a producer that was not elected violating reorg.go:308 isValidationRejection", "sync_reorg.bend",
+         "        True{}, idx, True{}, DispQuarantineOnly{}\n",
+         "        True{}, idx, True{}, DispNoPenalty{}\n"),
+        ("stage4b-bad-signature-is-remembered", "Stage4b.stage_sync_go remembers the hash of a momentum with a wrong hash, signature or public key, so forged bytes block the momentum they name", "sync_reorg.bend",
+         "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}",
+         "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}"),
+        ("stage4b-header-verdict-is-forgotten", "Stage4b.stage_sync_go does not remember a momentum its hash alone refuses violating reorg.go:362 shouldBlacklistMomentumHash", "sync_reorg.bend",
+         "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}",
+         "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}"),
+        ("stage4b-both-sides-remember-wrong-producer", "serial_item and stage_post both remember the hash of a momentum by a producer that was not elected, so they agree and law 5 holds", "sync_reorg.bend",
+         ("                    case PostProducerInvalid{}:\n                      DispQuarantineOnly{}\n",
+          "        True{}, idx, True{}, DispQuarantineOnly{}\n"),
+         ("                    case PostProducerInvalid{}:\n                      DispPoisoning{}\n",
+          "        True{}, idx, True{}, DispPoisoning{}\n")),
+        ("stage4b-both-sides-remember-bad-signature", "serial_item and stage_sync_go both remember the hash of a momentum with a wrong hash, signature or public key, so they agree and law 5 holds", "sync_reorg.bend",
+         ("        case PreStaticInvalid{}:\n          DispQuarantineOnly{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}"),
+         ("        case PreStaticInvalid{}:\n          DispPoisoning{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}")),
+        ("stage4b-both-sides-forget-header-verdict", "serial_item and stage_sync_go both forget a momentum its hash alone refuses, so they agree and law 5 holds", "sync_reorg.bend",
+         ("        case PreHeaderInvalid{}:\n          DispPoisoning{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}"),
+         ("        case PreHeaderInvalid{}:\n          DispQuarantineOnly{}\n",
+          "          StagedRun{idx, Nil{}, True{}, idx, False{}, DispQuarantineOnly{}}")),
+        ("quarantine-only-spares-peer", "Disposition.quarantines spares the peer whose momentum is refused but not remembered violating reorg.go:308 isValidationRejection", "sync_reorg.bend",
+         "    case DispQuarantineOnly{}:\n      True{}\n",
+         "    case DispQuarantineOnly{}:\n      False{}\n"),
+        # S3: Who is penalised and what is remembered (7)
         ("uncommitted-body-poisons-rejected", "Failure.poisons poisons rejected_candidates on FailUncommittedBody enabling honest-peer DoS", "sync_reorg.bend",
-         "def Failure.poisons(+f: FailureKind) -> Bool:\n  match f:\n    case FailCommittedConsensus{}:\n      True{}\n    case _:\n      False{}",
-         "def Failure.poisons(+f: FailureKind) -> Bool:\n  match f:\n    case FailCommittedConsensus{}:\n      True{}\n    case FailUncommittedBody{}:\n      True{}\n    case _:\n      False{}"),
-        ("vm-run-panic-quarantines-peer", "Failure.quarantines quarantines peer on FailVmRunPanic violating sidechain_rejection.go:128", "sync_reorg.bend",
-         "def Failure.quarantines(+f: FailureKind) -> Bool:\n  match f:\n    case FailCommittedConsensus{}:\n      True{}\n    case FailUncommittedBody{}:\n      True{}\n    case _:\n      False{}",
-         "def Failure.quarantines(+f: FailureKind) -> Bool:\n  match f:\n    case FailCommittedConsensus{}:\n      True{}\n    case FailUncommittedBody{}:\n      True{}\n    case FailVmRunPanic{}:\n      True{}\n    case _:\n      False{}"),
+         "    case FailMissingParent{hash_ok}:\n      hash_ok\n    case _:\n      False{}",
+         "    case FailMissingParent{hash_ok}:\n      hash_ok\n    case FailUncommittedBody{}:\n      True{}\n    case _:\n      False{}"),
+        ("clock-dependent-poisons-rejected", "Failure.poisons remembers a momentum that is only ahead of the clock, so it is refused for good", "sync_reorg.bend",
+         "    case FailMissingParent{hash_ok}:\n      hash_ok\n    case _:\n      False{}",
+         "    case FailMissingParent{hash_ok}:\n      hash_ok\n    case FailClockDependent{}:\n      True{}\n    case _:\n      False{}"),
+        ("missing-parent-poisons-forged-hash", "Failure.poisons skips reorg.go:363 m.ComputeHash() == m.Hash, so forged bytes block the momentum they name", "sync_reorg.bend",
+         "    case FailMissingParent{hash_ok}:\n      hash_ok\n",
+         "    case FailMissingParent{_}:\n      True{}\n"),
+        ("vm-run-panic-spares-peer", "Failure.quarantines spares the peer whose block panics the VM violating momentum_vm.go UncommittedBodyError", "sync_reorg.bend",
+         "def Failure.quarantines(+f: FailureKind) -> Bool:\n  match f:\n",
+         "def Failure.quarantines(+f: FailureKind) -> Bool:\n  match f:\n    case FailVmRunPanic{}:\n      False{}\n"),
+        ("internal-failure-quarantines-peer", "Failure.quarantines blames the peer for a failure of this node violating reorg.go:307-316", "sync_reorg.bend",
+         "    case FailInternalOrStore{}:\n      False{}\n",
+         "    case FailInternalOrStore{}:\n      True{}\n"),
+        ("deferred-import-quarantines-peer", "Failure.quarantines blames the peer for an import put off by this node violating reorg.go:304", "sync_reorg.bend",
+         "    case FailImportDeferred{_}:\n      False{}\n",
+         "    case FailImportDeferred{_}:\n      True{}\n"),
+        ("misplaced-batch-quarantines-peer", "Failure.quarantines blames the peer for a batch that does not attach within the reorg cap", "sync_reorg.bend",
+         "    case FailBatchMisplaced{}:\n      False{}\n",
+         "    case FailBatchMisplaced{}:\n      True{}\n"),
         # S4: Strict > 30 reorg cap, side-chain length & restore threshold (3)
         ("reorg-cap-uses-ge-30", "Reorg.check rejects exact depth == 30 using >= 30 instead of Go chain_bridge.go:483 > 30", "sync_reorg.bend",
          "        Nat.is_gt(Nat.sub(frontier_h, target_h), 30n),",
@@ -644,10 +711,77 @@ MUTANTS = {
         ("reorg-keeps-shorter-failed-prefix", "Reorg.after_failure keeps failed replacement prefix at committed == removed_len using >= instead of >", "sync_reorg.bend",
          "  Reorg.after_failure.go(Nat.is_gt(committed, removed_len), target_h, removed_len, committed)",
          "  Reorg.after_failure.go(Nat.is_ge(committed, removed_len), target_h, removed_len, committed)"),
-        # S5: Peer request budget 8x DB-miss penalty (1)
+        # S5: Peer request budget: 8x DB miss, 4 s pacing, bounded debt (9)
         ("budget-miss-uses-1x-cost", "Budget.lookup_cost charges 1 instead of 8 on DB miss defeating random-hash DoS protection", "sync_reorg.bend",
          "def Budget.lookup_cost(+is_miss: Bool) -> Nat:\n  match is_miss:\n    case True{}:\n      8n\n    case False{}:\n      1n",
          "def Budget.lookup_cost(+is_miss: Bool) -> Nat:\n  match is_miss:\n    case True{}:\n      1n\n    case False{}:\n      1n"),
+        ("budget-refused-request-is-free", "Budget.charge leaves the balance as it was when the cost goes past the largest debt violating budget.go:136", "sync_reorg.bend",
+         "      Charge{False{}, Bucket{0n, max_debt, part}}",
+         "      Charge{False{}, Bucket{credit, debt, part}}"),
+        ("budget-oversized-request-is-free", "Budget.admit refuses a cost the bucket never covers without charging it violating budget.go:287", "sync_reorg.bend",
+         "    case None{}:\n      Budget.admit.never(Budget.charge(b, cost, max_debt))",
+         "    case None{}:\n      Refused{b}"),
+        ("budget-debt-has-no-limit", "Budget.charge lets a refused request run the balance below -max_debt violating budget.go:136", "sync_reorg.bend",
+         "      Charge{False{}, Bucket{0n, max_debt, part}}",
+         "      Charge{False{}, Bucket{credit, Nat.add(debt, cost), part}}"),
+        ("budget-waits-longer-than-4s", "Budget.longest_wait paces a request for up to 5 s instead of budget.go:30 DefaultMaxPaceWait = 4 s", "sync_reorg.bend",
+         "  Nat.mul(4n, second)",
+         "  Nat.mul(5n, second)"),
+        ("budget-refuses-before-debt-limit", "Budget.charge refuses a cost that leaves exactly -max_debt using < instead of <= violating budget.go:135", "sync_reorg.bend",
+         "      Budget.charge.go(Nat.is_le(Nat.add(debt, cost), Nat.add(credit, max_debt)), credit, debt, part, cost, max_debt)",
+         "      Budget.charge.go(Nat.is_lt(Nat.add(debt, cost), Nat.add(credit, max_debt)), credit, debt, part, cost, max_debt)"),
+        ("budget-paced-request-runs-into-debt", "Budget.admit charges a paced request without the tokens of its wait violating budget.go:322", "sync_reorg.bend",
+         "      Budget.admit.charged(wait, Budget.charge(Budget.elapse(b, Nat.add(wait, late), rate, burst, second), cost, max_debt))",
+         "      Budget.admit.charged(wait, Budget.charge(b, cost, max_debt))"),
+        ("budget-wait-rounds-down", "Budget.wait_needed rounds the wait down, so the request is charged before its last token is there violating budget.go:160", "sync_reorg.bend",
+         "      Some{Nat.div(Nat.add(Nat.mul(missing, second), below), 1n+below)}",
+         "      Some{Nat.div(Nat.mul(missing, second), 1n+below)}"),
+        ("budget-refill-loses-part-of-token", "Budget.elapse forgets the part of a token left over, so frequent requests are refilled less violating budget.go:112", "sync_reorg.bend",
+         "    case True{}:\n      0n\n    case False{}:\n      rest",
+         "    case True{}:\n      0n\n    case False{}:\n      0n"),
+        # S6: Relayed momentums and momentums ahead of the clock (14)
+        ("early-momentum-quarantines-peer", "Failure.quarantines blames the peer for a genuine momentum that is only ahead of this node's clock violating reorg.go markEarly", "sync_reorg.bend",
+         "    case FailImportDeferred{_}:\n      False{}\n    case FailMomentumEarly{}:\n      False{}\n",
+         "    case FailImportDeferred{_}:\n      False{}\n    case FailMomentumEarly{}:\n      True{}\n"),
+        ("early-momentum-poisons-rejected", "Failure.poisons remembers a genuine momentum that is only ahead of this node's clock, so it is refused once it is due", "sync_reorg.bend",
+         "    case FailMissingParent{hash_ok}:\n      hash_ok\n    case _:\n      False{}",
+         "    case FailMissingParent{hash_ok}:\n      hash_ok\n    case FailMomentumEarly{}:\n      True{}\n    case _:\n      False{}"),
+        ("forged-early-momentum-spares-peer", "Early.failure spares the peer that served a forged momentum because its timestamp is ahead of the clock violating reorg.go markEarly", "sync_reorg.bend",
+         "    case Forged{}:\n      FailClockDependent{}\n",
+         "    case Forged{}:\n      FailMomentumEarly{}\n"),
+        ("undecided-producer-quarantines-peer", "Early.failure blames the peer when this node can't tell who is elected violating reorg.go markEarly", "sync_reorg.bend",
+         "    case Undecided{}:\n      FailInternalOrStore{}\n",
+         "    case Undecided{}:\n      FailClockDependent{}\n"),
+        ("relay-quarantines-peer", "Guard.receive holds a relayed momentum against the peer that passed it on, though go-zenon does so before it checks the momentum", "sync_reorg.bend",
+         "      GuardState{Guard.apply_add(Failure.poisons(f), rej, mom_hash, now, ttl), quar}",
+         "      Guard.record(GuardState{rej, quar}, f, mom_hash, peer, now, ttl)"),
+        ("relayed-verdict-is-forgotten", "Guard.receive does not remember a relayed momentum its hash alone refuses, so every relay has it executed again", "sync_reorg.bend",
+         "      GuardState{Guard.apply_add(Failure.poisons(f), rej, mom_hash, now, ttl), quar}",
+         "      GuardState{rej, quar}"),
+        ("request-spares-peer", "Guard.receive spares the peer that served an invalid momentum when asked for it", "sync_reorg.bend",
+         "    case OnRequest{} GuardState{rej, quar}:\n      Guard.record(GuardState{rej, quar}, f, mom_hash, peer, now, ttl)\n",
+         "    case OnRequest{} GuardState{rej, quar}:\n      GuardState{Guard.apply_add(Failure.poisons(f), rej, mom_hash, now, ttl), quar}\n"),
+        ("relay-advertises-the-momentum-itself", "PeerHead.pass_on takes the relayed momentum for held violating peer.go SetRelayed, so one that nobody holds keeps a pillar from producing", "sync_reorg.bend",
+         "def PeerHead.pass_on.go(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat) -> PeerHead:\n  match higher:\n    case True{}:\n      PeerHead{PeerHead.max(held, parent), 1n+parent, False{}}\n    case False{}:\n      PeerHead{PeerHead.max(held, parent), relayed, unimported}\n",
+         "def PeerHead.pass_on.go(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat) -> PeerHead:\n  match higher:\n    case True{}:\n      PeerHead{PeerHead.max(held, 1n+parent), 1n+parent, False{}}\n    case False{}:\n      PeerHead{PeerHead.max(held, 1n+parent), relayed, unimported}\n"),
+        ("relay-lowers-the-head", "PeerHead.pass_on forgets a higher momentum the peer is known to hold", "sync_reorg.bend",
+         "def PeerHead.pass_on.go(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat) -> PeerHead:\n  match higher:\n    case True{}:\n      PeerHead{PeerHead.max(held, parent), 1n+parent, False{}}\n    case False{}:\n      PeerHead{PeerHead.max(held, parent), relayed, unimported}\n",
+         "def PeerHead.pass_on.go(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat) -> PeerHead:\n  match higher:\n    case True{}:\n      PeerHead{parent, 1n+parent, False{}}\n    case False{}:\n      PeerHead{parent, relayed, unimported}\n"),
+        ("left-out-momentum-is-never-sought", "PeerHead.goal ignores the momentum a peer relayed, so the node stays one behind when it got an altered copy", "sync_reorg.bend",
+         "      PeerHead.goal.go(Nat.is_lt(local, held), Bool.and(unimported, Nat.is_eq(relayed, 1n+held)), held, relayed)",
+         "      held"),
+        ("relayed-momentum-is-sought-at-once", "PeerHead.goal asks the peer for a relayed momentum the fetcher is still importing", "sync_reorg.bend",
+         "      PeerHead.goal.go(Nat.is_lt(local, held), Bool.and(unimported, Nat.is_eq(relayed, 1n+held)), held, relayed)",
+         "      PeerHead.goal.go(Nat.is_lt(local, held), Nat.is_eq(relayed, 1n+held), held, relayed)"),
+        ("left-out-momentum-is-sought-across-a-gap", "PeerHead.goal aims for a relayed momentum that does not follow on what the peer holds violating downloader.go syncTargetLocked", "sync_reorg.bend",
+         "      PeerHead.goal.go(Nat.is_lt(local, held), Bool.and(unimported, Nat.is_eq(relayed, 1n+held)), held, relayed)",
+         "      PeerHead.goal.go(Nat.is_lt(local, held), unimported, held, relayed)"),
+        ("new-relay-counts-as-left-out", "PeerHead.pass_on keeps the mark of an older momentum on a new one violating peer.go SetRelayed", "sync_reorg.bend",
+         "def PeerHead.pass_on.go(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat) -> PeerHead:\n  match higher:\n    case True{}:\n      PeerHead{PeerHead.max(held, parent), 1n+parent, False{}}\n    case False{}:\n      PeerHead{PeerHead.max(held, parent), relayed, unimported}\n",
+         "def PeerHead.pass_on.go(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat) -> PeerHead:\n  match higher:\n    case True{}:\n      PeerHead{PeerHead.max(held, parent), 1n+parent, unimported}\n    case False{}:\n      PeerHead{PeerHead.max(held, parent), relayed, unimported}\n"),
+        ("any-failure-leaves-out-the-last-relay", "PeerHead.leave_out marks the last relayed momentum when one at another height was not imported violating peer.go SetRelayedUnimported", "sync_reorg.bend",
+         "      PeerHead.leave_out.go(Nat.is_eq(relayed, height), held, relayed, unimported)",
+         "      PeerHead.leave_out.go(True{}, held, relayed, unimported)"),
     ],
     "selector_rpc": [
         # S1: ContentSelector cross-address ordering (1)
@@ -678,7 +812,7 @@ MUTANTS = {
          "        Nat.is_gt(Nat.add(Plasma.fold(out, 0n), bp), mpl),",
          "        False{},"),
         # S4: JSON-RPC batch caps (2)
-        ("rpc-response-cap-uses-ge", "Rpc.exec trips the 25 MB response budget at bytes >= max instead of handler.go:200 strict bytes > max", "selector_rpc.bend",
+        ("rpc-response-cap-uses-ge", "Rpc.exec trips the 25 MB response budget at bytes >= max instead of only above it (go-zenon-v1 batch.go: usedBytes+comma+len(respBytes) > d.maxRespBytes)", "selector_rpc.bend",
          "      Rpc.exec.step(Nat.is_gt(nb, max), it, t, Rpc.exec(t, nb, max))",
          "      Rpc.exec.step(Nat.is_ge(nb, max), it, t, Rpc.exec(t, nb, max))"),
         ("rpc-omits-batch-item-cap", "Rpc.serve executes a batch of more than maxBatchRequests (1000) elements instead of rejecting it whole with -32600", "selector_rpc.bend",
@@ -693,7 +827,9 @@ def check_catalog():
     and description: so names are unique within a rule, and both are plain."""
     for rule, mutants in MUTANTS.items():
         seen = set()
-        for name, what, *_ in mutants:
+        for name, what, _, old, new in mutants:
+            if type(old) is not type(new) or (isinstance(old, tuple) and len(old) != len(new)):
+                sys.exit("mutant %s/%r: every text it replaces needs one to put in its place" % (rule, name))
             if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name) or len(name) > 60:
                 sys.exit("mutant %s/%r: a name is lower-case words joined by '-', at most 60 characters" % (rule, name))
             if name in seen:
@@ -788,10 +924,13 @@ def main():
             path = os.path.join(copy, rule, fname)
             with open(path) as f:
                 text = f.read()
-            if text.count(old) != 1:
-                sys.exit("mutant %s/%s: its text occurs %d times in %s, want 1" % (rule, name, text.count(old), fname))
+            pairs = [(old, new)] if isinstance(old, str) else list(zip(old, new))
+            for old, new in pairs:
+                if text.count(old) != 1:
+                    sys.exit("mutant %s/%s: its text occurs %d times in %s, want 1" % (rule, name, text.count(old), fname))
+                text = text.replace(old, new)
             with open(path, "w") as f:
-                f.write(text.replace(old, new))
+                f.write(text)
             return 0
         sys.exit("no mutant named %s in rule %s" % (want, rule))
     sys.exit(__doc__)

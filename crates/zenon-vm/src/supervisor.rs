@@ -1,10 +1,11 @@
-//! VM Supervisor orchestrating verification, execution, signing, and defense-in-depth panic
-//! recovery (`vm/supervisor.go`, `docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+//! VM Supervisor orchestrating verification, execution, signing, and panic recovery
+//! (`vm/supervisor.go`, `docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
 //!
 //! 1:1 port of Go `vm/supervisor.go`, preserving:
-//! - All 7 retained `catch_unwind` boundaries converting unforeseen panics strictly to
-//!   [`ExecError::VmRunPanic`] (`is_vm_error(VmError::VmRunPanic) == true`, NEVER `Revert`, NEVER
-//!   `AutoReceiveHashMismatch`, `method_failed = false`).
+//! - `run_vm` around the run of the VM on an account-block (#3, #4 and #7, go-zenon-v1 `runSafe`),
+//!   which turns a panic strictly into [`ExecError::VmRunPanic`]
+//!   (`is_vm_error(VmError::VmRunPanic) == true`, NEVER `Revert`, NEVER `AutoReceiveHashMismatch`,
+//!   `method_failed = false`). A panic anywhere else in here ends the node.
 //! - PR #339 canonical-calldata rejection (`VerifierError::AbHashInvalid`) via [`CalldataCheck`]:
 //!   `apply_block_with_status` only re-runs `verify_tx` on `sign_func.is_none()` when pre-DP
 //!   normalization rewrote `block.data`.
@@ -13,15 +14,16 @@
 //!   `zenon-genesis`).
 
 use std::any::Any;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::fmt::Display;
 use std::sync::Arc;
 
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::store::Genesis;
-use zenon_chain::{AccountPool, Chain};
+use zenon_chain::{AccountPool, AccountStates, Chain, MomentumOverlay, PoolAccountStore};
 use zenon_common::errors::log_panic_payload;
 use zenon_common::logs::targets;
 use zenon_common::math::WireInt;
+use zenon_common::panics::recover;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::types::{is_embedded_address, Address, HashHeight, ZenonTokenStandard};
@@ -61,6 +63,9 @@ pub struct ContractExecution {
 /// to turn raw account blocks and momentums into verified transactions (`vm.Supervisor`).
 pub struct Supervisor {
     chain: Option<Arc<Chain>>,
+    /// What account-blocks are executed on: the account pool of `chain`, unless
+    /// [`Self::on_overlay`] says otherwise.
+    accounts: Option<Arc<dyn AccountStates>>,
     consensus: Option<Arc<dyn Consensus>>,
     verifier: Option<Arc<dyn Verifier>>,
     params: Arc<ProtocolParams>,
@@ -80,29 +85,37 @@ pub fn new_supervisor_with_params(
     consensus: Option<Arc<dyn Consensus>>,
     params: Arc<ProtocolParams>,
 ) -> Supervisor {
-    let verifier: Option<Arc<dyn Verifier>> = chain.as_ref().map(|c| {
+    let accounts = chain.clone().map(|chain| chain as Arc<dyn AccountStates>);
+    supervisor_on(chain, accounts, consensus, params)
+}
+
+fn supervisor_on(
+    chain: Option<Arc<Chain>>,
+    accounts: Option<Arc<dyn AccountStates>>,
+    consensus: Option<Arc<dyn Consensus>>,
+    params: Arc<ProtocolParams>,
+) -> Supervisor {
+    let verifier = chain.as_ref().zip(accounts.as_ref()).map(|(c, accounts)| {
         let params_for_plasma = Arc::clone(&params);
         let canonical_fn: CanonicalBasePlasmaFunc = Arc::new(move |chain_opt, block| {
             let Some(ch) = chain_opt else {
                 return Err(VerifierError::Other("chain missing".into()));
             };
-            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma)).map_err(
-                |err| match err {
-                    VmExecError::Verifier(v) => v,
-                    other => VerifierError::Other(other.to_string()),
-                },
-            )
+            canonical_base_plasma_with_params(ch, block, Arc::clone(&params_for_plasma))
+                .map_err(VmExecError::into_verifier_error)
         });
-        Arc::new(verifier::new_verifier_with_params(
+        let verifier = verifier::new_verifier_with_params(
             Arc::clone(c),
             consensus.clone(),
             canonical_fn,
             Arc::clone(&params),
-        )) as Arc<dyn Verifier>
+        );
+        Arc::new(verifier.on(Arc::clone(accounts))) as Arc<dyn Verifier>
     });
 
     Supervisor {
         chain,
+        accounts,
         consensus,
         verifier,
         params,
@@ -117,6 +130,19 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     } else {
         "non-string panic payload".to_owned()
     }
+}
+
+/// Runs the VM on an account-block. A panic of it is `ExecError::VmRunPanic`
+/// (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+///
+/// Only the VM belongs in here: go-zenon-v1 does not recover what comes before and after it.
+fn run_vm<R>(doing: impl Display, vm: impl FnOnce() -> VmResult<R>) -> VmResult<R> {
+    recover(vm).unwrap_or_else(|payload| {
+        log_panic_payload(&*payload);
+        let msg = panic_payload_message(&*payload);
+        zerror!(target: targets::SUPERVISOR, &format!("vm panic when {doing}: {msg}"));
+        Err(VmExecError::vm_panic(msg))
+    })
 }
 
 fn frontier_store_dyn(chain: &Chain) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
@@ -134,8 +160,25 @@ impl Supervisor {
         &self.params
     }
 
+    /// A supervisor for the momentum whose account-blocks are put on `overlay`. It knows nothing
+    /// of the account pool.
+    #[must_use]
+    pub fn on_overlay(&self, overlay: Arc<MomentumOverlay>) -> Self {
+        supervisor_on(
+            self.chain.clone(),
+            Some(overlay),
+            self.consensus.clone(),
+            Arc::clone(&self.params),
+        )
+    }
+
     fn chain_ref(&self) -> &Arc<Chain> {
         self.chain.as_ref().expect("supervisor has no chain")
+    }
+
+    fn accounts(&self) -> &dyn AccountStates {
+        let accounts = self.accounts.as_ref();
+        &**accounts.expect("supervisor has no chain")
     }
 
     fn verifier_ref(&self) -> &Arc<dyn Verifier> {
@@ -165,6 +208,25 @@ impl Supervisor {
         }
     }
 
+    /// The state a block of `address` after `previous` is executed on. The verifier has found it
+    /// before. Unless the insert lock is held, the block may have been confirmed or replaced
+    /// since, and then `previous` is as missing as if the verifier had not found it.
+    fn account_store_for(
+        &self,
+        address: Address,
+        previous: HashHeight,
+    ) -> VmResult<PoolAccountStore> {
+        let frontier = self
+            .chain_ref()
+            .get_frontier_momentum_store()
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
+        let store = self
+            .accounts()
+            .get_account_store_at(&frontier, address, previous)
+            .map_err(VmExecError::internal)?;
+        Ok(store.ok_or(VerifierError::AbPreviousMissing)?)
+    }
+
     fn with_user_block_context_for<R, F>(
         &self,
         address: Address,
@@ -176,15 +238,11 @@ impl Supervisor {
         F: FnOnce(UserVmCtx<'_>) -> VmResult<R>,
     {
         let chain = self.chain_ref();
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::vm_panic(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let account_store = self.account_store_for(address, previous)?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find cacheStore for {momentum_acknowledged:?}"
                 ))
             })?;
@@ -223,26 +281,22 @@ impl Supervisor {
         let momentum_store = chain
             .get_momentum_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find momentumStore for {momentum_acknowledged:?}"
                 ))
             })?;
-        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
-            VmExecError::vm_panic(format!(
-                "can't find accountStore for {address} {previous:?}"
-            ))
-        })?;
+        let account_store = self.account_store_for(address, previous)?;
         let cache_store = chain
             .get_cache_store(momentum_acknowledged)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!(
+                VmExecError::internal(format!(
                     "can't find cacheStore for {momentum_acknowledged:?}"
                 ))
             })?;
         let consensus = self
             .consensus
             .as_ref()
-            .ok_or_else(|| VmExecError::vm_panic("supervisor has no consensus"))?;
+            .ok_or_else(|| VmExecError::internal("supervisor has no consensus"))?;
         let consensus_store: Arc<dyn ConsensusMomentumStore> = Arc::new(momentum_store.clone());
         let pillar_reader = consensus.fixed_pillar_reader_for_store(Some(consensus_store));
 
@@ -274,7 +328,7 @@ impl Supervisor {
             .chain_ref()
             .get_momentum_store(previous)
             .ok_or_else(|| {
-                VmExecError::vm_panic(format!("can't find momentumStore for {previous:?}"))
+                VmExecError::internal(format!("can't find momentumStore for {previous:?}"))
             })?;
         let genesis = store.genesis().cloned();
         let base_snap = KvStateSnapshot::new(store.into_inner());
@@ -335,8 +389,9 @@ impl Supervisor {
                 "can't apply BlockTypeContractSend".into(),
             ));
         }
-        let contract_receive_rules =
-            momentum_height >= self.params.community_spork_address_renewal_start_height;
+        let contract_receive_rules = self
+            .params
+            .are_contract_receive_rules_enforced(momentum_height);
         let v = Arc::clone(self.verifier_ref());
         let v_tx = Arc::clone(&v);
         self.apply_block_with_status(
@@ -356,38 +411,24 @@ impl Supervisor {
 
     /// Runs momentum-context account-block and transaction verification without opening a
     /// historical momentum store or executing the VM (`Supervisor.VerifyBlockInMomentum`).
-    ///
-    /// Retained `catch_unwind` boundary #1 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn verify_block_in_momentum(
         &self,
         block: &AccountBlock,
         momentum_height: u64,
     ) -> VmResult<()> {
-        let header = block.header();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
-                return Err(VmExecError::Other(
-                    "can't apply BlockTypeContractSend".into(),
-                ));
-            }
-            let verifier = self.verifier_ref();
-            verifier.account_block_in_momentum(block)?;
-            let tx = AccountBlockTransaction {
-                block: block.clone(),
-                changes: None,
-            };
-            verifier.account_block_transaction_in_momentum(&tx, momentum_height)?;
-            Ok(())
-        }));
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when verifying block {header:?}: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
+        if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
+            return Err(VmExecError::Other(
+                "can't apply BlockTypeContractSend".into(),
+            ));
         }
+        let verifier = self.verifier_ref();
+        verifier.account_block_in_momentum(block)?;
+        let tx = AccountBlockTransaction {
+            block: block.clone(),
+            changes: None,
+        };
+        verifier.account_block_transaction_in_momentum(&tx, momentum_height)?;
+        Ok(())
     }
 
     /// Verifies and executes an externally supplied account block (`Supervisor.ApplyBlock`).
@@ -402,7 +443,14 @@ impl Supervisor {
 
     /// Verifies and executes a momentum received from the network (`Supervisor.ApplyMomentum`).
     pub fn apply_momentum(&self, detailed: &DetailedMomentum) -> VmResult<MomentumTransaction> {
-        self.apply_momentum_inner(detailed, None)
+        self.verify_momentum(detailed)?;
+        self.apply_verified_momentum(detailed, None)
+    }
+
+    /// Runs the momentum checks that come before any account block is executed
+    /// (go-zenon-v1 `VerifyMomentum`).
+    pub fn verify_momentum(&self, detailed: &DetailedMomentum) -> VmResult<()> {
+        Ok(self.verifier_ref().momentum(detailed)?)
     }
 
     /// Variant of [`Self::apply_momentum`] consulting Stage-2 [`PreverifiedMomentum`] static
@@ -411,137 +459,95 @@ impl Supervisor {
         &self,
         preverified: &PreverifiedMomentum,
     ) -> VmResult<MomentumTransaction> {
-        self.apply_momentum_inner(&preverified.detailed, Some(preverified))
+        self.verify_momentum(&preverified.detailed)?;
+        self.apply_verified_momentum(&preverified.detailed, Some(preverified))
     }
 
-    /// Retained `catch_unwind` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
-    fn apply_momentum_inner(
+    /// Executes a momentum that passed [`Self::verify_momentum`]. Its account blocks must be on
+    /// the overlay (or in the pool) already, and `detailed` must hold them as executed.
+    pub fn apply_verified_momentum(
         &self,
         detailed: &DetailedMomentum,
         preverified: Option<&PreverifiedMomentum>,
     ) -> VmResult<MomentumTransaction> {
-        let id = detailed.momentum.identifier();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.verifier_ref().momentum(detailed)?;
-            self.with_momentum_context(&detailed.momentum, |context| {
-                let mut vm = MomentumVm::new(context);
-                vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
-                let mut m_copy = detailed.momentum.clone();
-                self.pack_momentum(context, &mut m_copy, None, false, preverified)
-            })
-        }));
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when applying momentum {id:?}: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
+        if detailed.momentum.version >= 2 {
+            verifier::executed_content_bound(&detailed.account_blocks)?;
         }
+        self.with_momentum_context(&detailed.momentum, |context| {
+            let mut vm = MomentumVm::new(context);
+            vm.apply_momentum(self.accounts(), &detailed.momentum)?;
+            let mut m_copy = detailed.momentum.clone();
+            let transaction = self.pack_momentum(context, &mut m_copy, None, false, preverified)?;
+            Ok(transaction.with_account_blocks(detailed.account_blocks.clone()))
+        })
     }
 
     /// Completes a partially filled account-block template, executes it, sets `ChangesHash`, and
     /// signs it via `sign_func` (`Supervisor.GenerateFromTemplate`).
-    ///
-    /// Retained `catch_unwind` boundary #3 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_from_template(
         &self,
         template: &mut AccountBlock,
         sign_func: Option<&SignFunc>,
     ) -> VmResult<AccountBlockTransaction> {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.set_all(template)?;
-            let addr = template.address;
-            let prev = template.previous();
-            let ma = template.momentum_acknowledged;
-            self.with_block_context_for(addr, prev, ma, |context| {
-                self.set_block_plasma(context, template)
-            })?;
-            self.apply_block_internal(template, sign_func)
-        }));
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating from template: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
-        }
+        self.set_all(template)?;
+        let addr = template.address;
+        let prev = template.previous();
+        let ma = template.momentum_acknowledged;
+        self.with_block_context_for(addr, prev, ma, |context| {
+            self.set_block_plasma(context, template)
+        })?;
+        self.apply_block_internal(template, sign_func)
     }
 
     /// Auto-generates the `ContractReceive` transaction for a confirmed send addressed to an
     /// embedded contract (`Supervisor.GenerateAutoReceive`).
     ///
-    /// Retained `catch_unwind` boundary #4 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2): NEVER returns
-    /// `AutoReceiveHashMismatch` on panic.
+    /// A panic of the VM is never `AutoReceiveHashMismatch`.
     pub fn generate_auto_receive(&self, send_block: &AccountBlock) -> VmResult<ContractExecution> {
-        let send_header = send_block.header();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let mut template = AccountBlock {
-                block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
-                address: send_block.to_address,
-                from_block_hash: send_block.hash,
-                ..Default::default()
-            };
-            self.set_all(&mut template)?;
-            self.verifier_ref().account_block(&template)?;
-            let addr = template.address;
-            let prev = template.previous();
-            let ma = template.momentum_acknowledged;
-            self.with_block_context_for(addr, prev, ma, |context| {
-                self.set_block_plasma(context, &mut template)?;
-                let frontier_store = frontier_store_dyn(self.chain_ref());
-                let (mut block, method_err) = Vm::new(context, frontier_store)
-                    .generate_embedded_receive(template.from_block_hash)?;
-                self.verifier_ref().account_block(&block)?;
-                let transaction = self.pack_block(context, &mut block, None)?;
-                Ok(ContractExecution {
-                    transaction,
-                    returned_error: method_err,
-                })
+        let mut template = AccountBlock {
+            block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+            address: send_block.to_address,
+            from_block_hash: send_block.hash,
+            ..Default::default()
+        };
+        self.set_all(&mut template)?;
+        self.verifier_ref().account_block(&template)?;
+        let addr = template.address;
+        let prev = template.previous();
+        let ma = template.momentum_acknowledged;
+        self.with_block_context_for(addr, prev, ma, |context| {
+            self.set_block_plasma(context, &mut template)?;
+            let frontier_store = frontier_store_dyn(self.chain_ref());
+            let doing = format_args!("generating autoreceive block {:?}", send_block.header());
+            let (mut block, method_err) = run_vm(doing, || {
+                Vm::new(context, frontier_store).generate_embedded_receive(template.from_block_hash)
+            })?;
+            self.verifier_ref().account_block(&block)?;
+            let transaction = self.pack_block(context, &mut block, None)?;
+            Ok(ContractExecution {
+                transaction,
+                returned_error: method_err,
             })
-        }));
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating autoreceive block {send_header:?}: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
-        }
+        })
     }
 
     /// Executes a pillar momentum template, computes `ChangesHash` and `Hash`, signs via
     /// `sign_func`, and verifies the resulting transaction (`Supervisor.GenerateMomentum`).
-    ///
-    /// Retained `catch_unwind` boundary #5 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_momentum(
         &self,
         detailed: &mut DetailedMomentum,
         sign_func: Option<&SignFunc>,
     ) -> VmResult<MomentumTransaction> {
-        let id = detailed.momentum.identifier();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.verifier_ref().momentum(detailed)?;
-            let prev = detailed.momentum.previous();
-            self.with_momentum_context_for(prev, |context| {
-                let mut vm = MomentumVm::new(context);
-                vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
-                self.pack_momentum(context, &mut detailed.momentum, sign_func, false, None)
-            })
-        }));
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating momentum {id:?}: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
+        self.verifier_ref().momentum(detailed)?;
+        if detailed.momentum.version >= 2 {
+            verifier::executed_content_bound(&detailed.account_blocks)?;
         }
+        let prev = detailed.momentum.previous();
+        self.with_momentum_context_for(prev, |context| {
+            let mut vm = MomentumVm::new(context);
+            vm.apply_momentum(self.accounts(), &detailed.momentum)?;
+            self.pack_momentum(context, &mut detailed.momentum, sign_func, false, None)
+        })
     }
 
     /// Builds the height-1 genesis momentum from `template` and `pool` without invoking the
@@ -556,8 +562,6 @@ impl Supervisor {
 
     /// Variant of [`Self::generate_genesis_momentum`] resolving each genesis account block's state
     /// patch via `patch_lookup`.
-    ///
-    /// Retained `catch_unwind` boundary #6 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_genesis_momentum_with_patches<F>(
         &self,
         template: &mut NomMomentum,
@@ -566,23 +570,11 @@ impl Supervisor {
     where
         F: FnMut(Address, HashHeight) -> Option<Patch>,
     {
-        let id = template.identifier();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let mut context =
-                vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));
-            let mut vm = MomentumVm::new(&mut context);
-            vm.apply_momentum_with_patches(patch_lookup, template)?;
-            self.pack_momentum(&mut context, template, None, true, None)
-        }));
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating genesis momentum {id:?}: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
-        }
+        let mut context =
+            vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));
+        let mut vm = MomentumVm::new(&mut context);
+        vm.apply_momentum_with_patches(patch_lookup, template)?;
+        self.pack_momentum(&mut context, template, None, true, None)
     }
 
     fn apply_block_internal(
@@ -601,9 +593,8 @@ impl Supervisor {
         Ok(tx)
     }
 
-    /// Retained `catch_unwind` boundary #7 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2):
-    /// on panic, returns `Err(VmExecError::Exec(ExecError::VmRunPanic(_)))` (`method_failed = false`,
-    /// NEVER `Revert`).
+    /// Checks `block` and executes it. The flag tells whether a contract method returned an error,
+    /// which a panic of the VM never does.
     fn apply_block_with_status<FB, FT>(
         &self,
         block: &mut AccountBlock,
@@ -615,61 +606,51 @@ impl Supervisor {
         FB: Fn(&AccountBlock) -> Result<(), VerifierError>,
         FT: Fn(&AccountBlockTransaction, bool) -> Result<(), VerifierError>,
     {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            verify_block(block)?;
+        verify_block(block)?;
 
-            // PR #339: For externally supplied blocks (`sign_func.is_none()`), run transaction
-            // verification upfront before VM execution. If `validate_send_block` returns
-            // `CalldataCheck::Normalized`, `Vm::apply_send` updates `block.data` and sets
-            // `calldata_normalized = true`, triggering a second `verify_tx` in `pack_block_with`
-            // (with `allow_preverified = false` so stale pre-verified bits cannot mask the
-            // hash change) which rejects with `VerifierError::AbHashInvalid` (with zero extra
-            // `compute_hash` on the canonical hot path!).
-            let mut run_pack_verify = true;
-            if sign_func.is_none() {
-                let probe = AccountBlockTransaction {
-                    block: block.clone(),
-                    changes: None,
-                };
-                verify_tx(&probe, true)?;
-                run_pack_verify = false;
-            }
-
-            let addr = block.address;
-            let prev = block.previous();
-            let ma = block.momentum_acknowledged;
-            self.with_block_context_for(addr, prev, ma, |context| {
-                let frontier_store = frontier_store_dyn(self.chain_ref());
-                let outcome =
-                    Vm::new(context, frontier_store).apply_block_outcome_with_calldata(block)?;
-
-                if sign_func.is_none() && outcome.calldata_normalized {
-                    run_pack_verify = true;
-                }
-
-                let pack_verify = |tx: &AccountBlockTransaction| verify_tx(tx, false);
-                let tx = self.pack_block_with(
-                    context,
-                    block,
-                    sign_func,
-                    if run_pack_verify {
-                        Some(&pack_verify)
-                    } else {
-                        None
-                    },
-                )?;
-                Ok((tx, outcome.method_failed))
-            })
-        }));
-        match result {
-            Ok(res) => res,
-            Err(payload) => {
-                log_panic_payload(&*payload);
-                let msg = panic_payload_message(&*payload);
-                zerror!(target: targets::SUPERVISOR, &format!("vm panic when applying block: {msg}"));
-                Err(VmExecError::vm_panic(msg))
-            }
+        // PR #339: For externally supplied blocks (`sign_func.is_none()`), run transaction
+        // verification upfront before VM execution. If `validate_send_block` returns
+        // `CalldataCheck::Normalized`, `Vm::apply_send` updates `block.data` and sets
+        // `calldata_normalized = true`, triggering a second `verify_tx` in `pack_block_with`
+        // (with `allow_preverified = false` so stale pre-verified bits cannot mask the
+        // hash change) which rejects with `VerifierError::AbHashInvalid` (with zero extra
+        // `compute_hash` on the canonical hot path!).
+        let mut run_pack_verify = true;
+        if sign_func.is_none() {
+            let probe = AccountBlockTransaction {
+                block: block.clone(),
+                changes: None,
+            };
+            verify_tx(&probe, true)?;
+            run_pack_verify = false;
         }
+
+        let addr = block.address;
+        let prev = verifier::link_previous(block)?;
+        let ma = block.momentum_acknowledged;
+        self.with_block_context_for(addr, prev, ma, |context| {
+            let frontier_store = frontier_store_dyn(self.chain_ref());
+            let outcome = run_vm("applying block", || {
+                Vm::new(context, frontier_store).apply_block_outcome_with_calldata(block)
+            })?;
+
+            if sign_func.is_none() && outcome.calldata_normalized {
+                run_pack_verify = true;
+            }
+
+            let pack_verify = |tx: &AccountBlockTransaction| verify_tx(tx, false);
+            let tx = self.pack_block_with(
+                context,
+                block,
+                sign_func,
+                if run_pack_verify {
+                    Some(&pack_verify)
+                } else {
+                    None
+                },
+            )?;
+            Ok((tx, outcome.method_failed))
+        })
     }
 
     fn set_all(&self, template: &mut AccountBlock) -> VmResult<()> {
@@ -787,10 +768,11 @@ impl Supervisor {
         let store = self
             .chain_ref()
             .get_frontier_momentum_store()
-            .ok_or_else(|| VmExecError::Other("frontier momentum store missing".into()))?;
-        let frontier_momentum = store
-            .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
+        let frontier = store.identifier()?;
+        if frontier.height == 0 {
+            return Err(VmExecError::internal("frontier momentum missing"));
+        }
 
         if block.momentum_acknowledged.is_zero() {
             if is_embedded_address(block.address) {
@@ -808,7 +790,7 @@ impl Supervisor {
                     ));
                 };
                 if let Some(recovery) = embedded_refund_recovery_height_with_spork(
-                    frontier_momentum.height,
+                    frontier.height,
                     canonical_cache_stores(Arc::clone(self.chain_ref()), store.clone()),
                     &send_block,
                     confirmation,
@@ -821,7 +803,7 @@ impl Supervisor {
                 })?;
                 block.momentum_acknowledged = momentum.identifier();
             } else {
-                block.momentum_acknowledged = frontier_momentum.identifier();
+                block.momentum_acknowledged = frontier;
             }
         }
         Ok(())
@@ -830,8 +812,10 @@ impl Supervisor {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
 
     use zenon_abi::constants::{
         VmError, AB_BYTE_DATA_PLASMA, ACCOUNT_BLOCK_BASE_PLASMA, DECIMALS, EMBEDDED_SIMPLE_PLASMA,
@@ -839,7 +823,7 @@ mod tests {
         MAX_PLASMA_FOR_ACCOUNT_BLOCK, POW_DIFFICULTY_PER_PLASMA, STAKE_MIN_AMOUNT,
         STAKE_TIME_MIN_SEC,
     };
-    use zenon_abi::definition::{FusedAmount, Spork};
+    use zenon_abi::definition::{FusedAmount, Spork, ABI_STAKE, UPDATE_METHOD_NAME};
     use zenon_abi::GoString;
     use zenon_chain::account::AccountStore;
     use zenon_chain::momentum::MomentumStore;
@@ -849,14 +833,18 @@ mod tests {
     use zenon_common::fs_lock::ScratchDir;
     use zenon_common::math::{WireInt, I512, U256};
     use zenon_common::rand::WyRand;
+    use zenon_common::ticker::Ticker;
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{
-        Address, Hash, HashHeight, ZenonTokenStandard, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT,
-        HTLC_CONTRACT, LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT,
-        QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT,
-        TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+        Address, Hash, HashHeight, PillarDelegationDetail, ZenonTokenStandard,
+        ACCELERATOR_CONTRACT, BRIDGE_CONTRACT, HTLC_CONTRACT, LIQUIDITY_CONTRACT, PILLAR_CONTRACT,
+        PLASMA_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT,
+        STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
     };
-    use zenon_consensus::{Consensus, ConsensusImpl};
+    use zenon_consensus::{
+        Consensus, ConsensusError, ConsensusImpl, ConsensusVerifier, EpochStats, PillarReader,
+        ProducerEvent,
+    };
     use zenon_nom::{
         AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum as NomMomentum,
         MomentumContent, MomentumTransaction, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE,
@@ -1071,9 +1059,63 @@ mod tests {
         (chain, m2)
     }
 
-    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`.
+    /// Executes `send` and confirms it in the momentum after `frontier`.
+    fn confirm(
+        s: &Supervisor,
+        chain: &Arc<Chain>,
+        frontier: &NomMomentum,
+        send: &mut AccountBlock,
+    ) -> HashHeight {
+        let send_tx = s.apply_block(send).expect("valid send");
+        {
+            let guard = chain.acquire_insert("stage-send");
+            chain
+                .add_account_block_transaction(&guard, send_tx)
+                .unwrap();
+        }
+
+        let timestamp_unix = frontier.timestamp_unix + 10;
+        let mut momentum = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            height: frontier.height + 1,
+            previous_hash: frontier.hash,
+            timestamp_unix,
+            timestamp: Some(unix_secs_to_system_time(timestamp_unix as i64)),
+            content: MomentumContent(vec![send.header()]),
+            ..Default::default()
+        };
+        let changes = s
+            .with_momentum_context(&momentum, |ctx| {
+                MomentumVm::new(ctx).apply_momentum(&**chain, &momentum)?;
+                Ok((ctx.changes_hash(), ctx.changes()))
+            })
+            .expect("apply the momentum that confirms the send");
+        momentum.changes_hash = changes.0;
+        momentum.hash = momentum.compute_hash();
+        let identifier = momentum.identifier();
+        let guard = chain.acquire_insert("confirm-send");
+        chain
+            .add_momentum_transaction(&guard, MomentumTransaction::new(momentum, changes.1))
+            .unwrap();
+        identifier
+    }
+
+    /// A fault of this node, which is neither a verdict on the block nor a failure of the VM.
+    fn assert_local_fault(err: &VmExecError) {
+        assert!(!err.is_vm_run_panic(), "blamed on the VM: {err:?}");
+        assert!(!err.is_revert(), "blamed on the block: {err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("internal error while verifying - "),
+            "got {err}"
+        );
+    }
+
+    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`, with
+    /// what go-zenon-v1 `Supervisor.ApplyBlock` says about a previous block that is not there.
     #[test]
-    fn generate_from_template_nil_account_store_recovers() {
+    fn generate_from_template_nil_account_store_is_previous_missing() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, frontier) = build_funded_chain(
@@ -1085,7 +1127,7 @@ mod tests {
             Arc::clone(&params),
         );
         let s = new_supervisor_with_params(Some(chain), None, params);
-        // `previous_hash` at height 2 does not exist -> `get_account_store` returns `None`.
+        // There is no block `previous_hash` at height 2.
         let mut template = AccountBlock {
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
@@ -1100,13 +1142,16 @@ mod tests {
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert!(err.is_vm_run_panic());
-        assert!(err.is_vm_error(VmError::VmRunPanic));
+        assert!(
+            matches!(err, VmExecError::Verifier(VerifierError::AbPreviousMissing)),
+            "got {err:?}"
+        );
     }
 
-    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`.
+    /// Port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`. The
+    /// error is internal, as in go-zenon-v1.
     #[test]
-    fn generate_from_template_nil_cache_store_recovers() {
+    fn generate_from_template_nil_cache_store_is_an_internal_error() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, _) = build_funded_chain(
@@ -1124,14 +1169,104 @@ mod tests {
             address: user_addr,
             to_address: PILLAR_CONTRACT,
             momentum_acknowledged: HashHeight::new(Hash::new(b"missing-ma"), 999),
-            previous_hash: Hash::ZERO,
-            height: 1,
             ..Default::default()
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert!(err.is_vm_run_panic());
-        assert!(err.is_vm_error(VmError::VmRunPanic));
+        assert_local_fault(&err);
+    }
+
+    /// A snapshot this node can't open is its own fault in every VM context (go-zenon-v1
+    /// `ErrHistoricalMomentumStoreUnavailable`). That an account has no block `previous` says
+    /// something about the block instead (`ErrABPreviousMissing`, `Supervisor.ApplyBlock`).
+    #[test]
+    fn missing_snapshots_are_internal_errors() {
+        let user = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let frontier = frontier.identifier();
+        let account = chain.get_frontier_account_store(user).identifier().unwrap();
+        let s = new_supervisor_with_params(Some(chain), None, params);
+        let unknown = HashHeight::new(Hash::new(b"unknown"), 7);
+
+        let err = s
+            .with_user_block_context_for(user, account, unknown, |_| Ok(()))
+            .unwrap_err();
+        assert_local_fault(&err);
+        for err in [
+            s.with_user_block_context_for(user, unknown, frontier, |_| Ok(())),
+            s.with_embedded_block_context_for(PILLAR_CONTRACT, unknown, frontier, |_| Ok(())),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Err(VmExecError::Verifier(VerifierError::AbPreviousMissing))
+                ),
+                "got {err:?}"
+            );
+        }
+        // The last one fails because this supervisor has no consensus.
+        for (previous, acknowledged) in [(HashHeight::ZERO, unknown), (HashHeight::ZERO, frontier)]
+        {
+            let err =
+                s.with_embedded_block_context_for(PILLAR_CONTRACT, previous, acknowledged, |_| {
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_local_fault(&err);
+        }
+        let err = s
+            .with_momentum_context_for(unknown, |_| Ok(()))
+            .unwrap_err();
+        assert_local_fault(&err);
+    }
+
+    /// A stopped chain has no snapshots left. It must not make a block or a momentum look
+    /// invalid.
+    #[test]
+    fn a_stopped_chain_is_an_internal_error() {
+        let user = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let previous = chain.get_frontier_account_store(user).identifier().unwrap();
+        let s = new_supervisor_with_params(Some(Arc::clone(&chain)), None, params);
+        chain.stop().unwrap();
+
+        let mut block = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user,
+            to_address: user,
+            momentum_acknowledged: frontier.identifier(),
+            previous_hash: previous.hash,
+            height: previous.height + 1,
+            ..Default::default()
+        };
+        assert_local_fault(&s.apply_block(&mut block).unwrap_err());
+        assert_local_fault(&s.account_store_for(user, previous).err().unwrap());
+
+        let detailed = DetailedMomentum {
+            momentum: NomMomentum {
+                previous_hash: frontier.hash,
+                height: frontier.height + 1,
+                ..Default::default()
+            },
+            account_blocks: Vec::new(),
+        };
+        assert_local_fault(&s.verify_momentum(&detailed).unwrap_err());
     }
 
     /// 1:1 port of Go `vm/supervisor_test.go::TestNewEmbeddedBlockContext_ReusesMomentumStoreForPillarReader`.
@@ -1148,7 +1283,7 @@ mod tests {
             Arc::clone(&params),
         );
         let cs: Arc<dyn Consensus> =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let s = new_supervisor_with_params(Some(chain), Some(cs), params);
 
         let block = AccountBlock {
@@ -1179,7 +1314,7 @@ mod tests {
         assert!(s.verify_block_in_momentum(&block, 1).is_err());
     }
 
-    // === C2 Mandatory Defense-in-Depth Panic Catch Tests (All 7 Supervisor Boundaries) ===
+    // === Panics at the supervisor boundaries (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2) ===
 
     struct PanickingVerifier;
 
@@ -1216,8 +1351,283 @@ mod tests {
 
     impl Verifier for PanickingVerifier {}
 
+    /// Panics in the middle of the VM, when a contract asks for the epoch.
+    struct PanickingEpochs;
+
+    impl PillarReader for PanickingEpochs {
+        fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError> {
+            Ok(HashMap::new())
+        }
+        fn epoch_ticker(&self) -> Arc<dyn Ticker> {
+            panic!("injected epoch panic")
+        }
+        fn epoch_stats(&self, _: u64) -> Result<Option<EpochStats>, ConsensusError> {
+            Ok(None)
+        }
+        fn get_pillar_delegations_by_epoch(
+            &self,
+            _: u64,
+        ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
+            Ok(HashMap::new())
+        }
+    }
+
+    impl ConsensusVerifier for PanickingEpochs {
+        fn verify_momentum_producer(&self, _: &NomMomentum) -> Result<bool, ConsensusError> {
+            Ok(true)
+        }
+        fn verify_momentum_producer_at(
+            &self,
+            _: HashHeight,
+            _: &NomMomentum,
+        ) -> Result<bool, ConsensusError> {
+            Ok(true)
+        }
+    }
+
+    impl Consensus for PanickingEpochs {
+        fn init(&self) -> Result<(), ConsensusError> {
+            Ok(())
+        }
+        fn start(&self) -> Result<(), ConsensusError> {
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), ConsensusError> {
+            Ok(())
+        }
+        fn get_momentum_producer(&self, _: SystemTime) -> Result<Address, ConsensusError> {
+            Ok(Address::ZERO)
+        }
+        fn slot_at(&self, _: SystemTime) -> Result<Option<ProducerEvent>, ConsensusError> {
+            Ok(None)
+        }
+        fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
+            Arc::new(Self)
+        }
+        fn fixed_pillar_reader(&self, _: HashHeight) -> Arc<dyn PillarReader> {
+            Arc::new(Self)
+        }
+        fn fixed_pillar_reader_for_store(
+            &self,
+            _: Option<Arc<dyn ConsensusMomentumStore>>,
+        ) -> Arc<dyn PillarReader> {
+            Arc::new(Self)
+        }
+    }
+
+    /// Where a panic is met, and the panic if it ends the node. Only one of the VM does not.
+    const BOUNDARIES: [(&str, Option<&str>); 13] = [
+        (
+            "#1 verify_block_in_momentum",
+            Some("injected verifier in-momentum panic"),
+        ),
+        (
+            "#2 verify_momentum",
+            Some("injected momentum verifier panic"),
+        ),
+        (
+            "#2 apply_verified_momentum",
+            Some("injected momentum tx verifier panic"),
+        ),
+        (
+            "#3 generate_from_template, set-up",
+            Some("supervisor has no chain"),
+        ),
+        (
+            "#3 generate_from_template, check",
+            Some("injected verifier panic"),
+        ),
+        ("#3 generate_from_template, VM", None),
+        (
+            "#4 generate_auto_receive, check",
+            Some("injected verifier panic"),
+        ),
+        ("#4 generate_auto_receive, VM", None),
+        (
+            "#5 generate_momentum",
+            Some("injected momentum verifier panic"),
+        ),
+        (
+            "#6 generate_genesis_momentum_with_patches",
+            Some("injected genesis patch lookup panic"),
+        ),
+        ("#7 apply_block, check", Some("injected verifier panic")),
+        (
+            "#7 apply_block_in_momentum, check",
+            Some("injected verifier in-momentum panic"),
+        ),
+        ("#7 apply_block_in_momentum, VM", None),
+    ];
+
+    /// Meets a panic at one of the [`BOUNDARIES`].
+    fn panic_at(boundary: &str) -> VmResult<()> {
+        let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams {
+            update_min_num_momentums: 1,
+            ..Default::default()
+        });
+        let (chain, genesis) = build_funded_chain(
+            user_addr,
+            U256::from_u64(1_000),
+            U256::ZERO,
+            I512::from_u64(5_000 * DECIMALS as u64),
+            &[],
+            Arc::clone(&params),
+        );
+        let previous = chain
+            .get_frontier_account_store(user_addr)
+            .identifier()
+            .unwrap();
+        let mut s = new_supervisor_with_params(
+            Some(Arc::clone(&chain)),
+            Some(Arc::new(PanickingEpochs)),
+            params,
+        );
+        s.verifier = Some(Arc::new(CountingTxVerifier::new()));
+
+        // The stake contract asks for the epoch when it receives this.
+        let mut send = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user_addr,
+            to_address: STAKE_CONTRACT,
+            momentum_acknowledged: genesis.identifier(),
+            previous_hash: previous.hash,
+            height: 2,
+            data: ABI_STAKE.pack_method_panic(UPDATE_METHOD_NAME, &[]),
+            fused_plasma: MAX_PLASMA_FOR_ACCOUNT_BLOCK.min(MAX_FUSION_PLASMA_FOR_ACCOUNT),
+            ..Default::default()
+        };
+        send.hash = send.compute_hash();
+        let frontier = confirm(&s, &chain, &genesis, &mut send);
+        let mut receive = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+            address: STAKE_CONTRACT,
+            from_block_hash: send.hash,
+            momentum_acknowledged: frontier,
+            height: 1,
+            ..Default::default()
+        };
+        if !boundary.ends_with(", VM") {
+            s.verifier = Some(Arc::new(PanickingVerifier));
+        }
+
+        let mut momentum = DetailedMomentum {
+            momentum: NomMomentum {
+                version: 1,
+                height: frontier.height + 1,
+                previous_hash: frontier.hash,
+                ..Default::default()
+            },
+            account_blocks: Vec::new(),
+        };
+        match boundary {
+            "#1 verify_block_in_momentum" => s.verify_block_in_momentum(&receive, 2),
+            "#2 verify_momentum" => s.verify_momentum(&momentum),
+            "#2 apply_verified_momentum" => s.apply_verified_momentum(&momentum, None).map(drop),
+            "#3 generate_from_template, set-up" => new_supervisor(None, None)
+                .generate_from_template(&mut receive, None)
+                .map(drop),
+            "#3 generate_from_template, check" | "#3 generate_from_template, VM" => {
+                s.generate_from_template(&mut receive, None).map(drop)
+            }
+            "#4 generate_auto_receive, check" | "#4 generate_auto_receive, VM" => {
+                s.generate_auto_receive(&send).map(drop)
+            }
+            "#5 generate_momentum" => s.generate_momentum(&mut momentum, None).map(drop),
+            "#6 generate_genesis_momentum_with_patches" => {
+                let mut genesis = NomMomentum {
+                    height: 1,
+                    content: MomentumContent(vec![send.header()]),
+                    ..Default::default()
+                };
+                s.generate_genesis_momentum_with_patches(&mut genesis, |_, _| {
+                    panic!("injected genesis patch lookup panic")
+                })
+                .map(drop)
+            }
+            "#7 apply_block, check" => s.apply_block(&mut receive).map(drop),
+            "#7 apply_block_in_momentum, check" | "#7 apply_block_in_momentum, VM" => {
+                s.apply_block_in_momentum(&mut receive, 3).map(drop)
+            }
+            _ => unreachable!("{boundary}"),
+        }
+    }
+
+    /// The panic of the VM is always `VmRunPanic`, never a refund or a bad hash.
+    #[track_caller]
+    fn assert_vm_run_panic(result: VmResult<()>, boundary: &str) {
+        let err = result.expect_err(boundary);
+        assert!(err.is_vm_run_panic(), "{boundary}: {err:?}");
+        assert!(
+            err.to_string().contains("injected epoch panic"),
+            "{boundary}: {err:?}"
+        );
+        assert!(err.is_vm_error(VmError::VmRunPanic), "{boundary}: {err:?}");
+        assert!(!err.is_revert(), "{boundary}: {err:?}");
+        assert!(!err.is_fatal_store(), "{boundary}: {err:?}");
+        assert!(
+            !err.is_vm_error(VmError::AutoReceiveHashMismatch),
+            "{boundary}: {err:?}"
+        );
+    }
+
+    /// The boundary to panic at, in a process in which a panic that nobody recovers is the end.
+    const PANIC_AT: &str = "ZENON_TEST_PANIC_AT";
+
+    /// go-zenon-v1 recovers a panic of the VM only (`runSafe`).
     #[test]
-    fn all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert() {
+    fn only_a_panic_of_the_vm_is_recovered() {
+        if let Ok(boundary) = std::env::var(PANIC_AT) {
+            zenon_common::logs::log_panics(|_, write| {
+                write(true);
+                std::process::exit(42)
+            });
+            let recovered = panic_at(&boundary).is_err_and(|err| err.is_vm_run_panic());
+            std::process::exit(i32::from(!recovered));
+        }
+        for (boundary, _) in BOUNDARIES.iter().filter(|(_, fatal)| fatal.is_none()) {
+            assert_vm_run_panic(panic_at(boundary), boundary);
+        }
+        let name = "only_a_panic_of_the_vm_is_recovered";
+        let children = BOUNDARIES.map(|(boundary, fatal)| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("supervisor::tests::{name}"),
+                    "--nocapture",
+                ])
+                .env(PANIC_AT, boundary)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            (boundary, fatal, child)
+        });
+        for (boundary, fatal, child) in children {
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains(" panicked at "),
+                "{boundary}: without the hook: {stderr}"
+            );
+            match fatal {
+                Some(panic) => {
+                    assert_eq!(out.status.code(), Some(42), "{boundary}: {stderr}");
+                    assert!(stderr.contains(panic), "{boundary}: {stderr}");
+                }
+                None => assert!(out.status.success(), "{boundary}: {stderr}"),
+            }
+        }
+    }
+
+    /// go-zenon-v1 bounds the blocks of a version 2 momentum again as executed, with the plasma
+    /// that the bound before execution leaves out.
+    #[test]
+    fn apply_verified_momentum_bounds_executed_blocks() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
         let params = Arc::new(ProtocolParams::default());
         let (chain, frontier) = build_funded_chain(
@@ -1228,95 +1638,31 @@ mod tests {
             &[],
             Arc::clone(&params),
         );
-        let mut s = new_supervisor_with_params(Some(chain), None, params);
-        s.verifier = Some(Arc::new(PanickingVerifier));
-
-        let assert_vm_run_panic = |err: VmExecError, label: &str| {
-            assert!(
-                err.is_vm_run_panic(),
-                "{label}: expected VmRunPanic, got {err:?}"
-            );
-            assert!(
-                err.is_vm_error(VmError::VmRunPanic),
-                "{label}: must match VmRunPanic"
-            );
-            assert!(!err.is_revert(), "{label}: panic must NEVER become Revert");
-            assert!(
-                !err.is_fatal_store(),
-                "{label}: panic must NEVER become FatalStore"
-            );
-            assert!(
-                !err.is_vm_error(VmError::AutoReceiveHashMismatch),
-                "{label}: panic must NEVER become AutoReceiveHashMismatch"
-            );
+        let s = new_supervisor_with_params(Some(chain), None, params);
+        let mut detailed = DetailedMomentum {
+            momentum: NomMomentum {
+                version: 2,
+                height: frontier.height + 1,
+                previous_hash: frontier.hash,
+                ..Default::default()
+            },
+            account_blocks: vec![AccountBlock {
+                data: vec![0; verifier::MAX_MOMENTUM_CONTENT_BYTES],
+                ..Default::default()
+            }],
         };
-
-        let mut user_block = AccountBlock {
-            block_type: BLOCK_TYPE_USER_SEND,
-            address: user_addr,
-            to_address: user_addr,
-            momentum_acknowledged: frontier.identifier(),
-            height: 2,
-            ..Default::default()
+        let mut verdict = |version| {
+            detailed.momentum.version = version;
+            match s.apply_verified_momentum(&detailed, None) {
+                Err(VmExecError::Verifier(err)) => err,
+                other => panic!("version {version}: {other:?}"),
+            }
         };
-
-        // #1 verify_block_in_momentum
-        assert_vm_run_panic(
-            s.verify_block_in_momentum(&user_block, 2).unwrap_err(),
-            "verify_block_in_momentum",
+        assert_eq!(
+            verdict(2),
+            verifier::uncommitted_body_error(VerifierError::MContentTooBig)
         );
-
-        // #2 apply_momentum
-        let mut dm = DetailedMomentum {
-            momentum: frontier.clone(),
-            account_blocks: Vec::new(),
-        };
-        assert_vm_run_panic(s.apply_momentum(&dm).unwrap_err(), "apply_momentum");
-
-        // #3 generate_from_template
-        assert_vm_run_panic(
-            s.generate_from_template(&mut user_block, None).unwrap_err(),
-            "generate_from_template",
-        );
-
-        // #3 & #4 direct unwind on `s_no_chain` (`self.chain_ref()` panics inside boundary #3/#4's own `catch_unwind`)
-        let mut s_no_chain = new_supervisor(None, None);
-        s_no_chain.verifier = Some(Arc::new(PanickingVerifier));
-        assert_vm_run_panic(
-            s_no_chain
-                .generate_from_template(&mut user_block, None)
-                .unwrap_err(),
-            "generate_from_template_unwind",
-        );
-        assert_vm_run_panic(
-            s_no_chain.generate_auto_receive(&user_block).unwrap_err(),
-            "generate_auto_receive",
-        );
-
-        // #5 generate_momentum
-        assert_vm_run_panic(
-            s.generate_momentum(&mut dm, None).unwrap_err(),
-            "generate_momentum",
-        );
-
-        // #6 generate_genesis_momentum_with_patches
-        let mut gen_mom = NomMomentum {
-            height: 1,
-            content: MomentumContent(vec![user_block.header()]),
-            ..Default::default()
-        };
-        let err = s
-            .generate_genesis_momentum_with_patches(&mut gen_mom, |_, _| {
-                panic!("injected genesis patch lookup panic")
-            })
-            .unwrap_err();
-        assert_vm_run_panic(err, "generate_genesis_momentum_with_patches");
-
-        // #7 apply_block_with_status (via apply_block)
-        assert_vm_run_panic(
-            s.apply_block(&mut user_block).unwrap_err(),
-            "apply_block_with_status",
-        );
+        assert_eq!(verdict(1), VerifierError::MChangesHashInvalid);
     }
 
     // === 1:1 port of Go `vm/supervisor_test.go::TestApplyBlock_VerifiesTransactionOnce`
@@ -1897,7 +2243,7 @@ mod tests {
     }
 
     #[test]
-    fn preverified_contract_receive_rules_enforced_at_renewal_height_boundary() {
+    fn preverified_contract_receive_rules_enforced_from_their_own_height() {
         use zenon_abi::abi::AbiValue;
         use zenon_abi::constants::{
             DECIMALS, FUSE_MIN_AMOUNT, MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_PLASMA_FOR_ACCOUNT_BLOCK,
@@ -1908,7 +2254,7 @@ mod tests {
         let pub_key = ed25519_public_key(&seed);
         let user_addr = ed25519_pubkey_to_address(&pub_key);
         let params = Arc::new(ProtocolParams {
-            community_spork_address_renewal_start_height: 100,
+            contract_receive_rules_enforcement_height: 100,
             ..Default::default()
         });
 
@@ -1929,7 +2275,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let cs: Arc<dyn Consensus> =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let s = new_supervisor_with_params(Some(Arc::clone(&chain)), Some(cs), Arc::clone(&params));
 
         // 1. Execute and confirm a valid user send to PLASMA_CONTRACT in momentum 2.
@@ -1951,39 +2297,7 @@ mod tests {
         send.hash = send.compute_hash();
         send.public_key = pub_key.to_vec();
         send.signature = ed25519_sign(&seed, send.hash.bytes()).to_vec();
-        let send_tx = s.apply_block(&mut send).expect("valid Fuse send");
-        {
-            let guard = chain.acquire_insert("stage-fuse-send");
-            chain
-                .add_account_block_transaction(&guard, send_tx.clone())
-                .unwrap();
-        }
-
-        let ts2 = frontier.timestamp_unix + 10;
-        let m2 = NomMomentum {
-            version: 1,
-            chain_identifier: 1,
-            height: 2,
-            previous_hash: frontier.hash,
-            timestamp_unix: ts2,
-            timestamp: Some(unix_secs_to_system_time(ts2 as i64)),
-            content: MomentumContent(vec![send.header()]),
-            ..Default::default()
-        };
-        let m2_tx = s
-            .with_momentum_context(&m2, |ctx| {
-                let mut mvm = MomentumVm::new(ctx);
-                mvm.apply_momentum(&chain, &m2)?;
-                let mut m2_out = m2.clone();
-                m2_out.changes_hash = ctx.changes_hash();
-                m2_out.hash = m2_out.compute_hash();
-                Ok(MomentumTransaction::new(m2_out, ctx.changes()))
-            })
-            .expect("apply momentum 2 confirming Fuse send");
-        {
-            let guard = chain.acquire_insert("confirm-fuse-send");
-            chain.add_momentum_transaction(&guard, m2_tx).unwrap();
-        }
+        confirm(&s, &chain, &frontier, &mut send);
 
         // 2. Generate canonical auto-receive, then set non-zero `base_plasma` (forbidden iff
         //    `contract_receive_rules` is active at `momentum_height >= 100`).
@@ -1995,7 +2309,7 @@ mod tests {
         recv.hash = recv.compute_hash();
         let flags = crate::verifier::preverify_account_block(&recv);
 
-        // At renewal height boundary (100): MUST reject with `AbPlasmaMustBeZero`.
+        // At the rule height (100): MUST reject with `AbPlasmaMustBeZero`.
         let err_at_100 = s
             .apply_block_in_momentum_with_preverified(&mut recv.clone(), 100, Some(flags))
             .unwrap_err();
@@ -2004,13 +2318,13 @@ mod tests {
                 err_at_100,
                 VmExecError::Verifier(crate::verifier::VerifierError::AbPlasmaMustBeZero)
             ),
-            "expected AbPlasmaMustBeZero at renewal start height 100, got: {err_at_100}"
+            "expected AbPlasmaMustBeZero at height 100, got: {err_at_100}"
         );
 
-        // Below renewal height boundary (99): `contract_receive_rules` is false -> accepted.
+        // Below the rule height (99): `contract_receive_rules` is false -> accepted.
         let ok_at_99 = s
             .apply_block_in_momentum_with_preverified(&mut recv, 99, Some(flags))
-            .expect("non-zero base_plasma on contract receive allowed before renewal height");
+            .expect("non-zero base_plasma on contract receive allowed below the rule height");
         assert_eq!(ok_at_99.block.base_plasma, 1);
     }
 
@@ -2029,7 +2343,7 @@ mod tests {
             Arc::clone(&params),
         );
         let cs: Arc<dyn Consensus> =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         let s = new_supervisor_with_params(Some(chain), Some(cs), params);
 
         let ts2 = frontier.timestamp_unix + 10;

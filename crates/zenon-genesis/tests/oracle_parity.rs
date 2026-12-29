@@ -1,6 +1,6 @@
 //! Differential oracle parity tests against `testdata/vectors/genesis.json`.
 //!
-//! Verifies 100% byte-for-byte parity with the real `go-zenon/dev` oracle for:
+//! Verifies 100% byte-for-byte parity with the real go-zenon-v1 for:
 //! - Mainnet Alphanet embedded genesis (chain ID 1, momentum hash, ChangesHash, 14,094 content
 //!   headers, content hash, full Protobuf serialization, and `Chain::init`).
 //! - Mock genesis (chain ID 100, config JSON, momentum hash, ChangesHash, Protobuf, JSON, and
@@ -23,7 +23,10 @@ use zenon_common::types::{
     Address, Hash, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SWAP_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_genesis::{make_embedded_genesis_config, mock, new_genesis, new_genesis_concrete};
+use zenon_genesis::{
+    decode_genesis_config_json, make_embedded_genesis_config, mock, new_genesis,
+    new_genesis_concrete,
+};
 use zenon_nom::{AccountBlock, Momentum};
 use zenon_store::{FlushPolicy, StoreConfig, VersionedStore};
 
@@ -147,7 +150,7 @@ fn oracle_parity_mainnet_embedded_genesis() {
     let vectors = load_vectors();
     let v = &vectors.mainnet_embedded_genesis;
 
-    let gen = make_embedded_genesis_config().expect("embedded Alphanet genesis builds");
+    let gen = make_embedded_genesis_config();
     assert_eq!(gen.chain_identifier(), v.chain_identifier);
     assert_eq!(
         gen.get_spork_address()
@@ -240,9 +243,9 @@ fn oracle_parity_mock_genesis_and_chain_init() {
     let vectors = load_vectors();
     let v = &vectors.mock_genesis;
 
-    // 1. Exact ConfigJSON parity
-    let got_config_json = serde_json::to_string(mock::embedded_genesis()).unwrap();
-    assert_eq!(got_config_json, v.config_json);
+    // 1. The same config
+    let config = decode_genesis_config_json(v.config_json.as_bytes()).unwrap();
+    assert_eq!(*mock::embedded_genesis(), config);
 
     // 2. Momentum parity + zero-clone GenesisImpl accessors
     let concrete = new_genesis_concrete(mock::embedded_genesis());

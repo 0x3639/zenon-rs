@@ -7,12 +7,9 @@
 //!
 //! Includes additional edge-case tests for BIP-39, SLIP-0010, and zeroization.
 
-use std::collections::{HashMap, HashSet};
-use std::env;
-use std::error::Error;
+use std::collections::HashSet;
 use std::fs;
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -37,13 +34,13 @@ use crate::derivation::{
     FIRST_HARDENED_INDEX,
 };
 use crate::errors::WalletError;
-use crate::keyfile::{dir_sync_unsupported, key_file_dir, parse_key_file, read_key_file, KeyFile};
+use crate::keyfile::{parse_key_file, read_key_file, KeyFile};
 use crate::keypair::KeyPair;
 use crate::keystore::{
     entropy_from_mnemonic, is_mnemonic_valid, new_entropy, new_mnemonic, seed_from_mnemonic,
     KeyStore,
 };
-use crate::manager::{Config, Manager};
+use crate::manager::Manager;
 use crate::password::{derive_argon2id_key, PasswordHash};
 
 const TEST_MNEMONIC: &str = "route become dream access impulse price inform obtain engage ski believe awful absent pig thing vibrant possible exotic flee pepper marble rural fire fancy";
@@ -75,20 +72,6 @@ fn scratch_dir() -> ScratchDir {
     ScratchDir::new("zenon_wallet_test").expect("scratch dir")
 }
 
-fn test_manager_with_stores(names: &[&str]) -> (ScratchDir, Manager) {
-    let dir = scratch_dir();
-    let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-    m.start().expect("initial start");
-    let ks = test_key_store();
-    for name in names {
-        let path = Path::new(m.wallet_dir()).join(name);
-        let kf = encrypted_key_file(&ks, &path.to_string_lossy());
-        kf.write().expect("write keyfile");
-    }
-    m.start().expect("rescan start");
-    (dir, m)
-}
-
 fn require_private_key_file(path: &Path) {
     let meta = fs::symlink_metadata(path).expect("lstat keyfile");
     assert!(
@@ -107,7 +90,7 @@ fn require_private_key_file(path: &Path) {
             path.display()
         );
     }
-    read_key_file(path).expect("read_key_file after write");
+    read_key_file(path.to_str().unwrap()).expect("read_key_file after write");
 }
 
 fn require_only_entry(dir: &Path, name: &str) {
@@ -128,44 +111,6 @@ fn require_only_entry(dir: &Path, name: &str) {
         entries,
         name
     );
-}
-
-#[cfg(unix)]
-fn is_root_user() -> bool {
-    // Probe whether mode 0o500 actually prevents writing in a fresh temp dir (matches Go tests
-    // without requiring libc/unsafe).
-    let probe_dir = scratch_dir();
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(probe_dir.path(), fs::Permissions::from_mode(0o500));
-    let can_write = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(probe_dir.path().join("probe"))
-        .is_ok();
-    let _ = fs::set_permissions(probe_dir.path(), fs::Permissions::from_mode(0o700));
-    can_write
-}
-
-/// Computes a pure relative path from `from` to `to` (both absolute) without calling `set_current_dir`.
-fn relative_path_from(from: &Path, to: &Path) -> PathBuf {
-    let from_comps: Vec<Component<'_>> = from.components().collect();
-    let to_comps: Vec<Component<'_>> = to.components().collect();
-    let common = from_comps
-        .iter()
-        .zip(to_comps.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut rel = PathBuf::new();
-    for _ in common..from_comps.len() {
-        rel.push("..");
-    }
-    for comp in &to_comps[common..] {
-        rel.push(comp.as_os_str());
-    }
-    if rel.as_os_str().is_empty() {
-        rel.push(".");
-    }
-    rel
 }
 
 // ============================================================================
@@ -195,7 +140,7 @@ fn test_find_address() {
     assert!(matches!(err, WalletError::AddressNotFound));
     assert_eq!(
         err.to_string(),
-        "the provided address could not be derived from the key store"
+        "wallet: address not found within search index limit"
     );
 }
 
@@ -221,18 +166,24 @@ fn test_zeroed_key_store_cannot_derive() {
     let base = ks.base_address;
     ks.zero();
 
-    assert!(matches!(
-        ks.derive_for_index_path(0),
-        Err(WalletError::InvalidSeed)
-    ));
-    assert!(matches!(
-        ks.find_address(base),
-        Err(WalletError::InvalidSeed)
-    ));
-    assert!(matches!(
-        derive_for_path("m/44'/73404'/0'", &[]),
-        Err(WalletError::InvalidSeed)
-    ));
+    for ks in [ks, KeyStore::default()] {
+        assert!(matches!(
+            ks.derive_for_index_path(0),
+            Err(WalletError::KeyStoreLocked)
+        ));
+        assert!(matches!(
+            ks.find_address(base),
+            Err(WalletError::KeyStoreLocked)
+        ));
+        // Everybody can derive the keys of the empty seed.
+        for path in ["m", "m/44'/73404'/0'"] {
+            let derived = ks.derive_for_full_path(path).map(|(_, key)| key.address());
+            assert!(
+                matches!(derived, Err(WalletError::KeyStoreLocked)),
+                "{path}: {derived:?}"
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -256,27 +207,38 @@ fn test_aes_gcm_decrypt_malformed_nonce_is_an_error() {
 }
 
 #[test]
-fn test_key_file_decrypt_malformed_nonce_is_an_error() {
+fn test_key_file_decrypt_refuses_malformed_lengths_before_argon2() {
     let ks = test_key_store();
     let kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
 
-    for n in MALFORMED_NONCE_LENGTHS {
-        let mut bad = kf.clone();
-        bad.crypto.aes_nonce = vec![0u8; n];
-
-        // Nonce length check MUST execute before Argon2id (which costs tens of ms & 64 MiB).
+    let refused = |bad: &KeyFile| {
+        // Argon2id costs tens of ms and 64 MiB.
         let start = Instant::now();
         let err = bad.decrypt(TEST_PASSWORD).unwrap_err();
         let elapsed = start.elapsed();
-
-        assert!(
-            matches!(err, WalletError::KeyFileInvalidNonce),
-            "decrypt with {n}-byte nonce: got {err:?}"
-        );
         assert!(
             elapsed.as_millis() < 20,
-            "decrypt with {n}-byte nonce took {elapsed:?}; Argon2id ran before nonce check"
+            "{err} took {elapsed:?}; Argon2id ran before the check"
         );
+        err
+    };
+    for n in MALFORMED_NONCE_LENGTHS {
+        let mut bad = kf.clone();
+        bad.crypto.aes_nonce = vec![0u8; n];
+        assert!(matches!(refused(&bad), WalletError::KeyFileInvalidNonce));
+    }
+    for n in [0, 8, 15, 17, 32] {
+        let mut bad = kf.clone();
+        bad.crypto.argon2_params.salt = vec![0u8; n];
+        assert!(matches!(refused(&bad), WalletError::KeyFileInvalidSalt));
+    }
+    for n in [0, 1, 15] {
+        let mut bad = kf.clone();
+        bad.crypto.cipher_data.truncate(n);
+        assert!(matches!(
+            refused(&bad),
+            WalletError::KeyFileInvalidCipherData
+        ));
     }
 
     // Normal outcomes remain unchanged.
@@ -288,28 +250,24 @@ fn test_key_file_decrypt_malformed_nonce_is_an_error() {
     assert_eq!(got.base_address, ks.base_address);
 }
 
+/// Reading only parses, as in go-zenon-v1; [`KeyFile::decrypt`] checks.
 #[test]
-fn test_read_key_file_malformed_nonce_is_an_error() {
+fn test_read_key_file_leaves_the_nonce_to_decrypt() {
     let ks = test_key_store();
     let kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
     let dir = scratch_dir();
-
-    let mut good = kf.clone();
-    good.path = dir.path().join("good").to_string_lossy().into_owned();
-    good.write().expect("write good");
-    read_key_file(&good.path).expect("read good keyfile");
+    let bad_path = dir.path().join("bad");
 
     for n in MALFORMED_NONCE_LENGTHS {
         let mut bad = kf.clone();
         bad.crypto.aes_nonce = vec![0u8; n];
-        let data = serde_json::to_vec(&bad).expect("marshal bad");
-        let bad_path = dir.path().join("bad");
-        fs::write(&bad_path, data).expect("write bad");
-        let err = read_key_file(&bad_path).unwrap_err();
-        assert!(
-            matches!(err, WalletError::KeyFileInvalidNonce),
-            "read_key_file with {n}-byte nonce: got {err:?}"
-        );
+        fs::write(&bad_path, serde_json::to_vec(&bad).expect("marshal bad")).expect("write bad");
+        let read = read_key_file(bad_path.to_str().unwrap()).expect("parses");
+        assert_eq!(read.crypto.aes_nonce.len(), n);
+        assert!(matches!(
+            read.decrypt(TEST_PASSWORD),
+            Err(WalletError::KeyFileInvalidNonce)
+        ));
     }
 
     // A file with no `nonce` field at all decodes to an empty nonce -> KeyFileInvalidNonce.
@@ -318,10 +276,12 @@ fn test_read_key_file_malformed_nonce_is_an_error() {
         .as_object_mut()
         .expect("crypto object")
         .remove("nonce");
-    let no_nonce_path = dir.path().join("no-nonce");
-    fs::write(&no_nonce_path, serde_json::to_vec(&raw).expect("marshal")).expect("write");
-    let err = read_key_file(&no_nonce_path).unwrap_err();
-    assert!(matches!(err, WalletError::KeyFileInvalidNonce));
+    fs::write(&bad_path, serde_json::to_vec(&raw).expect("marshal")).expect("write");
+    let read = read_key_file(bad_path.to_str().unwrap()).expect("parses");
+    assert!(matches!(
+        read.decrypt(TEST_PASSWORD),
+        Err(WalletError::KeyFileInvalidNonce)
+    ));
 }
 
 #[test]
@@ -330,7 +290,7 @@ fn test_encrypt_refuses_a_key_store_without_entropy() {
     ks.zero();
     assert!(matches!(
         ks.encrypt(TEST_PASSWORD),
-        Err(WalletError::KeyStoreNoEntropy)
+        Err(WalletError::KeyStoreLocked)
     ));
 
     for bad_entropy in [vec![], vec![1, 2, 3], vec![0u8; 15], vec![0u8; 33]] {
@@ -342,7 +302,7 @@ fn test_encrypt_refuses_a_key_store_without_entropy() {
         };
         assert!(matches!(
             empty.encrypt(TEST_PASSWORD),
-            Err(WalletError::KeyStoreNoEntropy)
+            Err(WalletError::KeyStoreLocked)
         ));
     }
 
@@ -366,7 +326,7 @@ fn test_key_file_write_creates_a_private_file() {
     let dir = scratch_dir();
     let path = dir.path().join("wallet");
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write");
     require_private_key_file(&path);
     require_only_entry(dir.path(), "wallet");
@@ -383,7 +343,7 @@ fn test_key_file_write_tightens_an_existing_file() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
 
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write");
     require_private_key_file(&path);
     require_only_entry(dir.path(), "wallet");
@@ -403,7 +363,7 @@ fn test_key_file_write_replaces_a_symlink() {
     symlink(&target, &path).expect("create symlink");
 
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write");
 
     let got = fs::read_to_string(&target).expect("read target");
@@ -419,142 +379,46 @@ fn test_key_file_write_long_name() {
     let path = dir.path().join(&name);
 
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write 250-byte filename");
     require_private_key_file(&path);
     require_only_entry(dir.path(), &name);
 }
 
+/// `filepath.Clean` drops `link/..` without looking at the link, so the file is not written where
+/// the operating system would resolve the path to.
 #[cfg(unix)]
 #[test]
-fn test_key_file_write_resolves_the_directory_like_the_rename() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
-
-    if is_root_user() {
-        return;
-    }
-
+fn test_key_file_write_cleans_the_path_lexically() {
     let a = scratch_dir();
     let b = scratch_dir();
     fs::create_dir(b.path().join("child")).expect("mkdir child");
-    symlink(b.path().join("child"), a.path().join("link")).expect("symlink");
-    fs::set_permissions(a.path(), fs::Permissions::from_mode(0o500)).expect("chmod a 0500");
+    std::os::unix::fs::symlink(b.path().join("child"), a.path().join("link")).expect("symlink");
 
-    let path = format!("{}/link/../wallet", a.path().display());
-    let write_res = encrypted_key_file(&test_key_store(), &path).write();
-
-    // Restore permissions before asserting so tempdir cleanup always succeeds.
-    let _ = fs::set_permissions(a.path(), fs::Permissions::from_mode(0o700));
-    write_res.expect("write through symlink/../");
-
-    require_private_key_file(&b.path().join("wallet"));
-    for d in [a.path(), b.path()] {
-        for entry in fs::read_dir(d).expect("read_dir") {
-            let name = entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned();
-            assert!(
-                !name.starts_with('.'),
-                "{} still holds temp file {name}",
-                d.display()
-            );
-        }
-    }
+    let mut kf = encrypted_key_file(&test_key_store(), "");
+    kf.write(&format!("{}/link/../wallet", a.path().display()))
+        .expect("write");
+    let path = a.path().join("wallet");
+    assert_eq!(kf.path, path.to_str().expect("path"));
+    require_private_key_file(&path);
+    require_only_entry(b.path(), "child");
 }
 
+/// go-zenon-v1 does not report that the directory could not be synced after the rename.
 #[cfg(unix)]
 #[test]
-fn test_key_file_write_reports_an_unsynced_directory() {
+fn test_key_file_write_ignores_an_unsynced_directory() {
     use std::os::unix::fs::PermissionsExt;
-
-    if is_root_user() {
-        return;
-    }
 
     let dir = scratch_dir();
     let path = dir.path().join("wallet");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).expect("chmod 0300");
-
-    let res = encrypted_key_file(&test_key_store(), &path.to_string_lossy()).write();
+    let res = encrypted_key_file(&test_key_store(), &path.to_string_lossy()).write("");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 
-    let err = res.expect_err("expected KeyFileNotDurable when dir cannot be opened for sync");
-    match &err {
-        WalletError::KeyFileNotDurable { source, .. } => {
-            assert_eq!(
-                source.kind(),
-                io::ErrorKind::PermissionDenied,
-                "underlying error must be PermissionDenied, got {source:?}"
-            );
-        }
-        other => panic!("expected KeyFileNotDurable, got {other:?}"),
-    }
-    assert!(
-        err.source()
-            .and_then(|s| s.downcast_ref::<io::Error>())
-            .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
-        "std::error::Error::source must wrap PermissionDenied"
-    );
-
+    res.expect("write");
     require_private_key_file(&path);
     require_only_entry(dir.path(), "wallet");
-}
-
-#[test]
-fn test_dir_sync_unsupported() {
-    assert!(dir_sync_unsupported(&io::Error::from(
-        io::ErrorKind::InvalidInput
-    )));
-    assert!(dir_sync_unsupported(&io::Error::from(
-        io::ErrorKind::Unsupported
-    )));
-    assert!(!dir_sync_unsupported(&io::Error::from(
-        io::ErrorKind::PermissionDenied
-    )));
-    assert!(!dir_sync_unsupported(&io::Error::other("EIO")));
-
-    // Verify real OS errno codes on macOS / Linux map cleanly.
-    #[cfg(target_os = "macos")]
-    {
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(22))); // EINVAL
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(45))); // ENOTSUP / EOPNOTSUPP
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(78))); // ENOSYS
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(5))); // EIO
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(13))); // EACCES
-    }
-    #[cfg(target_os = "linux")]
-    {
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(22))); // EINVAL
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(95))); // ENOTSUP / EOPNOTSUPP
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(38))); // ENOSYS
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(5))); // EIO
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(13))); // EACCES
-    }
-}
-
-#[test]
-fn test_key_file_dir() {
-    #[cfg(not(windows))]
-    let cases = [
-        ("wallet", "."),
-        ("dir/wallet", "dir/"),
-        ("/abs/dir/wallet", "/abs/dir/"),
-        ("A/link/../wallet", "A/link/../"),
-    ];
-    #[cfg(windows)]
-    let cases = [
-        ("wallet", "."),
-        (r"dir\wallet", r"dir\"),
-        (r"C:wallet", r"C:."),
-        (r"C:\wallet", r"C:\"),
-        (r"C:\dir\wallet", r"C:\dir\"),
-        (r"\\server\share\wallet", r"\\server\share\"),
-    ];
-    for (path, want) in cases {
-        assert_eq!(key_file_dir(path), want, "key_file_dir({path:?})");
-    }
 }
 
 #[test]
@@ -582,458 +446,174 @@ fn test_key_file_decrypt_rejects_another_base_address() {
     assert_eq!(got.base_address, ks.base_address);
 }
 
+// ============================================================================
+// Manager (go-zenon-v1 internal/wallet/manager.go)
+// ============================================================================
+
+/// Port of `TestManagerLifecycleConcurrencyAndStopZeroize`; sharing between threads is the
+/// owner's `RwLock` here.
 #[test]
-fn test_unlock_rejects_another_base_address() {
+fn test_manager_lifecycle() {
     let dir = scratch_dir();
-    let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-    m.start().expect("start");
+    let ks = test_key_store();
+    let (_, key) = ks.derive_for_index_path(3).expect("index 3");
+    let wallet_path = dir.path().join("validator.json");
+    let wallet_str = wallet_path.to_str().expect("path");
+    encrypted_key_file(&ks, wallet_str)
+        .write("")
+        .expect("write");
 
-    let edited_path = Path::new(m.wallet_dir()).join("edited");
-    let mut kf = encrypted_key_file(&test_key_store(), &edited_path.to_string_lossy());
-    kf.base_address = other_key_store().base_address;
-    kf.write().expect("write edited");
-
-    m.start().expect("rescan");
+    let mut mgr = Manager::new(dir.path().to_str().expect("path"));
+    let opened = mgr.open("validator.json", TEST_PASSWORD).expect("open");
+    assert_eq!(opened.entropy, ks.entropy);
+    for path in ["validator.json", wallet_str, "x/..//validator.json"] {
+        assert!(mgr.get(path).is_some(), "{path}");
+    }
+    assert!(mgr.get("").is_none());
+    let (found, path, index) = mgr.find_address(key.address).expect("find");
+    assert_eq!((&found, path, index), (&key, wallet_str, 3));
     assert!(matches!(
-        m.unlock("edited", TEST_PASSWORD),
-        Err(WalletError::KeyFileAddressMismatch)
-    ));
-    assert!(!m.is_unlocked("edited").expect("is_unlocked"));
-}
-
-// ============================================================================
-// Port of wallet/manager_test.go
-// ============================================================================
-
-#[test]
-fn test_lock_actually_locks() {
-    let (_dir, mut m) = test_manager_with_stores(&["store1"]);
-
-    m.unlock("store1", TEST_PASSWORD).expect("unlock");
-    assert!(m.is_unlocked("store1").expect("is_unlocked"));
-
-    m.lock("store1");
-    assert!(!m.is_unlocked("store1").expect("is_unlocked after lock"));
-    assert!(matches!(
-        m.get_key_store("store1"),
-        Err(WalletError::KeyStoreLocked)
+        mgr.find_address(other_key_store().base_address),
+        Err(WalletError::AddressNotFound)
     ));
 
-    // Double lock is a safe no-op.
-    m.lock("store1");
-    assert!(!m
-        .is_unlocked("store1")
-        .expect("is_unlocked after double lock"));
-}
-
-#[test]
-fn test_stop_survives_locked_stores() {
-    let (_dir, mut m) = test_manager_with_stores(&["store1", "store2"]);
-
-    m.unlock("store1", TEST_PASSWORD).expect("unlock store1");
-    m.unlock("store2", TEST_PASSWORD).expect("unlock store2");
-    assert!(m.get_key_store("store2").is_ok());
-
-    m.lock("store1");
-    m.stop();
-
-    assert!(m.decrypted.is_empty());
-    assert!(m.encrypted.is_empty());
+    assert!(mgr.close(wallet_str));
+    assert!(!mgr.close("validator.json"));
+    assert!(mgr.get("validator.json").is_none());
     assert!(matches!(
-        m.get_key_store("store2"),
-        Err(WalletError::KeyStoreNotFound)
+        mgr.find_address(key.address),
+        Err(WalletError::AddressNotFound)
     ));
+
+    mgr.open("validator.json", TEST_PASSWORD).expect("reopen");
+    mgr.stop();
+    mgr.stop();
+    assert!(mgr.get("validator.json").is_none());
+    let err = mgr.open("validator.json", TEST_PASSWORD).unwrap_err();
+    assert_eq!(err.to_string(), "wallet: manager is stopped");
+    let err = mgr.open("", TEST_PASSWORD).unwrap_err();
+    assert_eq!(err.to_string(), "wallet: empty keyfile path");
 }
 
 #[test]
-fn test_start_rescan_drops_unlocked_stores_of_changed_files() {
-    let (_dir, mut m) = test_manager_with_stores(&["removed", "replaced", "kept"]);
-    for name in ["removed", "replaced", "kept"] {
-        m.unlock(name, TEST_PASSWORD).expect("unlock");
+fn test_manager_lists_possible_key_files() {
+    let dir = scratch_dir();
+    for name in ["b", "a", "not json", ".keyfile-stale.tmp", "backup~"] {
+        fs::write(dir.path().join(name), b"{}").expect("write");
     }
+    fs::create_dir(dir.path().join("subdir")).expect("mkdir");
+    // `os.DirEntry.IsDir` does not follow it.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).expect("symlink");
+    #[cfg(unix)]
+    let want = ["a", "b", "link", "not json"];
+    #[cfg(not(unix))]
+    let want = ["a", "b", "not json"];
+    let mgr = Manager::new(&format!("{}/./", dir.path().display()));
+    assert_eq!(mgr.dir(), dir.path().to_str().expect("path"));
+    let want: Vec<PathBuf> = want.iter().map(|name| dir.path().join(name)).collect();
+    assert_eq!(mgr.list_key_files().expect("list"), want);
 
-    fs::remove_file(m.make_path_absolute("removed")).expect("remove");
-    encrypted_key_file(&other_key_store(), &m.make_path_absolute("replaced"))
-        .write()
-        .expect("overwrite replaced");
-
-    m.start().expect("rescan");
-
-    assert!(matches!(
-        m.is_unlocked("removed"),
-        Err(WalletError::KeyStoreNotFound)
-    ));
-    assert!(!m.is_unlocked("replaced").expect("replaced exists, locked"));
-    assert!(m.is_unlocked("kept").expect("kept stays unlocked"));
-    assert!(!m.decrypted.contains_key(&m.make_path_absolute("removed")));
-    assert!(!m.decrypted.contains_key(&m.make_path_absolute("replaced")));
-    assert!(m.decrypted.contains_key(&m.make_path_absolute("kept")));
-
-    // The replaced file unlocks again as the other wallet.
-    m.unlock("replaced", TEST_PASSWORD)
-        .expect("re-unlock replaced");
-    let ks = m.get_key_store("replaced").expect("get replaced store");
-    assert_eq!(ks.base_address, other_key_store().base_address);
+    let missing = dir.path().join("missing");
+    let err = Manager::new(missing.to_str().expect("path"))
+        .list_key_files()
+        .unwrap_err()
+        .to_string();
+    let open = format!("open {}: ", missing.display());
+    assert!(err.starts_with(&open), "{err}");
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(err, format!("{open}no such file or directory"));
+    }
 }
 
+/// Go's `filepath.Join` puts no `./` in front of the names in the working directory, which is the
+/// root of this crate during the test.
 #[test]
-fn test_start_rescan_drops_stores_of_files_changed_through_get_key_file() {
-    let names = ["replaced", "cipher", "nonce", "salt"];
-    let (_dir, mut m) = test_manager_with_stores(&names);
-    for name in names {
-        m.unlock(name, TEST_PASSWORD).expect("unlock");
+fn test_manager_lists_the_working_directory_without_a_prefix() {
+    for dir in [".", "./", "", "src/.."] {
+        let files = Manager::new(dir).list_key_files().expect("list");
+        assert!(files.contains(&PathBuf::from("Cargo.toml")), "{files:?}");
+        assert!(files.iter().all(|f| f.components().count() == 1), "{dir:?}");
     }
-
-    for name in names {
-        let mut kf = m.get_key_file(name).expect("get_key_file");
-        match name {
-            "replaced" => {
-                let p = kf.path.clone();
-                kf = encrypted_key_file(&other_key_store(), &p);
-            }
-            "cipher" => kf.crypto.cipher_data[0] ^= 0xff,
-            "nonce" => kf.crypto.aes_nonce[0] ^= 0xff,
-            "salt" => kf.crypto.argon2_params.salt[0] ^= 0xff,
-            _ => unreachable!(),
-        }
-        kf.write().expect("write mutated");
-    }
-
-    m.start().expect("rescan");
-
-    for name in names {
-        assert!(
-            !m.is_unlocked(name).expect("exists, locked"),
-            "{name} should be locked after rescan"
-        );
-        assert!(!m.decrypted.contains_key(&m.make_path_absolute(name)));
-    }
+    let files = Manager::new("./src/").list_key_files().expect("list");
+    assert!(files.contains(&PathBuf::from("src/lib.rs")), "{files:?}");
 }
 
-#[cfg(unix)]
+/// The file at the path is what counts: not the `Path` written inside, nor its name, nor what
+/// the path held when it was opened before.
 #[test]
-fn test_start_rescan_drops_the_store_of_an_unreadable_file() {
-    use std::os::unix::fs::PermissionsExt;
+fn test_manager_opens_what_the_path_holds() {
+    let dir = scratch_dir();
+    let sentinel = dir.path().join("sentinel");
+    fs::write(&sentinel, b"sentinel").expect("write sentinel");
+    let kf = encrypted_key_file(&test_key_store(), "");
+    let mut raw = serde_json::to_value(&kf).expect("to_value");
+    let mut mgr = Manager::new(dir.path().to_str().expect("path"));
 
-    if is_root_user() {
-        return;
+    let real = dir.path().join("real");
+    for serialized in [sentinel.to_str().expect("path"), "some/relative/path", ""] {
+        raw["Path"] = Value::String(serialized.into());
+        fs::write(&real, raw.to_string()).expect("write");
+        let mut read = read_key_file(real.to_str().unwrap()).expect("read");
+        assert_eq!(read.path, real.to_str().expect("path"));
+        read.write("").expect("write back");
+        mgr.open("real", TEST_PASSWORD).expect("open");
     }
-
-    let names = ["unreadable", "removed", "kept"];
-    let (_dir, mut m) = test_manager_with_stores(&names);
-    for name in names {
-        m.unlock(name, TEST_PASSWORD).expect("unlock");
-    }
-
-    let unreadable = m.make_path_absolute("unreadable");
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod 0");
-    fs::remove_file(m.make_path_absolute("removed")).expect("remove");
-
-    let start_res = m.start();
-    if start_res.is_err() {
-        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
-    }
-    start_res.expect("start with unreadable key file must still succeed");
-
-    for name in ["unreadable", "removed"] {
-        assert!(matches!(
-            m.is_unlocked(name),
-            Err(WalletError::KeyStoreNotFound)
-        ));
-        assert!(!m.decrypted.contains_key(&m.make_path_absolute(name)));
-    }
-    assert!(m.is_unlocked("kept").expect("kept stays unlocked"));
-
-    // Restore permissions -> rescan lists it again, locked, and unlockable.
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
-    m.start().expect("rescan after chmod 0600");
-    assert!(!m.is_unlocked("unreadable").expect("readable again, locked"));
-    m.unlock("unreadable", TEST_PASSWORD)
-        .expect("unlock readable again");
-}
-
-#[test]
-fn test_start_after_stop_can_unlock() {
-    let (_dir, mut m) = test_manager_with_stores(&["store1"]);
-    m.stop();
-    m.start().expect("start after stop");
-    m.unlock("store1", TEST_PASSWORD)
-        .expect("unlock after stop+start");
-    assert!(m.is_unlocked("store1").expect("is_unlocked"));
-}
-
-// ============================================================================
-// Port of wallet/path_override_test.go
-// ============================================================================
-
-fn write_key_file_with_serialized_path(
-    ks: &KeyStore,
-    password: &str,
-    real_path: &Path,
-    serialized_path: &str,
-) {
-    let mut kf = ks.encrypt(password).expect("encrypt");
-    kf.path = serialized_path.to_string();
-    let json = kf.to_json_pretty().expect("marshal");
-    fs::write(real_path, json).expect("write raw keyfile");
-}
-
-fn write_key_file_omitting_path(ks: &KeyStore, password: &str, real_path: &Path) {
-    let kf = ks.encrypt(password).expect("encrypt");
-    let mut raw: Value = serde_json::to_value(&kf).expect("to_value");
     raw.as_object_mut().expect("object").remove("Path");
-    let json = serde_json::to_string_pretty(&raw).expect("marshal");
-    fs::write(real_path, json).expect("write omitted-path keyfile");
-}
+    fs::write(&real, raw.to_string()).expect("write");
+    mgr.open("real", TEST_PASSWORD).expect("open without Path");
+    assert_eq!(fs::read(&sentinel).expect("read"), b"sentinel");
 
-#[test]
-fn test_serialized_path_ignored() {
-    let dir = scratch_dir();
-    let ks = test_key_store();
+    encrypted_key_file(&other_key_store(), real.to_str().expect("path"))
+        .write("")
+        .expect("replace");
+    let kept = mgr.get("real").expect("still open").base_address;
+    assert_eq!(kept, test_key_store().base_address);
+    let opened = mgr.open("real", TEST_PASSWORD).expect("open again");
+    assert_eq!(opened.base_address, other_key_store().base_address);
 
-    let real_path = dir.path().join("real");
-    let sentinel_path = dir.path().join("sentinel");
-    write_key_file_with_serialized_path(
-        &ks,
-        TEST_PASSWORD,
-        &real_path,
-        &sentinel_path.to_string_lossy(),
-    );
-
-    fs::write(&sentinel_path, b"sentinel").expect("write sentinel");
-
-    let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-    m.start().expect("start");
-
-    let real_str = real_path.to_string_lossy().into_owned();
-    let kf = m.get_key_file(&real_str).expect("get_key_file(real)");
-    assert_eq!(kf.path, real_str);
-
-    m.unlock(&real_str, TEST_PASSWORD).expect("unlock(real)");
-    assert!(m.is_unlocked(&real_str).expect("is_unlocked"));
-
-    m.lock(&real_str);
-    assert!(!m.is_unlocked(&real_str).expect("is_unlocked after lock"));
-
-    // Write back: destination MUST be the scanned path, leaving sentinel untouched.
-    let kf2 = m.get_key_file(&real_str).expect("get_key_file again");
-    kf2.write().expect("write back");
-
-    assert_eq!(
-        fs::read(&sentinel_path).expect("read sentinel"),
-        b"sentinel"
-    );
-}
-
-#[test]
-fn test_serialized_path_variants() {
-    let dir = scratch_dir();
-    let ks = test_key_store();
-
-    let variants = [
-        (
-            "missing",
-            dir.path()
-                .join("nonexistent")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        ("relative", "some/relative/path".to_string()),
-        ("stale-absolute", "/tmp/stale/absolute/path".to_string()),
-    ];
-
-    for (name, serialized) in variants {
-        let real_path = dir.path().join(format!("real_{name}"));
-        write_key_file_with_serialized_path(&ks, TEST_PASSWORD, &real_path, &serialized);
-
-        let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-        m.start().expect("start");
-
-        let real_str = real_path.to_string_lossy().into_owned();
-        let kf = m.get_key_file(&real_str).expect("get_key_file");
-        assert_eq!(kf.path, real_str);
-
-        m.unlock(&real_str, TEST_PASSWORD).expect("unlock");
-        m.lock(&real_str);
-    }
-
-    // Omitted "Path" key entirely.
-    let real_omitted = dir.path().join("real_omitted");
-    write_key_file_omitting_path(&ks, TEST_PASSWORD, &real_omitted);
-    let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-    m.start().expect("start");
-
-    let omitted_str = real_omitted.to_string_lossy().into_owned();
-    let kf = m.get_key_file(&omitted_str).expect("get_key_file omitted");
-    assert_eq!(kf.path, omitted_str);
-    m.unlock(&omitted_str, TEST_PASSWORD)
-        .expect("unlock omitted");
-    m.lock(&omitted_str);
-}
-
-#[test]
-fn test_serialized_path_colliding() {
-    let dir = scratch_dir();
-    let ks1 = test_key_store();
-    let entropy2: Vec<u8> = (1u8..=32u8).collect();
-    let ks2 = KeyStore::from_entropy(entropy2).expect("ks2");
-    assert_ne!(ks1.base_address, ks2.base_address);
-
-    let colliding = dir.path().join("colliding").to_string_lossy().into_owned();
-    let path1 = dir.path().join("file1");
-    let path2 = dir.path().join("file2");
-    write_key_file_with_serialized_path(&ks1, "password-one", &path1, &colliding);
-    write_key_file_with_serialized_path(&ks2, "password-two", &path2, &colliding);
-
-    let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-    m.start().expect("start");
-
-    let p1 = path1.to_string_lossy().into_owned();
-    let p2 = path2.to_string_lossy().into_owned();
-
-    assert_eq!(m.get_key_file(&p1).expect("kf1").path, p1);
-    assert_eq!(m.get_key_file(&p2).expect("kf2").path, p2);
-
-    m.unlock(&p1, "password-one").expect("unlock p1");
-    m.lock(&p1);
-
-    m.unlock(&p2, "password-two").expect("unlock p2");
-    m.lock(&p2);
-
-    // Cross-unlock MUST fail.
+    // A failed attempt leaves the open key store alone.
     assert!(matches!(
-        m.unlock(&p1, "password-two"),
+        mgr.open("real", "wrong"),
         Err(WalletError::WrongPassword)
     ));
-}
+    assert!(mgr.get("real").is_some());
 
-#[test]
-fn test_relative_wallet_dir_consistency() {
-    // Resolve symlinks on both temp base and cwd so relative resolution matches without
-    // calling process-global `set_current_dir` (safe under parallel `cargo test`).
-    let tmp = scratch_dir();
-    let base = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
-    let abs_dir = base.join("wallet");
-    fs::create_dir_all(&abs_dir).expect("create wallet dir");
-
-    let ks = test_key_store();
-    let store_path = abs_dir.join("store1");
-    encrypted_key_file(&ks, &store_path.to_string_lossy())
-        .write()
-        .expect("write store1");
-
-    // Absolute-dir manager.
-    let mut m_abs = Manager::new(Config::new(abs_dir.to_string_lossy()));
-    m_abs.start().expect("m_abs start");
-
-    // Relative-dir manager using a genuine relative path from current_dir to abs_dir.
-    let cwd = env::current_dir().expect("cwd");
-    let rel_dir = relative_path_from(&cwd, &abs_dir);
-    assert!(
-        !rel_dir.is_absolute(),
-        "test setup: expected relative path, got {}",
-        rel_dir.display()
-    );
-    let mut m_rel = Manager::new(Config::new(rel_dir.to_string_lossy()));
-    m_rel.start().expect("m_rel start");
-
-    let want_path = store_path.to_string_lossy().into_owned();
-    assert_eq!(
-        m_abs.get_key_file("store1").expect("abs get").path,
-        want_path
-    );
-    assert_eq!(
-        m_rel.get_key_file("store1").expect("rel get").path,
-        want_path
-    );
-
-    // Relative name lookup & unlock work on both managers.
-    m_abs.unlock("store1", TEST_PASSWORD).expect("abs unlock");
-    m_rel.unlock("store1", TEST_PASSWORD).expect("rel unlock");
-    m_abs.lock("store1");
-    m_rel.lock("store1");
-
-    // Absolute-path lookup, unlock, is_unlocked, lock work on the relative-dir manager too.
-    m_rel.get_key_file(&want_path).expect("rel get by abs path");
-    m_rel
-        .unlock(&want_path, TEST_PASSWORD)
-        .expect("rel unlock by abs path");
-    assert!(m_rel
-        .is_unlocked(&want_path)
-        .expect("rel is_unlocked by abs path"));
-    m_rel.lock(&want_path);
-    assert!(!m_rel
-        .is_unlocked(&want_path)
-        .expect("rel is_unlocked after lock"));
-}
-
-#[test]
-fn test_renamed_key_file_loads() {
-    let dir = scratch_dir();
-    let ks = test_key_store();
-
-    let original = dir.path().join("original");
-    encrypted_key_file(&ks, &original.to_string_lossy())
-        .write()
-        .expect("write original");
-
-    let renamed = dir.path().join("renamed");
-    fs::rename(&original, &renamed).expect("rename");
-
-    let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-    m.start().expect("start");
-
-    let renamed_str = renamed.to_string_lossy().into_owned();
-    let kf = m.get_key_file(&renamed_str).expect("get renamed");
-    assert_eq!(kf.path, renamed_str);
-    m.unlock(&renamed_str, TEST_PASSWORD)
-        .expect("unlock renamed");
-    m.lock(&renamed_str);
+    let mut edited = kf;
+    edited.base_address = other_key_store().base_address;
+    edited.path = dir.path().join("edited").to_string_lossy().into_owned();
+    edited.write("").expect("write edited");
+    assert!(matches!(
+        mgr.open("edited", TEST_PASSWORD),
+        Err(WalletError::KeyFileAddressMismatch)
+    ));
+    assert!(mgr.get("edited").is_none());
 }
 
 // ============================================================================
-// Additional Edge-Case Unit Tests (SLIP-0010, BIP-39, KeyPair, Manager scan)
+// Additional Edge-Case Unit Tests (SLIP-0010, BIP-39, KeyPair)
 // ============================================================================
 
+/// go-zenon-v1 refuses an index that has no hardened child, instead of wrapping it around.
 #[test]
-fn test_derivation_hardened_wrap_returns_no_public_derivation() {
+fn test_index_without_a_hardened_child_is_refused() {
     let seed = [0x42u8; 32];
-    // 0x8000_0000 parses as u32 (so is_valid_path == true), wraps on + FIRST_HARDENED_INDEX to 0,
-    // and triggers NoPublicDerivation — matching Go `uint32(i64) + FirstHardenedIndex`.
-    assert!(is_valid_path("m/2147483648'"));
-    let err = derive_for_path("m/2147483648'", &seed).unwrap_err();
-    assert!(matches!(err, WalletError::NoPublicDerivation));
-    assert_eq!(err.to_string(), "no public derivation for ed25519");
-
-    // 4294967296 overflows u32 -> InvalidPath.
-    assert!(!is_valid_path("m/4294967296'"));
-    assert!(!is_valid_path("m/0'\n"));
-    assert!(!is_valid_path("m"));
-    assert!(!is_valid_path("m/0''"));
-    assert!(matches!(
-        derive_for_path("m/4294967296'", &seed),
-        Err(WalletError::InvalidPath)
-    ));
-    // Path validation runs before empty-seed check (matching Go DeriveForPath).
-    assert!(matches!(
-        derive_for_path("invalid", &[]),
-        Err(WalletError::InvalidPath)
-    ));
-    // Largest non-wrapping hardened segment 2^31 - 1 succeeds.
     assert!(derive_for_path("m/2147483647'", &seed).is_ok());
+    for path in ["m/2147483648'", "m/4294967296'"] {
+        assert!(!is_valid_path(path));
+        let err = derive_for_path(path, &seed).unwrap_err();
+        assert!(matches!(err, WalletError::InvalidPath));
+    }
+    let err = derive_with_index(FIRST_HARDENED_INDEX, &seed).unwrap_err();
+    assert!(matches!(err, WalletError::IndexRange));
 }
 
 #[test]
-fn test_zeroize_on_drop_and_default_config_bounds() {
+fn test_zeroize_on_drop() {
     fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     assert_zeroize_on_drop::<KeyPair>();
     assert_zeroize_on_drop::<KeyStore>();
-
-    let m = Manager::new(Config {
-        wallet_dir: String::new(),
-        max_search_index: 0,
-    });
-    assert_eq!(m.config().max_search_index, crate::DEFAULT_MAX_INDEX);
 }
 
 #[test]
@@ -1081,7 +661,7 @@ fn test_bip39_helpers_and_secret_redaction() {
     assert_eq!(kp_rt, kp);
     assert!(matches!(
         KeyPair::from_private_bytes(&[0u8; 32]),
-        Err(WalletError::BadPrivateKeyLength(32))
+        Err(WalletError::InvalidPrivateKeyLength)
     ));
     let (sig, addr, pk) = kp.signer(b"hello zenon").expect("signer");
     assert_eq!(addr, kp.address);
@@ -1097,74 +677,13 @@ fn test_bip39_helpers_and_secret_redaction() {
     assert_eq!(kp_direct, kp_method);
 }
 
-#[test]
-fn test_manager_scan_filters_dotfiles_backups_dirs_symlinks_and_corrupt_files() {
-    let dir = scratch_dir();
-    let ks = test_key_store();
-
-    // Valid keyfile.
-    let valid_path = dir.path().join("valid_wallet");
-    encrypted_key_file(&ks, &valid_path.to_string_lossy())
-        .write()
-        .expect("write valid");
-
-    // Ignored: dotfile, backup '~', subdirectory, corrupt JSON.
-    let dot_path = dir.path().join(".hidden_wallet");
-    encrypted_key_file(&ks, &dot_path.to_string_lossy())
-        .write()
-        .expect("write dot");
-    let backup_path = dir.path().join("wallet~");
-    encrypted_key_file(&ks, &backup_path.to_string_lossy())
-        .write()
-        .expect("write backup");
-    fs::create_dir(dir.path().join("subdir")).expect("mkdir");
-    fs::write(dir.path().join("not_json"), b"{corrupt").expect("write corrupt");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        symlink(&valid_path, dir.path().join("symlink_wallet")).expect("symlink");
-    }
-
-    let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
-    m.start().expect("start");
-
-    let listed = m.list_key_files();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].path, valid_path.to_string_lossy());
-
-    // GetKeyFileAndDecrypt decrypts without retaining in manager.
-    let decrypted = m
-        .get_key_file_and_decrypt("valid_wallet", TEST_PASSWORD)
-        .expect("get_key_file_and_decrypt");
-    assert_eq!(decrypted.base_address, ks.base_address);
-    assert!(!m.is_unlocked("valid_wallet").expect("still locked"));
-
-    // Verify HashMap-based lookup on unknown keyfile returns KeyStoreNotFound.
-    let missing_checks: HashMap<&str, bool> = HashMap::from([("missing", true)]);
-    for name in missing_checks.keys() {
-        assert!(matches!(
-            m.get_key_file(name),
-            Err(WalletError::KeyStoreNotFound)
-        ));
-        assert!(matches!(
-            m.get_key_store(name),
-            Err(WalletError::KeyStoreNotFound)
-        ));
-        assert!(matches!(
-            m.is_unlocked(name),
-            Err(WalletError::KeyStoreNotFound)
-        ));
-    }
-}
-
 // ============================================================================
 // Regression Tests for #83 Parity Findings (Short-Salt Argon2id, hexutil.Bytes,
 // i64 KeyFile.version, Top-Level JSON null)
 // ============================================================================
 
 #[test]
-fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
+fn test_argon2id_kat_and_short_or_missing_salt_keyfile() {
     // Pin the sole pure-Rust RFC 9106 Argon2id implementation on a 16-byte salt against the
     // Go-oracle KAT (`testdata/vectors/wallet.json`: `keyfile_128bit_standard_password`;
     // short-salt Go oracle vectors are asserted in `tests/oracle_parity.rs::oracle_short_salt_argon2_parity`).
@@ -1178,7 +697,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
         "be8c30bb54c54b0e4114a696e88247a99a0791bacfae7707b89a660560752f77"
     );
 
-    // Short-salt KeyFile encrypt -> write -> read -> decrypt roundtrip (0-byte and 4-byte salts).
+    // A KeyFile encrypted under a short salt is refused, even with the right password.
     let dir = scratch_dir();
     let ks = test_key_store();
     let nonce = [
@@ -1193,23 +712,18 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
             .expect("encrypt with short salt");
         let path = dir.path().join(format!("short-salt-{idx}.json"));
         kf.path = path.to_string_lossy().into_owned();
-        kf.write().expect("write short-salt keyfile");
+        kf.write("").expect("write short-salt keyfile");
 
-        let read_back = read_key_file(&path).expect("read short-salt keyfile");
+        let read_back = read_key_file(path.to_str().unwrap()).expect("read short-salt keyfile");
         assert_eq!(read_back.crypto.argon2_params.salt, salt);
-        let decrypted = read_back
-            .decrypt(TEST_PASSWORD)
-            .expect("decrypt short-salt keyfile");
-        assert_eq!(decrypted.entropy, ks.entropy);
-        assert_eq!(decrypted.base_address, ks.base_address);
         assert!(matches!(
-            read_back.decrypt("wrong-password"),
-            Err(WalletError::WrongPassword)
+            read_back.decrypt(TEST_PASSWORD),
+            Err(WalletError::KeyFileInvalidSalt)
         ));
     }
 
     // Standard 16-byte-salt KeyFile with salt stripped ("0x", "", or omitted) passes ReadKeyFile
-    // and returns WrongPassword on Decrypt (matching Go).
+    // and is refused by Decrypt.
     let valid_kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
     let valid_val = serde_json::to_value(&valid_kf).expect("to_value");
 
@@ -1221,7 +735,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
     assert!(kf_0x.crypto.argon2_params.salt.is_empty());
     assert!(matches!(
         kf_0x.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidSalt)
     ));
 
     // Case B: "salt": ""
@@ -1232,7 +746,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
     assert!(kf_empty.crypto.argon2_params.salt.is_empty());
     assert!(matches!(
         kf_empty.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidSalt)
     ));
 
     // Case C: omitted "salt" ("argon2Params": {})
@@ -1249,7 +763,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
     assert!(kf_omitted.crypto.argon2_params.salt.is_empty());
     assert!(matches!(
         kf_omitted.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidSalt)
     ));
 }
 
@@ -1263,14 +777,17 @@ fn test_hex_bytes_empty_string_and_null_match_go_hexutil_bytes() {
     // - "nonce": "" -> KeyFileInvalidNonce
     let mut empty_nonce = base.clone();
     empty_nonce["crypto"]["nonce"] = Value::String(String::new());
-    let err = parse_key_file(
+    let kf_empty_nonce = parse_key_file(
         &serde_json::to_vec(&empty_nonce).expect("json"),
         "empty-nonce",
     )
-    .unwrap_err();
-    assert!(matches!(err, WalletError::KeyFileInvalidNonce));
+    .expect("empty nonce passes ReadKeyFile");
+    assert!(matches!(
+        kf_empty_nonce.decrypt(TEST_PASSWORD),
+        Err(WalletError::KeyFileInvalidNonce)
+    ));
 
-    // - "cipherData": "" -> passes ReadKeyFile, fails Decrypt with WrongPassword
+    // - "cipherData": "" -> KeyFileInvalidCipherData
     let mut empty_cipher = base.clone();
     empty_cipher["crypto"]["cipherData"] = Value::String(String::new());
     let kf_empty_cipher = parse_key_file(
@@ -1281,7 +798,7 @@ fn test_hex_bytes_empty_string_and_null_match_go_hexutil_bytes() {
     assert!(kf_empty_cipher.crypto.cipher_data.is_empty());
     assert!(matches!(
         kf_empty_cipher.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidCipherData)
     ));
 
     // JSON `null` is REJECTED by Go hexutil.Bytes.UnmarshalJSON on all three byte fields.
@@ -1326,30 +843,21 @@ fn test_keyfile_version_i64_and_top_level_null_json() {
     let ks = test_key_store();
     let kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
 
-    // Go's 64-bit `Version int` decodes 2147483648 (i32::MAX + 1) and returns InvalidVersion.
+    // Go's 64-bit `Version int` decodes 2147483648 (i32::MAX + 1), an unsupported version.
     let mut large_ver = serde_json::to_value(&kf).expect("to_value");
     large_ver["version"] = Value::from(2_147_483_648_i64);
-    let err =
-        parse_key_file(&serde_json::to_vec(&large_ver).expect("json"), "large-ver").unwrap_err();
-    assert!(
-        matches!(err, WalletError::KeyFileInvalidVersion),
-        "expected KeyFileInvalidVersion for version=2147483648, got {err:?}"
-    );
-
-    // Top-level JSON `null` decodes to default KeyFile{} (version 0) -> KeyFileInvalidVersion.
-    let err = parse_key_file(b"null", "null-root").unwrap_err();
-    assert!(
-        matches!(err, WalletError::KeyFileInvalidVersion),
-        "expected KeyFileInvalidVersion for top-level null, got {err:?}"
-    );
-
-    let dir = scratch_dir();
-    let null_path = dir.path().join("null.json");
-    fs::write(&null_path, b"null").expect("write null");
-    assert!(matches!(
-        read_key_file(&null_path),
-        Err(WalletError::KeyFileInvalidVersion)
-    ));
+    // Top-level JSON `null` decodes to default KeyFile{} (version 0).
+    for (json, version) in [
+        (large_ver.to_string(), 2_147_483_648),
+        ("null".to_string(), 0),
+    ] {
+        let kf = parse_key_file(json.as_bytes(), "").expect("parses");
+        assert_eq!(kf.version, version);
+        assert!(matches!(
+            kf.decrypt(TEST_PASSWORD),
+            Err(WalletError::KeyFileInvalidVersion)
+        ));
+    }
 }
 
 #[test]
@@ -1525,7 +1033,7 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             prop_assert!(!is_valid_mnemonic(&bad_cs));
             prop_assert!(matches!(
                 mnemonic_to_entropy(&bad_cs),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Checksum)
             ));
 
             // Unknown or uppercase word MUST be rejected.
@@ -1537,7 +1045,7 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             prop_assert!(!is_valid_mnemonic(&bad_upper));
             prop_assert!(matches!(
                 mnemonic_to_entropy(&bad_upper),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::UnknownBip39Word)
             ));
 
             // Invalid entropy byte lengths MUST be rejected.
@@ -1545,12 +1053,12 @@ fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
             too_long.push(0);
             prop_assert!(matches!(
                 entropy_to_mnemonic(&too_long),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Entropy)
             ));
             let too_short = &entropy[..ent_len - 1];
             prop_assert!(matches!(
                 entropy_to_mnemonic(too_short),
-                Err(WalletError::Bip39(_))
+                Err(WalletError::InvalidBip39Entropy)
             ));
             Ok(())
         },
@@ -1682,7 +1190,7 @@ fn prop_slip0010_derivation_determinism_and_path_parser() {
 
         let path = format_account_path(index);
         prop_assert_eq!(parse_account_path(&path), Some(index));
-        prop_assert!(is_valid_path(&path));
+        prop_assert_eq!(is_valid_path(&path), index < FIRST_HARDENED_INDEX);
 
         // Canonical BIP-44 parser rejects leading zeros, non-hardened segments, and suffixes.
         let leading_zero = format!("m/44'/73404'/0{index}'");
@@ -1714,7 +1222,7 @@ fn prop_slip0010_derivation_determinism_and_path_parser() {
         } else {
             prop_assert!(matches!(
                 derive_with_index(index, &seed),
-                Err(WalletError::NoPublicDerivation)
+                Err(WalletError::IndexRange)
             ));
         }
 
@@ -1787,10 +1295,10 @@ fn prop_argon2id_short_and_standard_salts_t6_rs09() {
 }
 
 #[test]
-fn prop_keyfile_atomic_write_and_defensive_copy_pr258() {
+fn prop_keyfile_atomic_write_and_open_pr258() {
     let cfg = PropConfig::from_env().cases(4);
 
-    check_prop_with("keyfile_atomic_write_and_defensive_copy", cfg, |g| {
+    check_prop_with("keyfile_atomic_write_and_open", cfg, |g| {
         let dir = scratch_dir();
         let ent_len = *g.one_of(&[16usize, 32]);
         let entropy = g.bytes(ent_len..=ent_len);
@@ -1810,14 +1318,14 @@ fn prop_keyfile_atomic_write_and_defensive_copy_pr258() {
             .encrypt(&password)
             .map_err(|e| format!("KeyStore::encrypt failed: {e}"))?;
         kf.path = real_str.clone();
-        kf.write()
+        kf.write("")
             .map_err(|e| format!("KeyFile::write failed: {e}"))?;
 
         // Atomic 0600 regular file with zero leftover temp files.
         require_private_key_file(&real_path);
         require_only_entry(dir.path(), &file_name);
 
-        // Overwrite embedded "Path" with a decoy string on disk -> Manager scan MUST ignore it.
+        // Overwrite embedded "Path" with a decoy string on disk -> Manager MUST ignore it.
         let mut raw_val: Value =
             serde_json::to_value(&kf).map_err(|e| format!("to_value failed: {e}"))?;
         raw_val["Path"] = Value::String("/decoy/serialized/path".to_string());
@@ -1827,58 +1335,16 @@ fn prop_keyfile_atomic_write_and_defensive_copy_pr258() {
         )
         .map_err(|e| format!("write decoy failed: {e}"))?;
 
-        let mut mgr = Manager::new(Config::new(dir.path().to_string_lossy()));
-        mgr.start()
-            .map_err(|e| format!("Manager::start failed: {e}"))?;
-
-        // PR #258 defensive copy: mutating returned KeyFile must NOT affect Manager's cached copy.
-        let mut copy = mgr
-            .get_key_file(&file_name)
-            .map_err(|e| format!("get_key_file failed: {e}"))?;
-        prop_assert_eq!(copy.path.as_str(), real_str.as_str());
-        let orig_cipher = copy.crypto.cipher_data.clone();
-        let orig_nonce = copy.crypto.aes_nonce.clone();
-        let orig_salt = copy.crypto.argon2_params.salt.clone();
-        let orig_addr = copy.base_address;
-
-        copy.path = "/mutated/path".to_string();
-        copy.base_address = ZERO_ADDRESS;
-        copy.crypto.cipher_data[0] ^= 0xff;
-        copy.crypto.aes_nonce[0] ^= 0xff;
-        copy.crypto.argon2_params.salt[0] ^= 0xff;
-
-        let fresh = mgr
-            .get_key_file(&file_name)
-            .map_err(|e| format!("second get_key_file failed: {e}"))?;
-        prop_assert_eq!(fresh.path, real_str);
-        prop_assert_eq!(fresh.base_address, orig_addr);
-        prop_assert_eq!(fresh.crypto.cipher_data, orig_cipher);
-        prop_assert_eq!(fresh.crypto.aes_nonce, orig_nonce);
-        prop_assert_eq!(fresh.crypto.argon2_params.salt, orig_salt);
-
-        // Wrong password fails; right password unlocks and recovers exact entropy.
+        // Wrong password fails; right password opens and recovers exact entropy.
+        let mut mgr = Manager::new(&dir.path().to_string_lossy());
         prop_assert!(matches!(
-            mgr.get_key_file_and_decrypt(&file_name, &wrong_password),
+            mgr.open(&file_name, &wrong_password),
             Err(WalletError::WrongPassword)
         ));
-        mgr.unlock(&file_name, &password)
-            .map_err(|e| format!("unlock failed: {e}"))?;
-        prop_assert!(mgr
-            .is_unlocked(&file_name)
-            .map_err(|e| format!("is_unlocked failed: {e}"))?);
-        let unlocked = mgr
-            .get_key_store(&file_name)
-            .map_err(|e| format!("get_key_store failed: {e}"))?;
-        prop_assert_eq!(unlocked.entropy.as_slice(), entropy.as_slice());
-
-        mgr.lock(&file_name);
-        prop_assert!(!mgr
-            .is_unlocked(&file_name)
-            .map_err(|e| format!("is_unlocked after lock failed: {e}"))?);
-        prop_assert!(matches!(
-            mgr.get_key_store(&file_name),
-            Err(WalletError::KeyStoreLocked)
-        ));
+        let opened = mgr
+            .open(&file_name, &password)
+            .map_err(|e| format!("open failed: {e}"))?;
+        prop_assert_eq!(opened.entropy.as_slice(), entropy.as_slice());
         Ok(())
     });
 }

@@ -10,15 +10,15 @@ use zenon_common::crypto;
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvError, KvRead, KvWrite};
-use zenon_common::types::{Address, Hash, ZenonTokenStandard, HASH_SIZE};
+use zenon_common::types::{Address, Hash, ZenonTokenStandard, ADDRESS_SIZE, HASH_SIZE};
 
-use crate::abi::{go_strings_to_lower, AbiContract, AbiType, GoString};
+use crate::abi::{go_strings_to_lower, peek_payload, AbiContract, AbiType, GoString, WORD_SIZE};
 use crate::constants::{VmError, INITIAL_BRIDGE_ADMINISTRATOR, MIN_UNHALT_DURATION_IN_MOMENTUMS};
 
 use super::error::DefinitionError;
 use super::macros::{
     collect_strict, decode_var_values, get_or_empty, i512_to_wire_bytes, key_with_prefix,
-    or_default_if_nonexistent, scan_prefix,
+    or_default_if_nonexistent,
 };
 use super::serde_helpers::bigint_string;
 
@@ -37,12 +37,11 @@ pub const JSON_BRIDGE: &str = r#"[
 	{"type":"function","name":"ChangeAdministrator","inputs":[{"name":"administrator","type":"address"}]},
 	{"type":"function","name":"ProposeAdministrator","inputs":[{"name":"address","type":"address"}]},
 	{"type":"function","name":"SetAllowKeyGen","inputs":[{"name":"allowKeyGen","type":"bool"}]},
-	{"type":"function","name":"SetRedeemDelay","inputs":[{"name":"redeemDelay","type":"uint64"}]},
 	{"type":"function","name":"SetBridgeMetadata","inputs":[{"name":"metadata","type":"string"}]},
 	{"type":"function","name":"UnwrapToken","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"},{"name":"toAddress","type":"address"},{"name":"tokenAddress","type":"string"},{"name":"amount","type":"uint256"},{"name":"signature","type":"string"}]},
 	{"type":"function","name":"RevokeUnwrapRequest","inputs":[{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"}]},
 	{"type":"function","name":"Redeem","inputs":[{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"}]},
-	{"type":"function","name":"NominateGuardians","inputs":[{"name":"guardians","type":"address[]"}]},
+	{"type":"function","name":"NominateGuardians","inputs":[{"name":"guardiansAddress","type":"address[]"}]},
 	{"type":"function","name":"SetOrchestratorInfo","inputs":[{"name":"windowSize","type":"uint64"},{"name":"keyGenThreshold","type":"uint32"},{"name":"confirmationsToFinality","type":"uint32"},{"name":"estimatedMomentumTime","type":"uint32"}]},
 	{"type":"variable","name":"wrapRequest","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"toAddress","type":"string"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"tokenAddress","type":"string"},{"name":"amount","type":"uint256"},{"name":"fee","type":"uint256"},{"name":"signature","type":"string"},{"name":"creationMomentumHeight","type":"uint64"}]},
 	{"type":"variable","name":"requestPair","inputs":[{"name":"creationMomentumHeight","type":"uint64"}]},
@@ -70,7 +69,6 @@ pub const CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME: &str = "ChangeTssECDSAPubKey";
 pub const SET_ORCHESTRATOR_INFO_METHOD_NAME: &str = "SetOrchestratorInfo";
 pub const SET_NETWORK_METADATA_METHOD_NAME: &str = "SetNetworkMetadata";
 pub const SET_BRIDGE_METADATA_METHOD_NAME: &str = "SetBridgeMetadata";
-pub const SET_REDEEM_DELAY_METHOD_NAME: &str = "SetRedeemDelay";
 
 pub const REQUEST_PAIR_VARIABLE_NAME: &str = "requestPair";
 pub const WRAP_REQUEST_VARIABLE_NAME: &str = "wrapRequest";
@@ -101,9 +99,6 @@ pub static ADDRESS_TY: LazyLock<AbiType> =
     LazyLock::new(|| AbiType::new("address").expect("valid address"));
 pub static STRING_TY: LazyLock<AbiType> =
     LazyLock::new(|| AbiType::new("string").expect("valid string"));
-
-/// Offset in a wrap-request key where the 32-byte request ID starts (`1` prefix byte + `19` decimal digits).
-pub const WRAP_TOKEN_REQUEST_ID_OFFSET: usize = 20;
 
 // === BridgeInfoVariable ===
 
@@ -287,6 +282,18 @@ pub struct NetworkInfo {
 }
 
 impl NetworkInfo {
+    /// What stands for a network that is not stored.
+    pub fn missing() -> Self {
+        Self {
+            network_class: 0,
+            id: 0,
+            name: GoString::new(),
+            contract_address: GoString::new(),
+            metadata: GoString::from("{}"),
+            token_pairs: None,
+        }
+    }
+
     #[inline]
     pub fn token_pairs_slice(&self) -> &[TokenPair] {
         self.token_pairs.as_deref().unwrap_or(&[])
@@ -318,7 +325,7 @@ fn parse_token_pair(raw: &[u8]) -> Result<TokenPair, DefinitionError> {
     })
 }
 
-fn parse_network_info_variable(data: &[u8]) -> Result<NetworkInfo, DefinitionError> {
+pub(super) fn parse_network_info_variable(data: &[u8]) -> Result<NetworkInfo, DefinitionError> {
     let mut vals = decode_var_values(&ABI_BRIDGE, NETWORK_INFO_VARIABLE_NAME, data)?;
     let network_class = abi_next!(vals);
     let id = abi_next!(vals);
@@ -328,8 +335,8 @@ fn parse_network_info_variable(data: &[u8]) -> Result<NetworkInfo, DefinitionErr
     let raw_pairs: Vec<Vec<u8>> = abi_next!(vals);
     let token_pairs = raw_pairs
         .iter()
-        .filter_map(|raw| parse_token_pair(raw).ok())
-        .collect();
+        .map(|raw| parse_token_pair(raw))
+        .collect::<Result<_, _>>()?;
     Ok(NetworkInfo {
         network_class,
         id,
@@ -375,25 +382,7 @@ pub fn get_network_info_variable(
     chain_id: u32,
 ) -> Result<NetworkInfo, DefinitionError> {
     let data = get_or_empty(db, &get_network_info_key(network_class, chain_id))?;
-    or_default_if_nonexistent(parse_network_info_variable(&data), || NetworkInfo {
-        network_class: 0,
-        id: 0,
-        name: GoString::new(),
-        contract_address: GoString::new(),
-        metadata: GoString::from("{}"),
-        token_pairs: None,
-    })
-}
-
-pub fn get_network_list(db: &dyn KvRead) -> Result<Vec<NetworkInfo>, DefinitionError> {
-    let mut list = Vec::new();
-    scan_prefix(db, &NETWORK_INFO_KEY_PREFIX, |_, val| {
-        if let Ok(info) = parse_network_info_variable(val) {
-            list.push(info);
-        }
-        Ok(())
-    })?;
-    Ok(list)
+    or_default_if_nonexistent(parse_network_info_variable(&data), NetworkInfo::missing)
 }
 
 /// Returns the token pair of `zts` on `(network_class, chain_id)`, or `KvError::NotFound`.
@@ -566,12 +555,9 @@ pub fn get_wrap_token_request_key(creation_momentum_height: u64, id: Hash) -> Ve
     )
 }
 
-fn check_wrap_token_request_key(key: &[u8]) -> Result<(), DefinitionError> {
-    if key.len() < WRAP_TOKEN_REQUEST_ID_OFFSET {
-        return Err(DefinitionError::MalformedRequestKey);
-    }
-    Hash::from_bytes(&key[WRAP_TOKEN_REQUEST_ID_OFFSET..])?;
-    Ok(())
+/// The request id is the end of the key: the decimal height in front of it has no fixed width.
+fn wrap_token_request_id(key: &[u8]) -> Option<&[u8]> {
+    (key.len() > HASH_SIZE).then(|| &key[key.len() - HASH_SIZE..])
 }
 
 pub fn parse_wrap_token_request(
@@ -581,9 +567,7 @@ pub fn parse_wrap_token_request(
     if value.is_empty() {
         return Err(VmError::DataNonExistent.into());
     }
-    if key.len() < WRAP_TOKEN_REQUEST_ID_OFFSET {
-        return Err(DefinitionError::MalformedRequestKey);
-    }
+    let id = wrap_token_request_id(key).ok_or(DefinitionError::MalformedRequestKey)?;
     let mut vals = decode_var_values(&ABI_BRIDGE, WRAP_REQUEST_VARIABLE_NAME, value)?;
     Ok(WrapTokenRequest {
         network_class: abi_next!(vals),
@@ -595,8 +579,37 @@ pub fn parse_wrap_token_request(
         fee: abi_next!(vals),
         signature: abi_next!(vals),
         creation_momentum_height: abi_next!(vals),
-        id: Hash::from_bytes(&key[WRAP_TOKEN_REQUEST_ID_OFFSET..])?,
+        id: Hash::from_bytes(id)?,
     })
+}
+
+/// What a list of wrap requests is sorted and filtered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrapTokenRequestHead {
+    pub id: Hash,
+    pub creation_momentum_height: u64,
+    pub is_signed: bool,
+}
+
+/// Reads the head of a wrap request without decoding the rest. `None` if there is none; decoding
+/// then tells why.
+pub fn peek_wrap_token_request(key: &[u8], value: &[u8]) -> Option<WrapTokenRequestHead> {
+    let (words, _) = value.as_chunks::<WORD_SIZE>();
+    let [_, _, _, _, _, _, _, _, height, ..] = words else {
+        return None;
+    };
+    let signature = peek_payload(7 * WORD_SIZE, value)?;
+    Some(WrapTokenRequestHead {
+        id: Hash::from_bytes(wrap_token_request_id(key)?).ok()?,
+        creation_momentum_height: low_u64(height),
+        is_signed: !signature.is_empty(),
+    })
+}
+
+/// A `uint64` as the ABI decoder reads it, whatever is in the rest of the word.
+fn low_u64(word: &[u8; WORD_SIZE]) -> u64 {
+    let (_, low) = word.split_last_chunk().expect("a word has 32 bytes");
+    u64::from_be_bytes(*low)
 }
 
 pub fn get_wrap_token_request_by_id(
@@ -612,35 +625,35 @@ pub fn get_wrap_token_requests(db: &dyn KvRead) -> Result<Vec<WrapTokenRequest>,
     collect_strict(db, &WRAP_TOKEN_REQUEST_KEY_PREFIX, parse_wrap_token_request)
 }
 
-pub fn scan_wrap_token_requests<F>(db: &dyn KvRead, visit: F) -> Result<(), DefinitionError>
-where
-    F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
-{
-    scan_entries(
-        db,
-        &WRAP_TOKEN_REQUEST_KEY_PREFIX,
-        check_wrap_token_request_key,
-        visit,
-    )
-}
-
-fn scan_entries<C, F>(
+/// Walks the wrap requests in key order, newest height first. A key too short to hold an id is
+/// no request; an empty value fails the walk. `check` is called first and again before anything is
+/// made of an entry; its error ends the walk.
+pub fn scan_wrap_token_requests<E, C, F>(
     db: &dyn KvRead,
-    prefix: &[u8],
-    check_key: C,
+    mut check: C,
     mut visit: F,
-) -> Result<(), DefinitionError>
+) -> Result<(), E>
 where
-    C: Fn(&[u8]) -> Result<(), DefinitionError>,
-    F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
+    E: From<DefinitionError>,
+    C: FnMut() -> Result<(), E>,
+    F: FnMut(&[u8], &[u8]) -> Result<(), E>,
 {
-    scan_prefix(db, prefix, |key, val| {
-        if val.is_empty() {
-            return Err(VmError::DataNonExistent.into());
+    check()?;
+    for item in db
+        .iter_prefix(&WRAP_TOKEN_REQUEST_KEY_PREFIX)
+        .map_err(DefinitionError::from)?
+    {
+        check()?;
+        let (key, value) = item.map_err(DefinitionError::from)?;
+        if wrap_token_request_id(&key).is_none() {
+            continue;
         }
-        check_key(key)?;
-        visit(key, val)
-    })
+        if value.is_empty() {
+            return Err(DefinitionError::from(VmError::DataNonExistent).into());
+        }
+        visit(&key, &value)?;
+    }
+    Ok(())
 }
 
 // === UnwrapTokenRequest ===
@@ -702,11 +715,17 @@ pub fn get_unwrap_token_request_key(transaction_hash: Hash, log_index: u32) -> V
     )
 }
 
-fn check_unwrap_token_request_key(key: &[u8]) -> Result<(), DefinitionError> {
-    if key.len() < 1 + HASH_SIZE + 4 {
+/// The transaction hash and the log index in a key. What follows them does not matter.
+fn unwrap_token_request_id(key: &[u8]) -> Result<(Hash, u32), DefinitionError> {
+    let id = key.get(1..).and_then(<[u8]>::split_first_chunk);
+    let Some((hash, [a, b, c, d, ..])) = id else {
         return Err(DefinitionError::MalformedRequestKey);
-    }
-    Ok(())
+    };
+    let hash: &[u8; HASH_SIZE] = hash;
+    Ok((
+        Hash::from_bytes(hash)?,
+        u32::from_be_bytes([*a, *b, *c, *d]),
+    ))
 }
 
 pub fn parse_unwrap_token_request(
@@ -716,7 +735,7 @@ pub fn parse_unwrap_token_request(
     if value.is_empty() {
         return Err(VmError::DataNonExistent.into());
     }
-    check_unwrap_token_request_key(key)?;
+    let (transaction_hash, log_index) = unwrap_token_request_id(key)?;
     let mut vals = decode_var_values(&ABI_BRIDGE, UNWRAP_REQUEST_VARIABLE_NAME, value)?;
     let registration_momentum_height = abi_next!(vals);
     let network_class = abi_next!(vals);
@@ -728,8 +747,6 @@ pub fn parse_unwrap_token_request(
     let signature = abi_next!(vals);
     let redeemed = abi_next!(vals);
     let revoked = abi_next!(vals);
-    let transaction_hash = Hash::from_bytes(&key[1..1 + HASH_SIZE])?;
-    let log_index = u32::from_be_bytes(key[1 + HASH_SIZE..1 + HASH_SIZE + 4].try_into().unwrap());
     Ok(UnwrapTokenRequest {
         registration_momentum_height,
         network_class,
@@ -743,6 +760,41 @@ pub fn parse_unwrap_token_request(
         signature,
         redeemed,
         revoked,
+    })
+}
+
+/// What a list of unwrap requests is sorted and filtered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnwrapTokenRequestHead<'a> {
+    pub registration_momentum_height: u64,
+    pub transaction_hash: Hash,
+    pub log_index: u32,
+    pub network_class: u32,
+    pub chain_id: u32,
+    pub to_address: Address,
+    pub token_address: &'a [u8],
+}
+
+/// Reads the head of an unwrap request without decoding the rest, as [`peek_wrap_token_request`]
+/// does.
+pub fn peek_unwrap_token_request<'a>(
+    key: &[u8],
+    value: &'a [u8],
+) -> Option<UnwrapTokenRequestHead<'a>> {
+    let (words, _) = value.as_chunks::<WORD_SIZE>();
+    let [height, class, chain, to_address, _, _, _, _, _, _, ..] = words else {
+        return None;
+    };
+    let token_address = peek_payload(4 * WORD_SIZE, value)?;
+    let (transaction_hash, log_index) = unwrap_token_request_id(key).ok()?;
+    Some(UnwrapTokenRequestHead {
+        registration_momentum_height: low_u64(height),
+        transaction_hash,
+        log_index,
+        network_class: low_u64(class) as u32,
+        chain_id: low_u64(chain) as u32,
+        to_address: Address::from_bytes(&to_address[WORD_SIZE - ADDRESS_SIZE..]).ok()?,
+        token_address,
     })
 }
 
@@ -765,16 +817,30 @@ pub fn get_unwrap_token_requests(
     )
 }
 
-pub fn scan_unwrap_token_requests<F>(db: &dyn KvRead, visit: F) -> Result<(), DefinitionError>
+/// Walks the unwrap requests in key order, by transaction hash and log index. Keys too short to
+/// hold both and empty values are skipped. `check` is called as in [`scan_wrap_token_requests`].
+pub fn scan_unwrap_token_requests<E, C, F>(
+    db: &dyn KvRead,
+    mut check: C,
+    mut visit: F,
+) -> Result<(), E>
 where
-    F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
+    E: From<DefinitionError>,
+    C: FnMut() -> Result<(), E>,
+    F: FnMut(&[u8], &[u8]) -> Result<(), E>,
 {
-    scan_entries(
-        db,
-        &UNWRAP_TOKEN_REQUEST_KEY_PREFIX,
-        check_unwrap_token_request_key,
-        visit,
-    )
+    check()?;
+    for item in db
+        .iter_prefix(&UNWRAP_TOKEN_REQUEST_KEY_PREFIX)
+        .map_err(DefinitionError::from)?
+    {
+        check()?;
+        let (key, value) = item.map_err(DefinitionError::from)?;
+        if unwrap_token_request_id(&key).is_ok() && !value.is_empty() {
+            visit(&key, &value)?;
+        }
+    }
+    Ok(())
 }
 
 // === OrchestratorInfo ===

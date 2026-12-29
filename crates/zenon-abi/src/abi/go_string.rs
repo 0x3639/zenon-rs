@@ -8,7 +8,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::go_json::push_go_utf8_lossy;
 
@@ -25,27 +27,25 @@ pub fn go_utf8_lossy(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// Maps each Unicode scalar value with 1:1 simple lowercase matching Go `strings.ToLower`
-/// (`strings.Map(unicode.ToLower, s)`): `U+0130` (`İ`) -> `'i'`, `U+03A3` (`Σ`) -> `'σ'` everywhere,
-/// and never expands a scalar into multiple code points.
-pub fn go_strings_to_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            out.push(c.to_ascii_lowercase());
-        } else if c == '\u{0130}' {
-            out.push('i');
-        } else {
-            let mut lower = c.to_lowercase();
-            let first = lower.next().unwrap_or(c);
-            out.push(if lower.next().is_some() { c } else { first });
+/// The JSON string Go's encoder writes for bytes that are not valid UTF-8. Go escapes each bad
+/// byte as `\ufffd` but copies a real U+FFFD as is, so replacing first and encoding after would
+/// give other bytes.
+fn go_json_string(bytes: &[u8]) -> Result<Box<RawValue>, serde_json::Error> {
+    let mut json = String::with_capacity(bytes.len() + 2);
+    json.push('"');
+    for chunk in bytes.utf8_chunks() {
+        let quoted = serde_json::to_string(chunk.valid())?;
+        json.push_str(&quoted[1..quoted.len() - 1]);
+        for _ in chunk.invalid() {
+            json.push_str("\\ufffd");
         }
     }
-    out
+    json.push('"');
+    RawValue::from_string(json)
 }
 
-/// Arbitrary-byte Go `string` preserving exact raw bytes on-chain while serializing to JSON via
-/// Go-compatible lossy UTF-8 replacement (`\u{FFFD}` per invalid byte).
+/// Arbitrary-byte Go `string` preserving exact raw bytes on-chain. In JSON every invalid UTF-8
+/// byte becomes the escape `\ufffd`, as Go's encoder writes it.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoString(pub Vec<u8>);
 
@@ -97,7 +97,12 @@ impl fmt::Display for GoString {
 
 impl Serialize for GoString {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string_lossy())
+        match self.as_str() {
+            Ok(s) => serializer.serialize_str(s),
+            Err(_) => go_json_string(&self.0)
+                .map_err(S::Error::custom)?
+                .serialize(serializer),
+        }
     }
 }
 

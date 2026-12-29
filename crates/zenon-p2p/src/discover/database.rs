@@ -1,31 +1,44 @@
-//! Persistent and in-memory discovery node database (`p2p/discover/database.go`).
+//! Bounded store of discovery identities and their bonds (go-zenon-v1
+//! `internal/p2p/legacy/nodedb.go`).
 //!
-//! Locking discipline (`OWNERSHIP.tsv` row 33):
-//! - `seeder_mu` orders `query_seeds` against `close()`: `close()` holds `seeder_mu`
-//!   across expiry thread join + store close so no batch iterates over a closed store.
-//! - `mu` (`RwLock`) orders `expire_node` (write lock) against writers (read lock), so a
-//!   concurrent bond is either observed by the sweep or persisted after the sweep finishes
-//!   deleting that identity.
-//! - `bonded` (`AtomicBool`) protects stored node records from expiration until the first
-//!   successful bond.
+//! The number of stored identities is bounded. Each one is charged to the IP that bonded it: a
+//! new identity on an IP that already holds [`MAX_NODES_PER_IP`] replaces the least recently
+//! active one there, so a host churning fresh keys only recycles its own slots. At
+//! [`MAX_NODES`], a new identity replaces the least recently active one of the largest origin
+//! group (IPv4 /16, IPv6 /48), counting the newcomer, so a flood from one network evicts itself
+//! first. Protected seeds are never evicted.
+//!
+//! A port-verified bond is the endpoint a PONG came back from together with its time. It counts
+//! only while the stored record still names that endpoint. Every bond change gets a fresh
+//! in-memory generation, so a caller can tell that a bond it read earlier has been replaced.
+//!
+//! The store lives in RAM and is persisted as one [`AtomicSnapFile`], so a snapshot never holds
+//! half a write.
+//!
+//! Locking discipline (`OWNERSHIP.tsv` row 33): `state` is a sync mutex held for in-memory work
+//! only. `flush_mu` admits one snapshot writer at a time and is taken before `state`; the file
+//! is written with `state` released. `NodeDb` never calls back into discovery, so callers may
+//! hold their own locks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::hash::Hash;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::DirLock;
 use zenon_common::logs::targets;
-use zenon_common::sync::{Condvar, Mutex, RwLock};
-use zenon_common::{zdebug, zerror, zwarn};
+use zenon_common::sync::Mutex;
+use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
 
-use super::node::{Node, NodeId};
+use super::clock::Clock;
+use super::node::{ip_from_bytes, ip_to_bytes, normalize_ip, Node, NodeId};
+use super::udp::DiscoverError;
 use crate::message::{RlpDecode, RlpEncode};
 use crate::peer_error::P2pError;
 
@@ -33,15 +46,27 @@ const NODEDB_SNAP_FILE: &str = "nodedb.snap";
 const NODEDB_LOCK_FILE: &str = "ZENON.LOCK";
 const NODEDB_SNAP_VERSION: u32 = 1;
 
+/// Schema version stored under [`NODE_DB_VERSION_KEY`]. Another version drops every record.
+const NODE_DB_VERSION: i64 = 4;
+/// Age at which an identity's last PONG, or unanswered PING, expires it.
 pub const NODE_DB_NODE_EXPIRATION: Duration = Duration::from_secs(24 * 60 * 60);
-pub const NODE_DB_CLEANUP_CYCLE: Duration = Duration::from_secs(60 * 60);
+/// Most identities stored: a completely full routing table (16 x 256).
+pub const MAX_NODES: usize = 4096;
+/// Most identities stored per public IPv4 address or IPv6 /64. Loopback, private and link-local
+/// addresses and protected seeds are exempt.
+pub const MAX_NODES_PER_IP: usize = 16;
+/// Consecutive FINDNODE failures that remove an identity.
+pub const MAX_FIND_FAILS: i64 = 5;
 
-pub const NODE_DB_VERSION_KEY: &[u8] = b"version";
-pub const NODE_DB_ITEM_PREFIX: &[u8] = b"n:";
-pub const NODE_DB_DISCOVER_ROOT: &str = ":discover";
-pub const NODE_DB_DISCOVER_PING: &str = ":discover:lastping";
-pub const NODE_DB_DISCOVER_PONG: &str = ":discover:lastpong";
-pub const NODE_DB_DISCOVER_FIND_FAILS: &str = ":discover:findfail";
+const NODE_DB_VERSION_KEY: &[u8] = b"version";
+const NODE_DB_ITEM_PREFIX: &[u8] = b"n:";
+const DISCOVER: &str = ":discover";
+const LAST_PING: &str = ":lastping";
+const LAST_PONG: &str = ":lastpong";
+const BOND_IP: &str = ":bondip";
+const BOND_PORT: &str = ":bondport";
+const PEER_TCP: &str = ":peertcp";
+const FIND_FAILS: &str = ":findfail";
 
 /// Go `encoding/binary.PutVarint` (signed zigzag varint).
 pub fn encode_signed_varint(v: i64) -> Vec<u8> {
@@ -96,704 +121,875 @@ pub fn make_key(id: NodeId, field: &str) -> Vec<u8> {
     key
 }
 
-/// Splits a `nodeDB` key into `(NodeId, field)` matching Go `splitKey`.
-pub fn split_key(key: &[u8]) -> (NodeId, String) {
-    if !key.starts_with(NODE_DB_ITEM_PREFIX) || key.len() < NODE_DB_ITEM_PREFIX.len() + 64 {
-        return (NodeId::ZERO, String::from_utf8_lossy(key).into_owned());
+/// Splits `n:<id>:<field>` into the id and `:<field>`; `None` for any other key (go-zenon-v1
+/// `splitNodeKey`).
+pub fn split_key(key: &[u8]) -> Option<(NodeId, String)> {
+    let (id, field) = key
+        .strip_prefix(NODE_DB_ITEM_PREFIX)?
+        .split_first_chunk::<64>()?;
+    if field.len() < 2 || field[0] != b':' {
+        return None;
     }
-    let item = &key[NODE_DB_ITEM_PREFIX.len()..];
-    let mut id = [0u8; 64];
-    id.copy_from_slice(&item[..64]);
-    let field = String::from_utf8_lossy(&item[64..]).into_owned();
-    (NodeId(id), field)
+    Some((NodeId(*id), String::from_utf8_lossy(field).into_owned()))
 }
 
-fn encode_kv_map(map: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Vec<u8>, StoreError> {
-    let count = u32::try_from(map.len())
-        .map_err(|_| StoreError::InvalidArgument("nodedb entry count exceeds u32::MAX".into()))?;
-    let mut out = Vec::with_capacity(4 + map.len() * 64);
-    out.extend_from_slice(&count.to_le_bytes());
-    for (k, v) in map {
-        let klen = u32::try_from(k.len())
-            .map_err(|_| StoreError::InvalidArgument("nodedb key exceeds u32::MAX".into()))?;
-        let vlen = u32::try_from(v.len())
-            .map_err(|_| StoreError::InvalidArgument("nodedb value exceeds u32::MAX".into()))?;
-        out.extend_from_slice(&klen.to_le_bytes());
-        out.extend_from_slice(k);
-        out.extend_from_slice(&vlen.to_le_bytes());
-        out.extend_from_slice(v);
-    }
-    Ok(out)
+/// Capacity bounds of a [`NodeDb`].
+#[derive(Clone, Copy, Debug)]
+pub struct NodeDbLimits {
+    pub max_nodes: usize,
+    pub max_nodes_per_ip: usize,
 }
 
-fn decode_kv_map(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StoreError> {
-    if bytes.len() < 4 {
-        return Err(StoreError::Corrupt(
-            "nodedb snapshot truncated header".into(),
-        ));
-    }
-    let count = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")) as usize;
-    let mut pos = 4usize;
-    let mut map = BTreeMap::new();
-    for _ in 0..count {
-        if pos + 4 > bytes.len() {
-            return Err(StoreError::Corrupt(
-                "nodedb snapshot truncated key len".into(),
-            ));
-        }
-        let klen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
-        pos += 4;
-        if pos + klen > bytes.len() {
-            return Err(StoreError::Corrupt("nodedb snapshot truncated key".into()));
-        }
-        let key = bytes[pos..pos + klen].to_vec();
-        pos += klen;
-        if pos + 4 > bytes.len() {
-            return Err(StoreError::Corrupt(
-                "nodedb snapshot truncated val len".into(),
-            ));
-        }
-        let vlen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
-        pos += 4;
-        if pos + vlen > bytes.len() {
-            return Err(StoreError::Corrupt("nodedb snapshot truncated val".into()));
-        }
-        let val = bytes[pos..pos + vlen].to_vec();
-        pos += vlen;
-        map.insert(key, val);
-    }
-    if pos != bytes.len() {
-        return Err(StoreError::Corrupt("nodedb snapshot trailing bytes".into()));
-    }
-    Ok(map)
-}
-
-/// Coalesced flush interval for persistent `NodeDb` snapshots (avoids per-ping/pong fsync).
-const NODEDB_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-
-struct KvStoreInner {
-    map: BTreeMap<Vec<u8>, Vec<u8>>,
-    snap_path: Option<PathBuf>,
-    _lock: Option<DirLock>,
-    dirty: bool,
-    last_flush: Instant,
-    closed: bool,
-}
-
-impl KvStoreInner {
-    fn flush(&mut self) -> Result<(), StoreError> {
-        if let Some(ref path) = self.snap_path {
-            let encoded = encode_kv_map(&self.map)?;
-            AtomicSnapFile::save(path, NODEDB_SNAP_VERSION, &encoded)?;
-        }
-        self.dirty = false;
-        self.last_flush = Instant::now();
-        Ok(())
-    }
-
-    fn flush_if_due(&mut self) -> Result<(), StoreError> {
-        if self.dirty && self.last_flush.elapsed() >= NODEDB_FLUSH_INTERVAL {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    fn flush_if_dirty(&mut self) -> Result<(), StoreError> {
-        if self.dirty {
-            self.flush()?;
-        }
-        Ok(())
-    }
-}
-
-struct NodeKv {
-    inner: RwLock<KvStoreInner>,
-    alive_iters: AtomicI32,
-}
-
-impl Drop for NodeKv {
-    fn drop(&mut self) {
-        let mut g = self.inner.write();
-        if !g.closed {
-            let _ = g.flush_if_dirty();
+impl Default for NodeDbLimits {
+    fn default() -> Self {
+        Self {
+            max_nodes: MAX_NODES,
+            max_nodes_per_ip: MAX_NODES_PER_IP,
         }
     }
 }
 
-impl NodeKv {
-    fn memory() -> Arc<Self> {
-        Arc::new(Self {
-            inner: RwLock::new(KvStoreInner {
-                map: BTreeMap::new(),
-                snap_path: None,
-                _lock: None,
-                dirty: false,
-                last_flush: Instant::now(),
-                closed: false,
-            }),
-            alive_iters: AtomicI32::new(0),
-        })
+/// What an identity is charged to under the per-IP limit. `Unknown` collects the identities
+/// without a usable IP and is limited like a single host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum HostKey {
+    #[default]
+    Unknown,
+    V4([u8; 4]),
+    /// The /64 a single host typically controls.
+    V6([u8; 8]),
+}
+
+/// Eviction diversity group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum OriginGroup {
+    #[default]
+    Unknown,
+    /// /16
+    V4([u8; 2]),
+    /// /48
+    V6([u8; 6]),
+}
+
+fn prefix<const N: usize>(octets: &[u8]) -> [u8; N] {
+    std::array::from_fn(|i| octets[i])
+}
+
+/// Least recently active first; the persisted second, then write order, then identity.
+type Age = (i64, u64, NodeId);
+
+/// Everything stored about one identity. Times are Unix seconds, 0 when absent.
+#[derive(Clone, Debug, Default)]
+struct Entry {
+    node: Option<Node>,
+    last_ping: i64,
+    last_pong: i64,
+    find_fails: i64,
+    /// Endpoint of the last PONG. The port is 0 when unknown (a record written before ports
+    /// were verified).
+    bond_ip: Option<IpAddr>,
+    bond_port: u16,
+    /// TCP port the peer itself signed, 0 when unknown.
+    peer_tcp: u16,
+
+    // In memory only.
+    /// Bond generation, 0 when the bond has not changed since the store was opened.
+    generation: u64,
+    seq: u64,
+    protected: bool,
+    capped: bool,
+    host: HostKey,
+    group: OriginGroup,
+}
+
+impl Entry {
+    /// The IP the identity is charged to: the one that completed its bond, else its record's.
+    /// An unspecified address identifies no host.
+    fn accounting_ip(&self) -> Option<IpAddr> {
+        [self.bond_ip, self.node.as_ref().map(|n| n.ip)]
+            .into_iter()
+            .flatten()
+            .find(|ip| !ip.is_unspecified())
     }
 
-    fn persistent(map: BTreeMap<Vec<u8>, Vec<u8>>, snap_path: PathBuf, lock: DirLock) -> Arc<Self> {
-        Arc::new(Self {
-            inner: RwLock::new(KvStoreInner {
-                map,
-                snap_path: Some(snap_path),
-                _lock: Some(lock),
-                dirty: false,
-                last_flush: Instant::now(),
-                closed: false,
-            }),
-            alive_iters: AtomicI32::new(0),
-        })
-    }
-
-    fn get(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
-        let g = self.inner.read();
-        if g.closed {
-            return Err(StoreError::Closed);
-        }
-        g.map.get(key).cloned().ok_or(StoreError::NotFound)
-    }
-
-    fn has(&self, key: &[u8]) -> Result<bool, StoreError> {
-        let g = self.inner.read();
-        if g.closed {
-            return Err(StoreError::Closed);
-        }
-        Ok(g.map.contains_key(key))
-    }
-
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
-        let mut g = self.inner.write();
-        if g.closed {
-            return Err(StoreError::Closed);
-        }
-        g.map.insert(key.to_vec(), value.to_vec());
-        g.dirty = true;
-        g.flush_if_due()
-    }
-
-    fn delete(&self, key: &[u8]) -> Result<(), StoreError> {
-        let mut g = self.inner.write();
-        if g.closed {
-            return Err(StoreError::Closed);
-        }
-        if g.map.remove(key).is_some() {
-            g.dirty = true;
-            g.flush_if_due()?;
-        }
-        Ok(())
-    }
-
-    fn close(&self) -> Result<(), StoreError> {
-        let mut g = self.inner.write();
-        if g.closed {
-            return Err(StoreError::Closed);
-        }
-        let _ = g.flush_if_dirty();
-        g.closed = true;
-        g._lock = None;
-        Ok(())
-    }
-
-    fn new_iterator(self: &Arc<Self>, prefix: &[u8]) -> TrackedIter {
-        self.alive_iters.fetch_add(1, Ordering::AcqRel);
-        let g = self.inner.read();
-        let inner = if g.closed {
-            IterInner::Err(Some(StoreError::Closed))
-        } else {
-            let entries: Vec<(Vec<u8>, Vec<u8>)> = g
-                .map
-                .iter()
-                .filter(|(k, _)| k.starts_with(prefix))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            IterInner::Mem {
-                entries,
-                idx: 0,
-                current: None,
-            }
+    fn classify(&mut self, protected: bool) {
+        let ip = self.accounting_ip();
+        (self.host, self.group) = match ip {
+            None => (HostKey::Unknown, OriginGroup::Unknown),
+            Some(IpAddr::V4(ip)) => (
+                HostKey::V4(ip.octets()),
+                OriginGroup::V4(prefix(&ip.octets())),
+            ),
+            Some(IpAddr::V6(ip)) => (
+                HostKey::V6(prefix(&ip.octets())),
+                OriginGroup::V6(prefix(&ip.octets())),
+            ),
         };
-        TrackedIter {
-            kv: Arc::clone(self),
-            inner,
+        self.protected = protected;
+        self.capped = !protected && !ip.is_some_and(is_exempt_ip);
+    }
+
+    fn age(&self, id: NodeId) -> Age {
+        (self.last_ping.max(self.last_pong).max(0), self.seq, id)
+    }
+
+    /// Reports whether record and bond both name the endpoint `(ip, port)`.
+    fn is_bonded_at(&self, ip: IpAddr, port: u16) -> bool {
+        port != 0
+            && self.bond_port == port
+            && self.bond_ip == Some(ip)
+            && self
+                .node
+                .as_ref()
+                .is_some_and(|n| n.ip == ip && n.udp == port)
+    }
+
+    /// The stored record, if it is the exact endpoint of a PONG received within `max_age`.
+    fn bonded(&self, now: SystemTime, max_age: Duration) -> Option<&Node> {
+        let node = self.node.as_ref()?;
+        (self.is_bonded_at(node.ip, node.udp) && self.pong_within(now, max_age)).then_some(node)
+    }
+
+    fn pong_within(&self, now: SystemTime, max_age: Duration) -> bool {
+        self.last_pong > 0 && elapsed(now, self.last_pong).is_some_and(|age| age < max_age)
+    }
+
+    fn apply_field(&mut self, id: NodeId, field: &str, value: &[u8]) {
+        let int = || decode_signed_varint(value).unwrap_or(0);
+        let port = || u16::try_from(int()).unwrap_or(0);
+        match field {
+            DISCOVER => self.node = decode_node(value).filter(|n| n.id == id),
+            // Earlier zenon-rs snapshots nest these fields under ":discover".
+            LAST_PING | ":discover:lastping" => self.last_ping = int(),
+            LAST_PONG | ":discover:lastpong" => self.last_pong = int(),
+            FIND_FAILS | ":discover:findfail" => self.find_fails = int(),
+            BOND_IP => {
+                self.bond_ip = ip_from_bytes(value).ok().filter(|_| !value.is_empty());
+            }
+            BOND_PORT => self.bond_port = port(),
+            PEER_TCP => self.peer_tcp = port(),
+            _ => {}
         }
     }
 
-    #[cfg(test)]
-    fn alive_iterators(&self) -> i32 {
-        self.alive_iters.load(Ordering::Acquire)
+    /// The stored fields in key order.
+    fn fields(&self) -> impl Iterator<Item = (&'static str, Vec<u8>)> {
+        let int = |field, v: i64| (v != 0).then(|| (field, encode_signed_varint(v)));
+        [
+            self.bond_ip.map(|ip| (BOND_IP, ip_to_bytes(ip))),
+            int(BOND_PORT, self.bond_port.into()),
+            self.node.as_ref().map(|n| (DISCOVER, n.rlp_to_vec())),
+            int(FIND_FAILS, self.find_fails),
+            int(LAST_PING, self.last_ping),
+            int(LAST_PONG, self.last_pong),
+            int(PEER_TCP, self.peer_tcp.into()),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
-enum IterInner {
-    Mem {
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
-        idx: usize,
-        current: Option<usize>,
-    },
-    Err(Option<StoreError>),
+/// Time since the Unix second `sec`, `None` when it lies in the future.
+fn elapsed(now: SystemTime, sec: i64) -> Option<Duration> {
+    let then = UNIX_EPOCH.checked_add(Duration::from_secs(sec.max(0) as u64))?;
+    now.duration_since(then).ok()
 }
 
-struct TrackedIter {
-    kv: Arc<NodeKv>,
-    inner: IterInner,
+fn unix_secs(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
-impl TrackedIter {
-    fn next(&mut self) -> bool {
-        match &mut self.inner {
-            IterInner::Mem {
-                entries,
-                idx,
-                current,
-            } => {
-                if *idx < entries.len() {
-                    *current = Some(*idx);
-                    *idx += 1;
-                    true
-                } else {
-                    *current = None;
-                    false
+/// Decodes a stored record, rejecting an identity no peer can have.
+fn decode_node(mut raw: &[u8]) -> Option<Node> {
+    let node = Node::rlp_decode(&mut raw).ok()?;
+    (raw.is_empty() && node.id.pubkey().is_ok()).then_some(node)
+}
+
+/// Addresses that many honest identities may share: a devnet host or a LAN.
+pub(crate) fn is_exempt_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.octets()[..3] == [224, 0, 0]
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.segments()[0] & 0xff0f == 0xff02
+        }
+    }
+}
+
+struct State {
+    closed: bool,
+    /// Set while `entries` holds changes the snapshot lacks.
+    dirty: bool,
+    limits: NodeDbLimits,
+    entries: BTreeMap<NodeId, Entry>,
+    /// Identities counted against the per-IP limit.
+    by_host: HashMap<HostKey, BTreeSet<Age>>,
+    /// Evictable (unprotected) identities.
+    by_group: HashMap<OriginGroup, BTreeSet<Age>>,
+    protected: HashSet<NodeId>,
+    seq: u64,
+    /// Last bond generation handed out; never reused.
+    last_generation: u64,
+}
+
+fn insert_age<K: Eq + Hash>(index: &mut HashMap<K, BTreeSet<Age>>, key: K, age: Age) {
+    index.entry(key).or_default().insert(age);
+}
+
+fn remove_age<K: Eq + Hash>(index: &mut HashMap<K, BTreeSet<Age>>, key: K, age: &Age) {
+    if let Some(set) = index.get_mut(&key) {
+        set.remove(age);
+        if set.is_empty() {
+            index.remove(&key);
+        }
+    }
+}
+
+impl State {
+    fn new(limits: NodeDbLimits, protected: &[NodeId]) -> Self {
+        Self {
+            closed: false,
+            dirty: false,
+            limits,
+            entries: BTreeMap::new(),
+            by_host: HashMap::new(),
+            by_group: HashMap::new(),
+            protected: protected.iter().copied().collect(),
+            seq: 0,
+            last_generation: 0,
+        }
+    }
+
+    /// Indexes persisted entries, trimming a store written without bounds (or larger ones).
+    fn load(&mut self, stored: StoredEntries) {
+        let mut trimmed = 0;
+        for (id, mut entry) in stored {
+            self.seq += 1;
+            entry.seq = self.seq;
+            entry.classify(self.protected.contains(&id));
+            let (host, capped) = (entry.host, entry.capped);
+            self.link(id, entry);
+            if capped {
+                let set = &self.by_host[&host];
+                if set.len() > self.limits.max_nodes_per_ip {
+                    if let Some(&(_, _, oldest)) = set.first() {
+                        self.remove(oldest);
+                        trimmed += 1;
+                    }
                 }
             }
-            IterInner::Err(_) => false,
+            if self.entries.len() >= 2 * self.limits.max_nodes {
+                trimmed += self.trim();
+            }
         }
+        trimmed += self.trim();
+        self.dirty |= trimmed > 0;
     }
 
-    fn key(&self) -> Option<&[u8]> {
-        match &self.inner {
-            IterInner::Mem {
-                entries, current, ..
-            } => current.map(|i| entries[i].0.as_slice()),
-            IterInner::Err(_) => None,
+    fn link(&mut self, id: NodeId, entry: Entry) {
+        let age = entry.age(id);
+        if !entry.protected {
+            insert_age(&mut self.by_group, entry.group, age);
         }
+        if entry.capped {
+            insert_age(&mut self.by_host, entry.host, age);
+        }
+        self.entries.insert(id, entry);
     }
 
-    fn error(&self) -> Option<StoreError> {
-        match &self.inner {
-            IterInner::Mem { .. } => None,
-            IterInner::Err(e) => e.as_ref().map(clone_store_error),
+    fn remove(&mut self, id: NodeId) -> Option<Entry> {
+        let entry = self.entries.remove(&id)?;
+        let age = entry.age(id);
+        if !entry.protected {
+            remove_age(&mut self.by_group, entry.group, &age);
         }
+        if entry.capped {
+            remove_age(&mut self.by_host, entry.host, &age);
+        }
+        Some(entry)
+    }
+
+    /// Returns the identities to evict so that `next`, the new state of `id`, fits the limits.
+    fn admit(&self, id: NodeId, next: &Entry) -> Result<Vec<Age>, DiscoverError> {
+        let cur = self.entries.get(&id);
+        let mut victims: Vec<Age> = Vec::new();
+
+        // Only checked when the identity starts being charged to this IP.
+        if next.capped && !cur.is_some_and(|c| c.capped && c.host == next.host) {
+            if let Some(set) = self.by_host.get(&next.host) {
+                let excess = (set.len() + 1).saturating_sub(self.limits.max_nodes_per_ip);
+                victims.extend(set.iter().take(excess));
+            }
+        }
+        // Only a new identity grows the store.
+        if cur.is_none() {
+            while self.entries.len() + 1 - victims.len() > self.limits.max_nodes {
+                victims.push(
+                    self.global_victim(next, &victims)
+                        .ok_or(DiscoverError::NodeDbFull)?,
+                );
+            }
+        }
+        Ok(victims)
+    }
+
+    /// Picks the least recently active identity of the largest origin group, counting the
+    /// newcomer in its own group. Among equally large groups the older candidate loses.
+    fn global_victim(&self, incoming: &Entry, chosen: &[Age]) -> Option<Age> {
+        let mut best: Option<(usize, Age)> = None;
+        for (group, set) in &self.by_group {
+            let Some(oldest) = set.iter().find(|age| !chosen.contains(age)) else {
+                continue;
+            };
+            let taken = chosen.iter().filter(|age| set.contains(age)).count();
+            let newcomer = !incoming.protected && *group == incoming.group;
+            let size = set.len() - taken + usize::from(newcomer);
+            if best.is_none_or(|(s, age)| size > s || (size == s && *oldest < age)) {
+                best = Some((size, *oldest));
+            }
+        }
+        best.map(|(_, age)| age)
+    }
+
+    /// Evicts down to the global limit in one step and returns how many went. Every origin group
+    /// keeps its most recently active identities up to a common level, so the largest groups
+    /// shrink first.
+    fn trim(&mut self) -> usize {
+        let evictable: usize = self.by_group.values().map(BTreeSet::len).sum();
+        let budget = self
+            .limits
+            .max_nodes
+            .saturating_sub(self.entries.len() - evictable);
+        if evictable <= budget {
+            return 0;
+        }
+        let kept = |level: usize| -> usize {
+            let sizes = self.by_group.values().map(BTreeSet::len);
+            sizes.map(|size| size.min(level)).sum()
+        };
+        let mut level = 0;
+        while kept(level + 1) <= budget {
+            level += 1;
+        }
+        let spare = budget - kept(level);
+
+        // The first identity of each group above the level competes for the spare places.
+        let mut boundary: Vec<Age> = Vec::new();
+        let mut victims: Vec<Age> = Vec::new();
+        for set in self.by_group.values() {
+            let mut above = set.iter().rev().skip(level);
+            boundary.extend(above.next());
+            victims.extend(above);
+        }
+        boundary.sort_unstable_by(|a, b| b.cmp(a));
+        victims.extend(boundary.drain(spare..));
+        for (_, _, id) in &victims {
+            self.remove(*id);
+        }
+        victims.len()
+    }
+
+    /// Applies `mutate` to a copy of `id`'s entry and stores it, evicting whatever the limits
+    /// require. An error changes nothing. `touch` marks the write as activity of the identity.
+    fn write(
+        &mut self,
+        id: NodeId,
+        touch: bool,
+        mutate: impl FnOnce(&mut Entry),
+    ) -> Result<(), DiscoverError> {
+        let cur = self.entries.get(&id);
+        let new = cur.is_none();
+        let mut next = cur.cloned().unwrap_or_default();
+        mutate(&mut next);
+        next.classify(self.protected.contains(&id));
+        for (_, _, victim) in self.admit(id, &next)? {
+            self.remove(victim);
+        }
+        if touch || new {
+            self.seq += 1;
+            next.seq = self.seq;
+        }
+        self.remove(id);
+        self.link(id, next);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Reports whether `generation` is still `id`'s bond and names the endpoint `(ip, port)`.
+    fn bond_is(&self, id: NodeId, ip: IpAddr, port: u16, generation: u64) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|e| e.generation == generation && e.is_bonded_at(ip, port))
+    }
+
+    fn check_open(&self) -> Result<(), DiscoverError> {
+        if self.closed {
+            return Err(DiscoverError::NodeDbClosed);
+        }
+        Ok(())
+    }
+
+    /// Serializes the store as `u32 count || (u32 klen || key || u32 vlen || value)*`, little
+    /// endian, in key order.
+    fn encode(&self) -> Vec<u8> {
+        fn put(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+            for part in [key, value] {
+                // Keys and values are a few hundred bytes at most.
+                out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                out.extend_from_slice(part);
+            }
+        }
+        let mut out = vec![0; 4];
+        let mut count = 1u32;
+        for (id, entry) in &self.entries {
+            for (field, value) in entry.fields() {
+                put(&mut out, &make_key(*id, field), &value);
+                count += 1;
+            }
+        }
+        let version = encode_signed_varint(NODE_DB_VERSION);
+        put(&mut out, NODE_DB_VERSION_KEY, &version);
+        out[..4].copy_from_slice(&count.to_le_bytes());
+        out
     }
 }
 
-impl Drop for TrackedIter {
-    fn drop(&mut self) {
-        self.kv.alive_iters.fetch_sub(1, Ordering::AcqRel);
+/// Key and value.
+type Pair<'a> = (&'a [u8], &'a [u8]);
+
+/// Reads the pairs [`State::encode`] wrote.
+fn decode_pairs(bytes: &[u8]) -> Result<Vec<Pair<'_>>, StoreError> {
+    fn take<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8], StoreError> {
+        let Some((head, rest)) = buf.split_at_checked(n) else {
+            return Err(StoreError::Corrupt("nodedb snapshot truncated".into()));
+        };
+        *buf = rest;
+        Ok(head)
     }
+    fn take_len(buf: &mut &[u8]) -> Result<usize, StoreError> {
+        let raw = take(buf, 4)?;
+        Ok(u32::from_le_bytes(raw.try_into().expect("4 bytes")) as usize)
+    }
+    let mut buf = bytes;
+    let count = take_len(&mut buf)?;
+    let mut pairs = Vec::new();
+    for _ in 0..count {
+        let klen = take_len(&mut buf)?;
+        let key = take(&mut buf, klen)?;
+        let vlen = take_len(&mut buf)?;
+        pairs.push((key, take(&mut buf, vlen)?));
+    }
+    if !buf.is_empty() {
+        return Err(StoreError::Corrupt("nodedb snapshot trailing bytes".into()));
+    }
+    Ok(pairs)
 }
 
-fn clone_store_error(e: &StoreError) -> StoreError {
-    match e {
-        StoreError::Closed => StoreError::Closed,
-        StoreError::NotFound => StoreError::NotFound,
-        other => StoreError::Corrupt(other.to_string()),
+type StoredEntries = BTreeMap<NodeId, Entry>;
+
+/// Groups snapshot pairs by identity, and reports whether the file has to be rewritten: records
+/// of another schema version are dropped, and a missing version is added (Go `ensureVersion`).
+fn decode_entries(bytes: &[u8]) -> Result<(StoredEntries, bool), StoreError> {
+    let pairs = decode_pairs(bytes)?;
+    let mut entries = StoredEntries::new();
+    let mut outdated = true;
+    for (key, value) in pairs {
+        if key == NODE_DB_VERSION_KEY {
+            if decode_signed_varint(value) != Some(NODE_DB_VERSION) {
+                return Ok((StoredEntries::new(), true));
+            }
+            outdated = false;
+            continue;
+        }
+        if let Some((id, field)) = split_key(key).filter(|(id, _)| !id.is_zero()) {
+            entries
+                .entry(id)
+                .or_default()
+                .apply_field(id, &field, value);
+        }
     }
+    Ok((entries, outdated))
 }
 
-type BeforeDeleteHook = Arc<dyn Fn(NodeId) + Send + Sync>;
+/// The snapshot file of a persistent store. The directory lock is held until close.
+struct Snapshot {
+    path: PathBuf,
+    lock: Mutex<Option<DirLock>>,
+}
 
-/// Persistent or in-memory Kademlia discovery database (`OWNERSHIP.tsv` row 33, `discover.nodeDB`).
+/// Discovery identity store (`OWNERSHIP.tsv` row 33).
 pub struct NodeDb {
-    kv: Arc<NodeKv>,
-    /// Guards seed cursor and orders `query_seeds` against `close()`.
-    seeder_mu: Mutex<Option<Vec<u8>>>,
-    self_id: NodeId,
-    /// Orders `expire_node` (write) against writers (read).
-    mu: RwLock<()>,
-    bonded: AtomicBool,
-    quit: CancellationToken,
-    /// Shared wakeup state held by the expirer thread WITHOUT keeping a strong `Arc<NodeDb>`.
-    wake: Arc<(Mutex<bool>, Condvar)>,
-    expirer_handle: Mutex<Option<JoinHandle<()>>>,
-    expiration: Duration,
-    before_delete: RwLock<Option<BeforeDeleteHook>>,
+    state: Mutex<State>,
+    flush_mu: Mutex<()>,
+    snapshot: Option<Snapshot>,
+    clock: Arc<dyn Clock>,
 }
 
 impl NodeDb {
-    /// Opens a node database at `path` (or in-memory if `path` is empty) with standard
-    /// expiration (24h) and cleanup cycle (1h).
-    pub fn open(path: &str, version: i64, self_id: NodeId) -> Result<Arc<Self>, P2pError> {
-        Self::open_with_timings(
-            path,
-            version,
-            self_id,
-            NODE_DB_CLEANUP_CYCLE,
-            NODE_DB_NODE_EXPIRATION,
-        )
-    }
-
-    /// Opens a node database with custom cleanup cycle and expiration durations (used by tests
-    /// without mutating global variables).
-    pub fn open_with_timings(
+    /// Opens the store in the directory `path`, or in memory when `path` is empty.
+    ///
+    /// A corrupt snapshot is moved aside, to `nodedb.snap.corrupt-*`, and an empty one takes its
+    /// place. Nothing else in the directory is touched.
+    /// This differs from go-zenon-v1 on purpose, which does not start then: the identities can be
+    /// learned again. A store that is locked or cannot be read is an error here too.
+    ///
+    /// `protected` are the configured seeds: exempt from eviction and the per-IP limit, though
+    /// they count towards the global one. They must be known here, because an oversized store is
+    /// trimmed while it loads.
+    pub fn open(
         path: &str,
-        version: i64,
-        self_id: NodeId,
-        cleanup_cycle: Duration,
-        expiration: Duration,
-    ) -> Result<Arc<Self>, P2pError> {
-        let kv = if path.is_empty() {
-            NodeKv::memory()
-        } else {
-            open_persistent_kv(Path::new(path), version)?
+        clock: Arc<dyn Clock>,
+        limits: NodeDbLimits,
+        protected: &[NodeId],
+    ) -> Result<Self, P2pError> {
+        let mut state = State::new(limits, protected);
+        let mut snapshot = None;
+        if !path.is_empty() {
+            let (stored, outdated, file) = open_snapshot(Path::new(path))?;
+            state.dirty = outdated;
+            state.load(stored);
+            snapshot = Some(file);
+        }
+        let db = Self {
+            state: Mutex::new(state),
+            flush_mu: Mutex::new(()),
+            snapshot,
+            clock,
         };
-        Ok(Self::start_with_kv(kv, self_id, cleanup_cycle, expiration))
+        db.try_flush()?;
+        Ok(db)
     }
 
-    fn start_with_kv(
-        kv: Arc<NodeKv>,
-        self_id: NodeId,
-        cleanup_cycle: Duration,
-        expiration: Duration,
-    ) -> Arc<Self> {
-        let wake = Arc::new((Mutex::new(false), Condvar::new()));
-        let quit = CancellationToken::new();
-        let db = Arc::new(Self {
-            kv,
-            seeder_mu: Mutex::new(None),
-            self_id,
-            mu: RwLock::new(()),
-            bonded: AtomicBool::new(false),
-            quit: quit.clone(),
-            wake: Arc::clone(&wake),
-            expirer_handle: Mutex::new(None),
-            expiration,
-            before_delete: RwLock::new(None),
-        });
+    /// Number of stored identities.
+    pub fn len(&self) -> usize {
+        self.state.lock().entries.len()
+    }
 
-        let weak = Arc::downgrade(&db);
-        let handle = thread::Builder::new()
-            .name("zenon-nodedb-expirer".into())
-            .spawn(move || {
-                loop {
-                    // Wait for cleanup_cycle or quit signal WITHOUT holding a strong `Arc<NodeDb>`
-                    // so dropping all external references drops `NodeDb` immediately.
-                    {
-                        let (ref mu, ref cv) = *wake;
-                        let mut stopped = mu.lock();
-                        if *stopped || quit.is_cancelled() {
-                            return;
-                        }
-                        let _ = cv.wait_for(&mut stopped, cleanup_cycle);
-                        if *stopped || quit.is_cancelled() {
-                            return;
-                        }
-                    }
-                    let Some(db_ref) = weak.upgrade() else {
-                        return;
-                    };
-                    if let Err(err) = db_ref.expire_nodes() {
-                        if !db_ref.quit.is_cancelled() {
-                            zerror!(target: targets::P2P, reason = %err, "Failed to expire nodedb items");
-                        }
-                    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Runs `read` on `id`'s entry; `None` when there is none or the store is closed.
+    fn read<T>(&self, id: NodeId, read: impl FnOnce(&Entry) -> T) -> Option<T> {
+        let st = self.state.lock();
+        if st.closed {
+            return None;
+        }
+        st.entries.get(&id).map(read)
+    }
+
+    /// Returns `id`'s stored endpoint record, bonded or not.
+    pub fn node(&self, id: NodeId) -> Option<Node> {
+        self.read(id, |e| e.node.clone()).flatten()
+    }
+
+    /// Returns `id`'s stored record and bond generation when the record is the exact endpoint of
+    /// a PONG received within `max_age`. That is the only endpoint a cached bond vouches for.
+    pub fn bonded_node(&self, id: NodeId, max_age: Duration) -> Option<(Node, u64)> {
+        let now = self.clock.wall();
+        self.read(id, |e| {
+            let node = e.bonded(now, max_age)?;
+            Some((node.clone(), e.generation))
+        })
+        .flatten()
+    }
+
+    /// Reports whether `id` holds a live bond at exactly `(ip, port)`.
+    pub fn has_bond_with_endpoint(
+        &self,
+        id: NodeId,
+        ip: IpAddr,
+        port: u16,
+        max_age: Duration,
+    ) -> bool {
+        let ip = normalize_ip(ip);
+        self.bonded_node(id, max_age)
+            .is_some_and(|(n, _)| n.ip == ip && n.udp == port)
+    }
+
+    /// Reports whether `id` answered a PING from `ip` within `max_age`, whatever the port. This
+    /// never vouches for an endpoint; it only tells whether a changed port is worth a PING.
+    pub fn has_bond_with_ip(&self, id: NodeId, ip: IpAddr, max_age: Duration) -> bool {
+        let now = self.clock.wall();
+        let ip = normalize_ip(ip);
+        self.read(id, |e| e.bond_ip == Some(ip) && e.pong_within(now, max_age))
+            .unwrap_or(false)
+    }
+
+    /// Reports whether the bond read earlier at `generation` still stands at `(ip, port)`.
+    pub fn bond_current(&self, id: NodeId, ip: IpAddr, port: u16, generation: u64) -> bool {
+        let st = self.state.lock();
+        !st.closed && st.bond_is(id, normalize_ip(ip), port, generation)
+    }
+
+    /// Returns `id`'s bond generation: 0 when it is unknown or its bond has not changed since the
+    /// store was opened.
+    pub fn bond_generation(&self, id: NodeId) -> u64 {
+        self.read(id, |e| e.generation).unwrap_or(0)
+    }
+
+    /// Records a completed PING/PONG with `endpoint` and returns the stored record and its new
+    /// bond generation.
+    ///
+    /// A PONG proves the UDP endpoint, not the TCP port. The latter is taken from `endpoint` only
+    /// if `tcp_confirmed` (it comes from the peer's own signed PING) or while no such port is
+    /// stored, so a third party's record cannot redirect TCP dials. Port 0 falls back to the UDP
+    /// port. On an error nothing changes, an existing bond included.
+    pub fn commit_bond(
+        &self,
+        endpoint: &Node,
+        tcp_confirmed: bool,
+        ping_at: Option<SystemTime>,
+        pong_at: SystemTime,
+    ) -> Result<(Node, u64), DiscoverError> {
+        let mut st = self.state.lock();
+        Self::commit(&mut st, endpoint, tcp_confirmed, ping_at, pong_at)
+    }
+
+    /// Records the PONG that answered a liveness probe of `endpoint`, which the caller verified
+    /// earlier. `since` is the bond generation read before the probe's PING. If the bond changed
+    /// after it, the PONG is the older news: the newer bond stays and `None` is returned.
+    pub fn refresh_bond(
+        &self,
+        endpoint: &Node,
+        since: u64,
+        ping_at: SystemTime,
+        pong_at: SystemTime,
+    ) -> Result<Option<(Node, u64)>, DiscoverError> {
+        let mut st = self.state.lock();
+        st.check_open()?;
+        if st
+            .entries
+            .get(&endpoint.id)
+            .is_some_and(|e| e.generation > since)
+        {
+            return Ok(None);
+        }
+        Self::commit(&mut st, endpoint, false, Some(ping_at), pong_at).map(Some)
+    }
+
+    fn commit(
+        st: &mut State,
+        endpoint: &Node,
+        tcp_confirmed: bool,
+        ping_at: Option<SystemTime>,
+        pong_at: SystemTime,
+    ) -> Result<(Node, u64), DiscoverError> {
+        st.check_open()?;
+        if endpoint.udp == 0 {
+            return Err(DiscoverError::InvalidBondEndpoint);
+        }
+        let id = endpoint.id;
+        let mut tcp = endpoint.tcp;
+        if tcp == 0 {
+            tcp = endpoint.udp;
+        }
+        if !tcp_confirmed {
+            if let Some(known) = st.entries.get(&id).map(|e| e.peer_tcp) {
+                if known != 0 {
+                    tcp = known;
+                }
+            }
+        }
+        let record = Node::new(id, endpoint.ip, endpoint.udp, tcp);
+        let generation = st.last_generation + 1;
+        st.write(id, true, |e| {
+            e.node = Some(record.clone());
+            e.bond_ip = Some(record.ip);
+            e.bond_port = record.udp;
+            e.last_pong = unix_secs(pong_at);
+            if let Some(ping_at) = ping_at {
+                e.last_ping = unix_secs(ping_at);
+            }
+            e.find_fails = 0;
+            if tcp_confirmed {
+                e.peer_tcp = tcp;
+            }
+            e.generation = generation;
+        })?;
+        st.last_generation = generation;
+        Ok((record, generation))
+    }
+
+    /// Records `tcp` as the port the peer signed in a PING from its bonded endpoint, if that bond
+    /// is still current and its record already carries `tcp`.
+    pub fn confirm_peer_tcp(&self, bonded: &Node, generation: u64, tcp: u16) {
+        let id = bonded.id;
+        let mut st = self.state.lock();
+        if st.closed || tcp == 0 || !st.bond_is(id, bonded.ip, bonded.udp, generation) {
+            return;
+        }
+        let Some(entry) = st.entries.get(&id) else {
+            return;
+        };
+        if entry.peer_tcp == tcp || entry.node.as_ref().is_none_or(|n| n.tcp != tcp) {
+            return;
+        }
+        // Not activity of its own: the PING that carried the port was recorded already. An
+        // existing identity is always admitted.
+        let _ = st.write(id, false, |e| e.peer_tcp = tcp);
+    }
+
+    /// Stores `node` unless its identity holds a live bond; a bonded record changes only through
+    /// a PONG. Reports whether it was stored.
+    pub fn update_node_if_unbonded(
+        &self,
+        node: &Node,
+        max_age: Duration,
+    ) -> Result<bool, DiscoverError> {
+        let now = self.clock.wall();
+        let mut st = self.state.lock();
+        st.check_open()?;
+        if st
+            .entries
+            .get(&node.id)
+            .is_some_and(|e| e.bonded(now, max_age).is_some())
+        {
+            return Ok(false);
+        }
+        st.write(node.id, true, |e| e.node = Some(node.clone()))?;
+        Ok(true)
+    }
+
+    /// Records the time of a PING to or from `id` and reports whether `id` is stored. An unknown
+    /// identity is not admitted, so a late PING cannot bring back an evicted one.
+    pub fn update_last_ping(&self, id: NodeId, at: SystemTime) -> bool {
+        let mut st = self.state.lock();
+        if st.closed || !st.entries.contains_key(&id) {
+            return false;
+        }
+        st.write(id, true, |e| e.last_ping = unix_secs(at)).is_ok()
+    }
+
+    /// Returns `id`'s consecutive FINDNODE failures.
+    pub fn find_fails(&self, id: NodeId) -> i64 {
+        self.read(id, |e| e.find_fails).unwrap_or(0)
+    }
+
+    /// Charges a FINDNODE failure to the bonded endpoint the request went to, and removes the
+    /// identity at [`MAX_FIND_FAILS`]. Nothing is charged once that bond has been replaced or
+    /// evicted, so a late timeout never counts against a newer endpoint.
+    pub fn record_find_fail(&self, bonded: &Node, generation: u64) {
+        let id = bonded.id;
+        let mut st = self.state.lock();
+        if st.closed || !st.bond_is(id, bonded.ip, bonded.udp, generation) {
+            return;
+        }
+        let fails = st.entries.get(&id).map_or(0, |e| e.find_fails) + 1;
+        if fails >= MAX_FIND_FAILS {
+            st.remove(id);
+            st.dirty = true;
+            return;
+        }
+        // A failure is not activity: it must not refresh the eviction order.
+        let _ = st.write(id, false, |e| e.find_fails = fails);
+    }
+
+    /// Removes identities whose last PONG, or unanswered PING, is older than `max_age`, and those
+    /// without any endpoint or time. Seeds that never bonded are kept.
+    pub fn expire_nodes(&self, max_age: Duration, seeds: &HashSet<NodeId>) -> usize {
+        let now = self.clock.wall();
+        let expired = |sec: i64| elapsed(now, sec).is_some_and(|age| age > max_age);
+        let mut st = self.state.lock();
+        if st.closed {
+            return 0;
+        }
+        let stale: Vec<NodeId> = st
+            .entries
+            .iter()
+            .filter(|(id, e)| {
+                if e.last_pong > 0 {
+                    expired(e.last_pong)
+                } else if seeds.contains(id) {
+                    false
+                } else if e.last_ping > 0 {
+                    expired(e.last_ping)
+                } else {
+                    e.node.is_none()
                 }
             })
-            .expect("spawn nodedb expirer thread");
-
-        *db.expirer_handle.lock() = Some(handle);
-        db
-    }
-
-    fn fetch_i64(&self, key: &[u8]) -> i64 {
-        let Ok(blob) = self.kv.get(key) else {
-            return 0;
-        };
-        decode_signed_varint(&blob).unwrap_or(0)
-    }
-
-    fn store_i64(&self, key: &[u8], n: i64) -> Result<(), P2pError> {
-        let blob = encode_signed_varint(n);
-        let _r = self.mu.read();
-        self.kv.put(key, &blob)?;
-        Ok(())
-    }
-
-    /// Retrieves a node record from the database (`nodeDB.node`).
-    pub fn node(&self, id: NodeId) -> Option<Node> {
-        let blob = match self.kv.get(&make_key(id, NODE_DB_DISCOVER_ROOT)) {
-            Ok(b) => b,
-            Err(err) => {
-                zdebug!(target: targets::P2P, id = %id, reason = %err, "failed to retrieve node");
-                return None;
-            }
-        };
-        match Node::rlp_decode(&mut blob.as_slice()) {
-            Ok(node) => Some(node),
-            Err(err) => {
-                zwarn!(target: targets::P2P, reason = %err, "failed to decode node RLP");
-                None
-            }
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &stale {
+            st.remove(*id);
         }
+        st.dirty |= !stale.is_empty();
+        stale.len()
     }
 
-    /// Inserts or updates a node record in the database (`nodeDB.updateNode`).
-    pub fn update_node(&self, node: &Node) -> Result<(), P2pError> {
-        let blob = node.rlp_to_vec();
-        let _r = self.mu.read();
-        self.kv
-            .put(&make_key(node.id, NODE_DB_DISCOVER_ROOT), &blob)?;
-        Ok(())
+    /// Returns up to `n` nodes that answered a PING within `max_age`, in identity order.
+    pub fn query_seeds(&self, n: usize, max_age: Duration) -> Vec<Node> {
+        let now = self.clock.wall();
+        let st = self.state.lock();
+        if st.closed {
+            return Vec::new();
+        }
+        st.entries
+            .values()
+            .filter(|e| e.last_pong > 0 && !elapsed(now, e.last_pong).is_some_and(|a| a > max_age))
+            .filter_map(|e| e.node.clone())
+            .take(n)
+            .collect()
     }
 
-    /// Deletes all keys associated with `id` (`nodeDB.deleteNode`).
-    ///
-    /// Deleting the nil [`NodeId::ZERO`] is a no-op because it names the global key namespace.
-    pub fn delete_node(&self, id: NodeId) -> Result<(), P2pError> {
-        if id.is_zero() {
+    fn try_flush(&self) -> Result<(), StoreError> {
+        let Some(ref file) = self.snapshot else {
+            return Ok(());
+        };
+        let _writer = self.flush_mu.lock();
+        if file.lock.lock().is_none() {
             return Ok(());
         }
-        let prefix = make_key(id, "");
-        let mut keys_to_delete = Vec::new();
-        {
-            let mut it = self.kv.new_iterator(&prefix);
-            while it.next() {
-                if let Some(k) = it.key() {
-                    keys_to_delete.push(k.to_vec());
-                }
-            }
-            if let Some(err) = it.error() {
-                return Err(P2pError::Store(err));
-            }
-        }
-        for key in keys_to_delete {
-            self.kv.delete(&key)?;
-        }
-        Ok(())
-    }
-
-    /// Marks that at least one bond has succeeded, lifting expiration protection on node records.
-    pub fn mark_bonded(&self) {
-        self.bonded.store(true, Ordering::Release);
-    }
-
-    /// Sweeps expired identities from the database (`nodeDB.expireNodes`).
-    pub fn expire_nodes(&self) -> Result<(), P2pError> {
-        let now_secs = system_time_to_unix_secs(SystemTime::now());
-        let threshold_secs = now_secs - self.expiration.as_secs() as i64;
-
-        let mut it = self.kv.new_iterator(&[]);
-        let mut last_id = NodeId::ZERO;
-        let mut checked = false;
-
-        while it.next() {
-            let Some(raw_key) = it.key() else {
-                continue;
-            };
-            let (id, field) = split_key(raw_key);
-            if !field.starts_with(NODE_DB_DISCOVER_ROOT) {
-                continue;
-            }
-            if id.is_zero() {
-                continue;
-            }
-            if checked && id == last_id {
-                continue;
-            }
-            last_id = id;
-            checked = true;
-
-            if self.quit.is_cancelled() {
+        let encoded = {
+            let mut st = self.state.lock();
+            if !std::mem::take(&mut st.dirty) {
                 return Ok(());
             }
-            if let Err(err) = self.expire_node(id, threshold_secs) {
-                return Err(match err {
-                    P2pError::Store(StoreError::Closed) => {
-                        P2pError::other(format!("expire node {id}: {}", StoreError::Closed))
-                    }
-                    other => P2pError::other(format!("expire node {id}: {other}")),
-                });
-            }
+            st.encode()
+        };
+        AtomicSnapFile::save(&file.path, NODEDB_SNAP_VERSION, &encoded).inspect_err(|_| {
+            self.state.lock().dirty = true;
+        })
+    }
+
+    /// Persists the changes since the last flush. A failure is logged and the changes are kept
+    /// for the next one.
+    pub fn flush(&self) {
+        if let Err(err) = self.try_flush() {
+            zwarn!(target: targets::P2P, reason = %err, "Failed to persist node database");
         }
-
-        if let Some(err) = it.error() {
-            return Err(P2pError::Store(err));
-        }
-        Ok(())
     }
 
-    fn expire_node(&self, id: NodeId, threshold_secs: i64) -> Result<(), P2pError> {
-        let _w = self.mu.write();
-
-        if id != self.self_id {
-            let seen_secs = self.fetch_i64(&make_key(id, NODE_DB_DISCOVER_PONG));
-            if seen_secs > threshold_secs {
-                return Ok(());
-            }
-            if !self.bonded.load(Ordering::Acquire) {
-                let stored = self.kv.has(&make_key(id, NODE_DB_DISCOVER_ROOT))?;
-                if stored {
-                    return Ok(());
-                }
-            }
-        }
-
-        let hook = self.before_delete.read().clone();
-        if let Some(cb) = hook {
-            cb(id);
-        }
-        self.delete_node(id)
-    }
-
-    pub fn last_ping(&self, id: NodeId) -> SystemTime {
-        unix_secs_to_system_time(self.fetch_i64(&make_key(id, NODE_DB_DISCOVER_PING)))
-    }
-
-    pub fn update_last_ping(&self, id: NodeId, instant: SystemTime) -> Result<(), P2pError> {
-        self.store_i64(
-            &make_key(id, NODE_DB_DISCOVER_PING),
-            system_time_to_unix_secs(instant),
-        )
-    }
-
-    pub fn last_pong(&self, id: NodeId) -> SystemTime {
-        unix_secs_to_system_time(self.fetch_i64(&make_key(id, NODE_DB_DISCOVER_PONG)))
-    }
-
-    pub fn update_last_pong(&self, id: NodeId, instant: SystemTime) -> Result<(), P2pError> {
-        self.store_i64(
-            &make_key(id, NODE_DB_DISCOVER_PONG),
-            system_time_to_unix_secs(instant),
-        )
-    }
-
-    pub fn find_fails(&self, id: NodeId) -> usize {
-        self.fetch_i64(&make_key(id, NODE_DB_DISCOVER_FIND_FAILS))
-            .max(0) as usize
-    }
-
-    pub fn update_find_fails(&self, id: NodeId, fails: usize) -> Result<(), P2pError> {
-        self.store_i64(&make_key(id, NODE_DB_DISCOVER_FIND_FAILS), fails as i64)
-    }
-
-    /// Retrieves a batch of up to `n` seed nodes, resuming after the previous batch's
-    /// cursor and releasing its iterator before returning (`nodeDB.querySeeds`).
-    pub fn query_seeds(&self, n: usize) -> Vec<Node> {
-        let mut cursor = self.seeder_mu.lock();
-
-        let start = cursor.as_ref().map(|c| {
-            let mut s = Vec::with_capacity(c.len() + 1);
-            s.extend_from_slice(c);
-            s.push(0);
-            s
-        });
-
-        let mut nodes = Vec::with_capacity(n);
-        let mut self_to_delete = Vec::new();
-        {
-            let mut it = self.kv.new_iterator(&[]);
-            while nodes.len() < n && it.next() {
-                let Some(key) = it.key() else {
-                    continue;
-                };
-                if let Some(ref start_key) = start {
-                    if key < start_key.as_slice() {
-                        continue;
-                    }
-                }
-                *cursor = Some(key.to_vec());
-
-                let (id, field) = split_key(key);
-                if field != NODE_DB_DISCOVER_ROOT {
-                    continue;
-                }
-                if id == self.self_id {
-                    self_to_delete.push(id);
-                    continue;
-                }
-                if let Some(node) = self.node(id) {
-                    nodes.push(node);
-                }
-            }
-        }
-
-        for id in self_to_delete {
-            let _ = self.delete_node(id);
-        }
-
-        if nodes.is_empty() {
-            *cursor = None;
-        }
-        nodes
-    }
-
-    /// Stops and joins the background expirer, then closes the underlying store while
-    /// holding `seeder_mu` (`OWNERSHIP.tsv` row 33, `nodeDB.close`). Idempotent.
+    /// Persists the store and refuses further use. Idempotent.
     pub fn close(&self) {
-        let _seeder = self.seeder_mu.lock();
-        self.signal_quit();
-        if let Some(handle) = self.expirer_handle.lock().take() {
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
+        self.state.lock().closed = true;
+        self.flush();
+        if let Some(ref file) = self.snapshot {
+            let _writer = self.flush_mu.lock();
+            file.lock.lock().take();
         }
-        let _ = self.kv.close();
-    }
-
-    pub(crate) fn signal_quit(&self) {
-        self.quit.cancel();
-        let (ref mu, ref cv) = *self.wake;
-        *mu.lock() = true;
-        cv.notify_all();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_delete(&self, hook: Option<BeforeDeleteHook>) {
-        let _w = self.mu.write();
-        *self.before_delete.write() = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_entries(&self, id: NodeId) -> bool {
-        let mut it = self.kv.new_iterator(&[]);
-        while it.next() {
-            if let Some(k) = it.key() {
-                let (kid, _) = split_key(k);
-                if kid == id {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_raw_key(&self, key: &[u8]) -> Result<bool, StoreError> {
-        self.kv.has(key)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get_raw_key(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
-        self.kv.get(key)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn alive_iterators(&self) -> i32 {
-        self.kv.alive_iterators()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn close_raw_store(&self) -> Result<(), StoreError> {
-        self.kv.close()
     }
 }
 
 impl Drop for NodeDb {
     fn drop(&mut self) {
-        self.signal_quit();
-        if let Some(handle) = self.expirer_handle.get_mut().take() {
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
-        }
+        self.close();
     }
 }
 
-/// Moves the corrupt snapshot file `path` aside to a unique sibling
-/// `<name>.corrupt-<nanos>-<seq>` path so a fresh store can take its place.
+/// Moves the corrupt snapshot file `path` aside, to a unique sibling `<name>.corrupt-<nanos>-<seq>`,
+/// so that the store can start empty.
+///
+/// Only for a file of the store: its directory may be any directory of the operator
+/// (`PeerstoreDir`), and hold files that are not ours.
 pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
     static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
@@ -817,7 +1013,7 @@ pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
 
 /// Returns `true` ONLY when `err` reflects genuine on-disk snapshot corruption (bad magic,
 /// checksum mismatch, truncated/corrupt payload), and `false` for lock contention (`ZENON.LOCK`),
-/// permission errors, or generic I/O errors that must NEVER quarantine a live DB directory.
+/// permission errors, or generic I/O errors that must NEVER quarantine a live DB.
 pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     match err {
         StoreError::Corrupt(_) => true,
@@ -829,105 +1025,267 @@ pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     }
 }
 
-/// The entries in the snapshot at `path`, or none if there is no such file.
-fn load_snapshot(path: &Path) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StoreError> {
-    match AtomicSnapFile::load(path) {
-        Ok((NODEDB_SNAP_VERSION, payload)) => decode_kv_map(&payload),
-        Ok((ver, _)) => Err(StoreError::Corrupt(format!(
-            "unsupported nodedb snapshot version {ver}"
+/// Reads the snapshot in the locked directory `path`, and reports whether that has to be written:
+/// there is none yet, or it is outdated. Without one the store is empty, whatever else the directory
+/// holds.
+fn load_snapshot(path: &Path) -> Result<(StoredEntries, bool), StoreError> {
+    match AtomicSnapFile::load(&path.join(NODEDB_SNAP_FILE)) {
+        Ok((NODEDB_SNAP_VERSION, payload)) => decode_entries(&payload),
+        Ok((version, _)) => Err(StoreError::Corrupt(format!(
+            "unsupported nodedb snapshot version {version}"
         ))),
-        Err(StoreError::NotFound) => Ok(BTreeMap::new()),
+        Err(StoreError::NotFound) => Ok((StoredEntries::new(), true)),
         Err(err) => Err(err),
     }
 }
 
-/// Opens (creating if needed) the store in the directory `path`. A corrupt snapshot is moved
-/// aside. Anything else in the directory, like the peer database of the other backend, is not
-/// ours and stays where it is.
-fn open_persistent_kv(path: &Path, version: i64) -> Result<Arc<NodeKv>, P2pError> {
+/// Locks the directory `path` and loads its snapshot. A corrupt snapshot is moved aside and replaced
+/// by an empty one.
+fn open_snapshot(path: &Path) -> Result<(StoredEntries, bool, Snapshot), P2pError> {
     // Locked first, so that a store in use is never taken for a corrupt one.
     let lock = DirLock::acquire(path, NODEDB_LOCK_FILE)
         .map_err(|e| P2pError::other(format!("node database locked or unavailable: {e}")))?;
     let snap_path = path.join(NODEDB_SNAP_FILE);
-    let mut map = match load_snapshot(&snap_path) {
-        Err(err) if is_store_corruption(&err) => match quarantine_corrupt_path(&snap_path) {
-            Ok(backup) => {
-                zwarn!(
+    let (stored, outdated) = match load_snapshot(path) {
+        Err(err) if is_store_corruption(&err) => {
+            match quarantine_corrupt_path(&snap_path) {
+                Ok(backup) => zwarn!(
                     target: targets::P2P,
                     path = %snap_path.display(),
                     backup = %backup.display(),
                     err = %err,
                     "corrupt node database detected; moved aside and recreating fresh"
-                );
-                BTreeMap::new()
+                ),
+                Err(cause) => {
+                    zwarn!(
+                        target: targets::P2P,
+                        path = %snap_path.display(),
+                        err = %err,
+                        quarantine_err = %cause,
+                        "failed to quarantine corrupt node database"
+                    );
+                    return Err(P2pError::Store(err));
+                }
             }
-            Err(cause) => {
-                zwarn!(
-                    target: targets::P2P,
-                    path = %snap_path.display(),
-                    err = %err,
-                    quarantine_err = %cause,
-                    "failed to quarantine corrupt node database"
-                );
-                return Err(P2pError::Store(err));
-            }
-        },
+            (StoredEntries::new(), true)
+        }
         loaded => loaded?,
     };
-
-    let current_ver = encode_signed_varint(version);
-    match map.get(NODE_DB_VERSION_KEY) {
-        Some(blob) if *blob == current_ver => {
-            return Ok(NodeKv::persistent(map, snap_path, lock));
-        }
-        // Version mismatch: flush all old entries and persist fresh version marker.
-        Some(_) => map.clear(),
-        None => {}
-    }
-    map.insert(NODE_DB_VERSION_KEY.to_vec(), current_ver);
-    let kv = NodeKv::persistent(map, snap_path, lock);
-    kv.inner.write().flush()?;
-    Ok(kv)
-}
-
-fn system_time_to_unix_secs(t: SystemTime) -> i64 {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(e) => -(e.duration().as_secs() as i64),
-    }
-}
-
-fn unix_secs_to_system_time(secs: i64) -> SystemTime {
-    if secs >= 0 {
-        UNIX_EPOCH + Duration::from_secs(secs as u64)
-    } else {
-        UNIX_EPOCH
-            .checked_sub(Duration::from_secs(secs.unsigned_abs()))
-            .unwrap_or(UNIX_EPOCH)
-    }
+    let snapshot = Snapshot {
+        path: snap_path,
+        lock: Mutex::new(Some(lock)),
+    };
+    Ok((stored, outdated, snapshot))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::mpsc;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::AtomicBool;
 
     use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::rand::WyRand;
 
     use super::*;
     use crate::config::generate_key;
+    use crate::discover::clock::TestClock;
     use crate::discover::node::privkey_id;
-    use crate::discover::udp::VERSION;
 
-    fn test_node_id() -> NodeId {
+    const DAY: Duration = NODE_DB_NODE_EXPIRATION;
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn random_id() -> NodeId {
         privkey_id(&generate_key())
     }
 
-    fn test_node_db() -> Arc<NodeDb> {
-        let db = NodeDb::open("", VERSION as i64, test_node_id()).unwrap();
-        db.mark_bonded();
-        db
+    fn random_ids(n: usize) -> Vec<NodeId> {
+        (0..n).map(|_| random_id()).collect()
+    }
+
+    /// A distinct identity for `i` that is not a curve point (Go `seqNodeID`).
+    fn seq_id(i: u64) -> NodeId {
+        let mut id = [0; 64];
+        id[..8].copy_from_slice(&(i + 1).to_be_bytes());
+        id[63] = 0xa5;
+        NodeId(id)
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        Ipv4Addr::new(a, b, c, d).into()
+    }
+
+    const fn limits(max_nodes: usize, max_nodes_per_ip: usize) -> NodeDbLimits {
+        NodeDbLimits {
+            max_nodes,
+            max_nodes_per_ip,
+        }
+    }
+
+    /// A store in memory with its clock.
+    struct TestDb {
+        db: NodeDb,
+        clock: Arc<TestClock>,
+    }
+
+    impl std::ops::Deref for TestDb {
+        type Target = NodeDb;
+
+        fn deref(&self) -> &NodeDb {
+            &self.db
+        }
+    }
+
+    impl NodeDb {
+        /// Records a bond that proves only the IP, as builds without `:bondport` did
+        /// (Go `RecordBond`).
+        pub(crate) fn ip_bond(&self, id: NodeId, ip: IpAddr, udp: u16) {
+            let now = unix_secs(self.clock.wall());
+            let mut st = self.state.lock();
+            st.last_generation += 1;
+            let generation = st.last_generation;
+            st.write(id, true, |e| {
+                e.node = Some(Node::new(id, ip, udp, udp));
+                (e.last_ping, e.last_pong, e.find_fails) = (now, now, 0);
+                (e.bond_ip, e.bond_port) = (Some(ip), 0);
+                e.generation = generation;
+            })
+            .unwrap();
+        }
+    }
+
+    impl TestDb {
+        fn new(max_nodes: usize, per_ip: usize) -> Self {
+            Self::protecting(max_nodes, per_ip, &[])
+        }
+
+        fn protecting(max_nodes: usize, per_ip: usize, protected: &[NodeId]) -> Self {
+            let clock = TestClock::new();
+            let limits = limits(max_nodes, per_ip);
+            let db = NodeDb::open("", Arc::clone(&clock) as _, limits, protected).unwrap();
+            Self { db, clock }
+        }
+
+        fn now(&self) -> SystemTime {
+            self.clock.wall()
+        }
+
+        /// Records a port-verified bond with a peer-signed TCP port (Go `mustCommitBond`).
+        fn bond(&self, id: NodeId, ip: IpAddr, udp: u16) -> u64 {
+            let now = self.now();
+            let node = Node::new(id, ip, udp, udp);
+            let (stored, generation) = self.commit_bond(&node, true, Some(now), now).unwrap();
+            assert_eq!(stored, node);
+            assert!(generation > 0);
+            generation
+        }
+
+        /// Stores an endpoint record without a bond, whatever is stored (Go `UpdateNode`).
+        fn put(&self, id: NodeId, ip: IpAddr) -> Result<(), DiscoverError> {
+            let node = Node::new(id, ip, 1, 1);
+            self.update_node_if_unbonded(&node, Duration::ZERO)
+                .map(|stored| assert!(stored))
+        }
+
+        fn has(&self, id: NodeId) -> bool {
+            self.state.lock().entries.contains_key(&id)
+        }
+
+        fn has_generation(&self, id: NodeId) -> bool {
+            self.bond_generation(id) > 0
+        }
+
+        fn count_on(&self, ip: IpAddr) -> usize {
+            let st = self.state.lock();
+            let on_ip = |e: &&Entry| e.accounting_ip() == Some(ip);
+            st.entries.values().filter(on_ip).count()
+        }
+
+        fn delete(&self, id: NodeId) {
+            self.state.lock().remove(id);
+        }
+
+        fn expire(&self) -> usize {
+            self.expire_nodes(DAY, &HashSet::new())
+        }
+
+        fn check(&self) {
+            check_invariants(&self.db);
+        }
+    }
+
+    /// Every limit holds, the eviction sets mirror the entries, and the snapshot reads back as
+    /// the same store (Go `checkNodeDBInvariants` and `checkBondGens`).
+    fn check_invariants(db: &NodeDb) {
+        let st = db.state.lock();
+        assert!(st.entries.len() <= st.limits.max_nodes);
+        let (mut hosts, mut groups) = (0, 0);
+        for (id, e) in &st.entries {
+            let age = e.age(*id);
+            assert_eq!(e.protected, st.protected.contains(id));
+            if !e.protected {
+                groups += 1;
+                assert!(st.by_group[&e.group].contains(&age));
+            }
+            if e.capped {
+                hosts += 1;
+                assert!(!e.protected && st.by_host[&e.host].contains(&age));
+            }
+            assert!(e.generation <= st.last_generation);
+        }
+        assert_eq!(st.by_host.values().map(BTreeSet::len).sum::<usize>(), hosts);
+        assert_eq!(
+            st.by_group.values().map(BTreeSet::len).sum::<usize>(),
+            groups
+        );
+        for set in st.by_host.values() {
+            assert!(set.len() <= st.limits.max_nodes_per_ip);
+        }
+        let (read, outdated) = decode_entries(&st.encode()).unwrap();
+        assert!(read.keys().eq(st.entries.keys()) && !outdated);
+    }
+
+    /// Writes a snapshot of raw key/value pairs.
+    fn write_snapshot(dir: &Path, pairs: &[(Vec<u8>, Vec<u8>)]) {
+        let mut out = (pairs.len() as u32).to_le_bytes().to_vec();
+        for part in pairs.iter().flat_map(|(k, v)| [k, v]) {
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        fs::create_dir_all(dir).unwrap();
+        AtomicSnapFile::save(&dir.join(NODEDB_SNAP_FILE), NODEDB_SNAP_VERSION, &out).unwrap();
+    }
+
+    fn version_pair(version: i64) -> (Vec<u8>, Vec<u8>) {
+        (NODE_DB_VERSION_KEY.to_vec(), encode_signed_varint(version))
+    }
+
+    /// One identity as a build before the bounds left it (Go `writeLegacyRecord`).
+    fn legacy_record(id: NodeId, ip: IpAddr, at: i64) -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![
+            (
+                make_key(id, DISCOVER),
+                Node::new(id, ip, 35995, 35995).rlp_to_vec(),
+            ),
+            (make_key(id, LAST_PING), encode_signed_varint(at)),
+            (make_key(id, LAST_PONG), encode_signed_varint(at)),
+            (make_key(id, FIND_FAILS), encode_signed_varint(0)),
+            (make_key(id, BOND_IP), ip_to_bytes(ip)),
+        ]
+    }
+
+    fn open_at(dir: &Path, clock: &Arc<TestClock>, limits: NodeDbLimits) -> NodeDb {
+        let clock = Arc::clone(clock) as _;
+        NodeDb::open(dir.to_str().unwrap(), clock, limits, &[]).unwrap()
+    }
+
+    fn quarantined(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains(".corrupt-")
+            })
+            .count()
     }
 
     #[test]
@@ -953,625 +1311,909 @@ mod tests {
         assert_eq!(encode_signed_varint(4), vec![0x08]);
     }
 
-    /// Port of Go `TestExpireNodesReclaimsEntriesWithoutNodeRecord`.
+    /// Port of Go `TestNodeDBPerIPCapStopsSingleIPChurn`.
     #[test]
-    fn expire_nodes_reclaims_entries_without_node_record() {
-        let db = test_node_db();
-        let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
-        let fresh = SystemTime::now();
+    fn per_ip_cap_stops_single_ip_churn() {
+        const PER_IP: usize = 4;
+        let db = TestDb::new(64, PER_IP);
+        // Honest peers share the attacker's /24 but not its address.
+        let honest = random_ids(10);
+        let honest_ip = |i: usize| v4(203, 0, 113, 10 + i as u8);
+        for (i, id) in honest.iter().enumerate() {
+            db.bond(*id, honest_ip(i), 35995);
+        }
+        db.clock.advance(SECOND);
 
-        let unanswered_stale = test_node_id();
-        db.update_last_ping(unanswered_stale, stale).unwrap();
+        let attacker = v4(203, 0, 113, 66);
+        let churn = random_ids(400);
+        for (i, id) in churn.iter().enumerate() {
+            db.bond(*id, attacker, 35995);
+            assert!(db.count_on(attacker) <= PER_IP);
+            if i % 50 == 0 {
+                db.clock.advance(SECOND);
+            }
+        }
+        // The least recently active went first.
+        let newest = &churn[churn.len() - PER_IP..];
+        assert!(newest.iter().all(|id| db.has(*id)));
+        assert_eq!(db.count_on(attacker), PER_IP);
+        for (i, id) in honest.iter().enumerate() {
+            assert!(db.has_bond_with_endpoint(*id, honest_ip(i), 35995, DAY));
+        }
+        assert_eq!(db.len(), honest.len() + PER_IP);
 
-        let unanswered_fresh = test_node_id();
-        db.update_last_ping(unanswered_fresh, fresh).unwrap();
+        // An IPv6 host rotating addresses inside its /64 is one host; the next /64 is another.
+        let v6 = |s: String| s.parse::<IpAddr>().unwrap();
+        let rotating = random_ids(20);
+        for (i, id) in rotating.iter().enumerate() {
+            db.bond(*id, v6(format!("2001:db8:1:2::{:x}", i + 1)), 35995);
+        }
+        let neighbour = random_id();
+        db.bond(neighbour, v6("2001:db8:1:3::1".into()), 35995);
+        assert_eq!(rotating.iter().filter(|id| db.has(**id)).count(), PER_IP);
+        assert!(db.has(neighbour));
+        db.check();
+    }
 
-        let answered = test_node_id();
-        db.update_last_pong(answered, fresh).unwrap();
+    /// Port of Go `TestNodeDBPerIPCapExemptsLoopbackAndPrivate` with the other exempt ranges: a
+    /// devnet on one host or a LAN keeps every identity.
+    #[test]
+    fn per_ip_cap_exempts_local_addresses() {
+        let exempt = [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "ff02::1",
+        ];
+        let capped = [
+            "8.8.8.8",
+            "100.64.0.1",
+            "172.32.0.1",
+            "224.0.1.1",
+            "192.0.2.1",
+            "2001:db8::1",
+            "ff05::1",
+        ];
+        let db = TestDb::new(256, 4);
+        let hosts = exempt.map(|ip| (ip, 20)).into_iter();
+        for (ip, kept) in hosts.chain(capped.map(|ip| (ip, 4))) {
+            let ip = ip.parse().unwrap();
+            for id in random_ids(20) {
+                db.bond(id, ip, 35995);
+            }
+            assert_eq!(db.count_on(ip), kept, "{ip}");
+        }
+        db.check();
+    }
 
-        let bonded = test_node_id();
-        let bonded_node = Node::new(bonded, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 30303, 30303);
-        db.update_node(&bonded_node).unwrap();
-        db.update_last_pong(bonded, fresh).unwrap();
+    /// Port of Go `TestNodeDBGlobalCapEvictsLargestOriginLRU`, first case.
+    #[test]
+    fn global_cap_makes_a_flood_evict_itself() {
+        const MAX: usize = 16;
+        let db = TestDb::new(MAX, 16);
+        let honest = random_ids(8);
+        let honest_ip = |i: usize| v4(11 + i as u8, 20 + i as u8, 0, 1);
+        for (i, id) in honest.iter().enumerate() {
+            db.bond(*id, honest_ip(i), 35995);
+        }
+        // Distinct addresses, so the per-IP limit never applies, inside one /16.
+        let flood = random_ids(300);
+        for (i, id) in flood.iter().enumerate() {
+            if i % 25 == 0 {
+                db.clock.advance(SECOND);
+            }
+            db.bond(*id, v4(45, 33, (i / 250) as u8, (i % 250 + 1) as u8), 35995);
+            assert!(db.len() <= MAX);
+        }
+        assert_eq!(db.len(), MAX);
+        for (i, id) in honest.iter().enumerate() {
+            assert!(db.has_bond_with_endpoint(*id, honest_ip(i), 35995, DAY));
+        }
+        let newest = &flood[flood.len() - (MAX - honest.len())..];
+        assert!(newest.iter().all(|id| db.has(*id)));
+        db.check();
+    }
 
-        let gone = test_node_id();
-        db.update_node(&Node::new(
-            gone,
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
-            30303,
-            30303,
-        ))
-        .unwrap();
-        db.update_last_pong(gone, stale).unwrap();
+    /// Port of Go `TestNodeDBGlobalCapEvictsLargestOriginLRU`, second case.
+    #[test]
+    fn global_cap_evicts_least_recently_active_of_equal_origins() {
+        let db = TestDb::new(4, 16);
+        let ids = random_ids(5);
+        let ip = |i: usize| v4(60 + i as u8, 1, 1, 1);
+        // All bond within the same second, so the write order breaks the tie.
+        for (i, id) in ids[..4].iter().enumerate() {
+            db.bond(*id, ip(i), 35995);
+        }
+        let generation = db.bond_generation(ids[1]);
+        db.clock.advance(SECOND);
+        assert!(db.update_last_ping(ids[0], db.now()));
+        // A FINDNODE failure is not activity and does not rescue ids[1].
+        db.record_find_fail(&Node::new(ids[1], ip(1), 35995, 35995), generation);
+        db.bond(ids[4], ip(4), 35995);
+        let kept: Vec<bool> = ids.iter().map(|id| db.has(*id)).collect();
+        assert_eq!(kept, [true, false, true, true, true]);
+        assert!(db.node(ids[1]).is_none());
+        db.check();
+    }
 
-        let failed = test_node_id();
-        db.update_find_fails(failed, 1).unwrap();
+    /// The newcomer counts in its own group, so it cannot push out a group of equal size, and an
+    /// identity that moves to a full address is charged there.
+    #[test]
+    fn newcomers_and_movers_are_charged_where_they_arrive() {
+        let db = TestDb::new(4, 2);
+        let ids = random_ids(5);
+        let ips = [
+            v4(60, 1, 1, 1),
+            v4(60, 1, 2, 1),
+            v4(61, 1, 1, 1),
+            v4(61, 1, 2, 1),
+        ];
+        let kept = || -> Vec<bool> { ids.iter().map(|id| db.has(*id)).collect() };
+        for (id, ip) in ids.iter().zip(ips) {
+            db.bond(*id, ip, 35995);
+            db.clock.advance(SECOND);
+        }
+        db.bond(ids[4], v4(61, 1, 3, 1), 35995);
+        assert_eq!(kept(), [true, true, false, true, true]);
 
-        db.expire_nodes().unwrap();
+        db.bond(ids[1], ips[0], 35995);
+        assert_eq!(kept(), [true, true, false, true, true]);
+        db.bond(ids[3], ips[0], 35995);
+        assert_eq!(kept(), [false, true, false, true, true]);
+        db.check();
+    }
 
-        assert!(!db.has_entries(failed));
-        assert!(!db.has_entries(unanswered_stale));
-        assert!(!db.has_entries(unanswered_fresh));
-        assert!(db.has_entries(answered));
-        assert!(!db.has_entries(gone));
+    /// Port of Go `TestNodeDBSeedsProtectedFromCapacityEviction` and the "full of protected
+    /// seeds" case of `TestNodeDBCommitBondRespectsCapacityBounds`.
+    #[test]
+    fn seeds_are_protected_from_capacity_eviction() {
+        let seeds = random_ids(2);
+        let seed_ip = v4(198, 51, 100, 1);
+        let db = TestDb::protecting(4, 1, &seeds);
+        for id in &seeds {
+            db.put(*id, seed_ip).unwrap();
+        }
+        for (i, id) in random_ids(50).into_iter().enumerate() {
+            db.clock.advance(SECOND);
+            db.bond(id, v4(70 + i as u8, 9, 9, 9), 35995);
+        }
+        assert!(seeds.iter().all(|id| db.node(*id).is_some()));
+        assert_eq!(db.len(), 4);
+        db.check();
 
-        let got = db.node(bonded).expect("bonded node preserved");
-        assert_eq!(got.ip, bonded_node.ip);
-        assert_eq!(got.udp, bonded_node.udp);
-        assert_eq!(got.tcp, bonded_node.tcp);
+        // Capacity held by seeds alone: a new identity is refused and nothing changes.
+        let full = TestDb::protecting(2, 16, &seeds);
+        for id in &seeds {
+            full.put(*id, seed_ip).unwrap();
+        }
+        let extra = random_id();
+        let at = Node::new(extra, v4(8, 8, 4, 4), 1, 1);
+        assert_eq!(full.put(extra, at.ip), Err(DiscoverError::NodeDbFull));
         assert_eq!(
-            system_time_to_unix_secs(db.last_pong(bonded)),
-            system_time_to_unix_secs(fresh)
+            full.commit_bond(&at, true, None, full.now()),
+            Err(DiscoverError::NodeDbFull)
         );
-        db.close();
+        assert!(!full.has(extra) && full.len() == 2);
+        assert_eq!(full.state.lock().last_generation, 0);
+        // A seed is an existing identity and still bonds.
+        full.bond(seeds[0], seed_ip, 35995);
+        full.check();
     }
 
-    /// Port of Go `TestExpireNodesReleasesIterators`.
+    /// Port of Go `TestNodeDBLoadsLegacyDBAndBoundsPersistAcrossReopen`.
     #[test]
-    fn expire_nodes_releases_iterators() {
-        let db = test_node_db();
-        let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
-        for _ in 0..3 {
-            db.update_last_ping(test_node_id(), stale).unwrap();
+    fn unbounded_store_is_trimmed_at_open_and_stays_bounded() {
+        const PER_IP: usize = 4;
+        let scratch = ScratchDir::new("p2p_nodedb_bounds").unwrap();
+        let dir = scratch.path().join("nodedb");
+        let clock = TestClock::new();
+        let base = unix_secs(clock.wall());
+
+        let mut pairs = vec![version_pair(NODE_DB_VERSION)];
+        let honest = random_ids(10);
+        let honest_ip = |i: usize| v4(31 + i as u8, 40 + i as u8, 1, 1);
+        for (i, id) in honest.iter().enumerate() {
+            pairs.extend(legacy_record(*id, honest_ip(i), base - 100));
         }
-        db.delete_node(test_node_id()).unwrap();
-        assert_eq!(db.alive_iterators(), 0);
-        db.expire_nodes().unwrap();
-        assert_eq!(db.alive_iterators(), 0);
-        db.close();
-    }
-
-    /// Port of Go `TestExpireNodesReportsIteratorErrors`.
-    #[test]
-    fn expire_nodes_reports_iterator_errors() {
-        let db = test_node_db();
-        db.close();
-        assert!(matches!(
-            db.delete_node(test_node_id()),
-            Err(P2pError::Store(StoreError::Closed))
-        ));
-        assert!(matches!(
-            db.expire_nodes(),
-            Err(P2pError::Store(StoreError::Closed))
-        ));
-    }
-
-    /// Port of Go `TestExpireNodesReportsDeletionErrors`.
-    #[test]
-    fn expire_nodes_reports_deletion_errors() {
-        let db = test_node_db();
-        let target = test_node_id();
-        db.update_last_ping(target, SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION)
-            .unwrap();
-        let db_clone = Arc::clone(&db);
-        db.set_before_delete(Some(Arc::new(move |id| {
-            if id == target {
-                let _ = db_clone.close_raw_store();
-            }
-        })));
-        let err = db.expire_nodes().unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains(&target.to_string()), "error={msg}");
-        assert!(msg.contains("closed"), "error={msg}");
-        db.close();
-    }
-
-    /// Port of Go `TestExpireNodesKeepsNodeRecordsUntilFirstBond`.
-    #[test]
-    fn expire_nodes_keeps_node_records_until_first_bond() {
-        let db = NodeDb::open("", VERSION as i64, test_node_id()).unwrap();
-        let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
-
-        let pinged = test_node_id();
-        db.update_last_ping(pinged, stale).unwrap();
-
-        let seed = test_node_id();
-        db.update_node(&Node::new(
-            seed,
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6)),
-            30303,
-            30303,
-        ))
-        .unwrap();
-        db.update_last_pong(seed, stale).unwrap();
-
-        db.expire_nodes().unwrap();
-        assert!(!db.has_entries(pinged));
-        let seeds = db.query_seeds(10);
-        assert_eq!(seeds.len(), 1);
-        assert_eq!(seeds[0].id, seed);
-
-        db.mark_bonded();
-        db.expire_nodes().unwrap();
-        assert!(!db.has_entries(seed));
-        db.close();
-    }
-
-    /// Port of Go `TestExpirerRunsBeforeFirstBond`.
-    #[test]
-    fn expirer_runs_before_first_bond() {
-        let db = NodeDb::open_with_timings(
-            "",
-            VERSION as i64,
-            test_node_id(),
-            Duration::from_millis(10),
-            NODE_DB_NODE_EXPIRATION,
-        )
-        .unwrap();
-
-        let pinged = test_node_id();
-        db.update_last_ping(pinged, SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION)
-            .unwrap();
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while db.has_entries(pinged) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "unanswered ping was not reclaimed by background sweep"
-            );
-            thread::sleep(Duration::from_millis(10));
+        let attacker = v4(203, 0, 113, 66);
+        let churn = random_ids(60);
+        for (i, id) in churn.iter().enumerate() {
+            pairs.extend(legacy_record(*id, attacker, base - 1000 + i as i64));
         }
-        db.close();
-    }
+        let orphan = random_id();
+        pairs.push((make_key(orphan, LAST_PING), encode_signed_varint(base - 10)));
+        pairs.push((b"n:not-a-node-key".to_vec(), vec![1]));
+        write_snapshot(&dir, &pairs);
 
-    /// Port of Go `TestExpireNodesLeavesGlobalKeysAlone` (including persistent FjallDb).
-    #[test]
-    fn expire_nodes_leaves_global_keys_alone() {
-        let dir = ScratchDir::new("p2p_nodedb_global").unwrap();
-        let db =
-            NodeDb::open(dir.path().to_str().unwrap(), VERSION as i64, test_node_id()).unwrap();
-        let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
-        let fresh = SystemTime::now();
+        let db = open_at(&dir, &clock, limits(32, PER_IP));
+        let want = honest.len() + PER_IP + 1;
+        assert_eq!(db.len(), want);
+        for (i, id) in honest.iter().enumerate() {
+            // The bond of a build without ":bondport" vouches for the IP only.
+            assert!(db.has_bond_with_ip(*id, honest_ip(i), DAY));
+            assert!(db.bonded_node(*id, DAY).is_none());
+        }
+        let kept = |id: &NodeId| db.state.lock().entries.contains_key(id);
+        for (i, id) in churn.iter().enumerate() {
+            assert_eq!(kept(id), i >= churn.len() - PER_IP, "churn[{i}]");
+        }
+        assert!(kept(&orphan));
+        check_invariants(&db);
+        let ids: Vec<NodeId> = db.state.lock().entries.keys().copied().collect();
+        drop(db);
 
-        db.update_last_ping(NodeId::ZERO, stale).unwrap();
-        db.update_node(&Node::new(
-            NodeId::ZERO,
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            30303,
-            30303,
-        ))
-        .unwrap();
-        let bonded = test_node_id();
-        db.update_node(&Node::new(
-            bonded,
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            30303,
-            30303,
-        ))
-        .unwrap();
-        db.update_last_pong(bonded, fresh).unwrap();
-
-        let check = || {
-            assert!(db.get_raw_key(NODE_DB_VERSION_KEY).is_ok());
-            assert_eq!(
-                system_time_to_unix_secs(db.last_ping(NodeId::ZERO)),
-                system_time_to_unix_secs(stale)
-            );
-            assert!(db.node(NodeId::ZERO).is_some());
-            assert!(db.node(bonded).is_some());
-            assert_eq!(
-                system_time_to_unix_secs(db.last_pong(bonded)),
-                system_time_to_unix_secs(fresh)
-            );
+        // Reopening with the default limits trims nothing further and still enforces them.
+        let db = TestDb {
+            db: open_at(&dir, &clock, NodeDbLimits::default()),
+            clock: Arc::clone(&clock),
         };
+        assert!(db.state.lock().entries.keys().eq(ids.iter()));
+        for id in random_ids(30) {
+            db.bond(id, attacker, 35995);
+        }
+        assert_eq!(db.count_on(attacker), MAX_NODES_PER_IP);
+        db.check();
+        drop(db);
 
-        db.delete_node(NodeId::ZERO).unwrap();
-        check();
-        db.expire_nodes().unwrap();
-        check();
-        db.close();
+        // A smaller global limit keeps origin diversity.
+        let db = open_at(&dir, &clock, limits(6, PER_IP));
+        assert_eq!(db.len(), 6);
+        assert!(db.state.lock().by_group.values().all(|set| set.len() == 1));
+        check_invariants(&db);
     }
 
-    /// Port of Go `TestExpireNodesKeepsBondCompletedDuringSweep`.
+    /// Port of Go `TestNodeDBLoadTrimsOversizedLegacyDB`.
     #[test]
-    fn expire_nodes_keeps_bond_completed_during_sweep() {
-        let db = test_node_db();
-        let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
-        let fresh = SystemTime::now();
-
-        let pinged = test_node_id();
-        db.update_last_ping(pinged, stale).unwrap();
-
-        let known = test_node_id();
-        db.update_node(&Node::new(
-            known,
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
-            30303,
-            30303,
-        ))
-        .unwrap();
-        db.update_last_pong(known, stale).unwrap();
-
-        let (done_tx, done_rx) = mpsc::channel::<(NodeId, Result<(), P2pError>)>();
-        let db_hook = Arc::clone(&db);
-        let targets = [pinged, known];
-        let blocked_properly = Arc::new(AtomicBool::new(true));
-        let bp_clone = Arc::clone(&blocked_properly);
-
-        db.set_before_delete(Some(Arc::new(move |id| {
-            if !targets.contains(&id) {
-                return;
-            }
-            let (att_tx, att_rx) = mpsc::channel();
-            let (wr_tx, wr_rx) = mpsc::channel();
-            let db_w = Arc::clone(&db_hook);
-            let done_tx_w = done_tx.clone();
-            thread::spawn(move || {
-                let _ = att_tx.send(());
-                let res = db_w.update_last_pong(id, fresh).and_then(|_| {
-                    db_w.update_node(&Node::new(
-                        id,
-                        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)),
-                        30303,
-                        30303,
-                    ))
-                });
-                let _ = wr_tx.send(());
-                let _ = done_tx_w.send((id, res));
-            });
-            att_rx.recv().unwrap();
-            // While expire_node holds the exclusive write lock, the writer must remain blocked.
-            if wr_rx.recv_timeout(Duration::from_millis(120)).is_ok() {
-                bp_clone.store(false, Ordering::SeqCst);
-            }
-        })));
-
-        db.expire_nodes().unwrap();
-        assert!(
-            blocked_properly.load(Ordering::SeqCst),
-            "bond writes landed while sweep held write lock"
-        );
-
-        let mut finished = HashSet::new();
-        for _ in 0..2 {
-            let (id, res) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            res.unwrap();
-            finished.insert(id);
+    fn oversized_store_is_trimmed_while_loading() {
+        let scratch = ScratchDir::new("p2p_nodedb_oversized").unwrap();
+        let clock = TestClock::new();
+        let base = unix_secs(clock.wall());
+        let mut pairs = vec![version_pair(NODE_DB_VERSION)];
+        // 600 stale records over 30 /16s and 10 recent peers, each in its own /16.
+        for (i, id) in random_ids(600).into_iter().enumerate() {
+            let ip = v4(100, (i % 30) as u8, (i / 30) as u8, 1);
+            pairs.extend(legacy_record(id, ip, base - 5000 + i as i64));
         }
-        assert!(finished.contains(&pinged) && finished.contains(&known));
-        for id in [pinged, known] {
+        let honest = random_ids(10);
+        for (i, id) in honest.iter().enumerate() {
+            pairs.extend(legacy_record(*id, v4(150 + i as u8, 1, 1, 1), base - 10));
+        }
+        write_snapshot(scratch.path(), &pairs);
+        let db = open_at(scratch.path(), &clock, limits(16, 16));
+        assert_eq!(db.len(), 16);
+        assert!(honest.iter().all(|id| db.node(*id).is_some()));
+        check_invariants(&db);
+    }
+
+    /// Port of Go `TestNodeDBSeedsProtectedAtOpenSurviveTrim`.
+    #[test]
+    fn seeds_protected_at_open_survive_the_trim() {
+        let scratch = ScratchDir::new("p2p_nodedb_seeds").unwrap();
+        let path = scratch.path().to_str().unwrap();
+        let clock = TestClock::new();
+        let (seed, other) = (random_id(), random_id());
+        let ip = v4(198, 51, 100, 9);
+        let open = |protected: &[NodeId]| TestDb {
+            db: NodeDb::open(path, Arc::clone(&clock) as _, limits(8, 1), protected).unwrap(),
+            clock: Arc::clone(&clock),
+        };
+        let db = open(&[seed]);
+        db.bond(seed, ip, 35995);
+        clock.advance(Duration::from_secs(60));
+        db.bond(other, ip, 35995);
+        assert!(db.has(seed) && db.has(other));
+        drop(db);
+
+        let db = open(&[seed]);
+        assert!(db.has_bond_with_endpoint(seed, ip, 35995, DAY));
+        assert!(db.has(other) && db.len() == 2);
+        db.check();
+        drop(db);
+
+        // An identity that is no seed any more is trimmed like any other.
+        let db = open(&[]);
+        assert!(!db.has(seed) && db.has(other));
+        db.check();
+    }
+
+    /// Port of Go `TestNodeDBUnspecifiedIPsUseCappedUnknownBucket`.
+    #[test]
+    fn unspecified_ips_share_one_capped_host() {
+        const PER_IP: usize = 3;
+        let (any4, any6) = (v4(0, 0, 0, 0), "::".parse().unwrap());
+        for ips in [&[any4][..], &[any6], &[any4, any6]] {
+            let db = TestDb::new(64, PER_IP);
+            for (i, id) in random_ids(12).into_iter().enumerate() {
+                db.bond(id, ips[i % ips.len()], 35995);
+                db.clock.advance(SECOND);
+            }
+            for (i, id) in random_ids(4).into_iter().enumerate() {
+                db.put(id, ips[i % ips.len()]).unwrap();
+                db.clock.advance(SECOND);
+            }
+            assert_eq!(db.len(), PER_IP);
+            assert_eq!(db.state.lock().by_host[&HostKey::Unknown].len(), PER_IP);
             assert_eq!(
-                system_time_to_unix_secs(db.last_pong(id)),
-                system_time_to_unix_secs(fresh)
+                db.state.lock().by_group[&OriginGroup::Unknown].len(),
+                PER_IP
             );
-            assert!(db.node(id).is_some());
-        }
-        db.close();
-    }
-
-    /// Port of Go `TestCloseWaitsForRunningSweep`.
-    #[test]
-    fn close_waits_for_running_sweep() {
-        for bonded in [true, false] {
-            let db = NodeDb::open_with_timings(
-                "",
-                VERSION as i64,
-                test_node_id(),
-                Duration::from_millis(10),
-                NODE_DB_NODE_EXPIRATION,
-            )
-            .unwrap();
-            if bonded {
-                db.mark_bonded();
+            db.check();
+            for id in random_ids(2 * PER_IP) {
+                db.bond(id, v4(127, 0, 0, 1), 35995);
             }
-
-            let (in_tx, in_rx) = mpsc::channel();
-            let release = Arc::new((Mutex::new(false), Condvar::new()));
-            let rel_hook = Arc::clone(&release);
-            let in_tx = Mutex::new(Some(in_tx));
-            db.set_before_delete(Some(Arc::new(move |_| {
-                if let Some(tx) = in_tx.lock().take() {
-                    let _ = tx.send(());
-                }
-                let mut g = rel_hook.0.lock();
-                while !*g {
-                    rel_hook.1.wait(&mut g);
-                }
-            })));
-
-            let stale = test_node_id();
-            db.update_last_ping(stale, SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION)
-                .unwrap();
-            in_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("running sweep never reached seam");
-
-            let (closed_tx, closed_rx) = mpsc::channel();
-            let db_close = Arc::clone(&db);
-            thread::spawn(move || {
-                db_close.close();
-                let _ = closed_tx.send(());
-            });
-
-            assert!(
-                closed_rx.recv_timeout(Duration::from_millis(120)).is_err(),
-                "close returned while sweep still held iterator"
-            );
-            assert!(
-                db.has_raw_key(NODE_DB_VERSION_KEY).is_ok(),
-                "store was closed under running sweep"
-            );
-
-            *release.0.lock() = true;
-            release.1.notify_all();
-
-            closed_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("close did not return after sweep finished");
+            assert_eq!(db.len(), 3 * PER_IP);
+            db.check();
         }
     }
 
-    /// Port of Go `TestExpireNodesStopsBetweenIdentitiesOnQuit`.
+    /// Port of Go `TestNodeDBCommitBondRespectsCapacityBounds`, cases "per-IP limit" and
+    /// "unverified records are bounded too": generations go with the identities they belong to.
     #[test]
-    fn expire_nodes_stops_between_identities_on_quit() {
-        let db = test_node_db();
-        let mut ids = Vec::new();
-        for _ in 0..4 {
-            let id = test_node_id();
-            db.update_last_ping(id, SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION)
-                .unwrap();
-            ids.push(id);
+    fn bond_writes_respect_the_per_ip_limit() {
+        const PER_IP: usize = 4;
+        let db = TestDb::new(64, PER_IP);
+        let honest = random_ids(3);
+        let honest_ip = |i: usize| v4(198, 51, 100 + i as u8, 9);
+        let generations: Vec<u64> = honest
+            .iter()
+            .enumerate()
+            .map(|(i, id)| db.bond(*id, honest_ip(i), 30303))
+            .collect();
+        let flood = random_ids(5 * PER_IP);
+        for (i, id) in flood.iter().enumerate() {
+            db.clock.advance(SECOND);
+            db.bond(*id, v4(203, 0, 113, 7), 40000 + i as u16);
+        }
+        assert_eq!(db.len(), honest.len() + PER_IP);
+        for (i, id) in flood.iter().enumerate() {
+            let kept = i >= flood.len() - PER_IP;
+            assert_eq!(db.bonded_node(*id, DAY).is_some(), kept);
+            assert_eq!((db.has(*id), db.has_generation(*id)), (kept, kept));
+        }
+        for (i, id) in honest.iter().enumerate() {
+            assert!(db.bond_current(*id, honest_ip(i), 30303, generations[i]));
         }
 
-        let deleting = Arc::new(Mutex::new(Vec::new()));
-        let del_clone = Arc::clone(&deleting);
-        let db_clone = Arc::clone(&db);
-        db.set_before_delete(Some(Arc::new(move |id| {
-            let mut g = del_clone.lock();
-            g.push(id);
-            if g.len() == 1 {
-                db_clone.signal_quit();
-            }
-        })));
+        let unverified = v4(203, 0, 113, 8);
+        for id in random_ids(4 * PER_IP) {
+            db.put(id, unverified).unwrap();
+        }
+        assert_eq!(db.count_on(unverified), PER_IP);
+        // An unverified record never changes a bonded one.
+        let before = db.len();
+        let claim = Node::new(honest[0], honest_ip(0), 30999, 30999);
+        assert_eq!(db.update_node_if_unbonded(&claim, DAY), Ok(false));
+        assert!(db.bond_current(honest[0], honest_ip(0), 30303, generations[0]));
+        assert_eq!(db.len(), before);
+        db.check();
+    }
 
-        db.expire_nodes().unwrap();
-        let decided = deleting.lock().clone();
-        assert_eq!(decided.len(), 1);
-        for id in ids {
-            if id == decided[0] {
-                assert!(!db.has_entries(id));
+    /// Port of Go `TestNodeDBBondGenerationsBoundedUnderChurn`.
+    #[test]
+    fn store_stays_bounded_under_churn() {
+        const MAX: usize = 32;
+        let db = TestDb::new(MAX, 4);
+        for i in 0..3000u64 {
+            // 48 public IPs in 4 origin groups: both limits evict.
+            let ip = v4(60 + (i % 4) as u8, 7, (i % 12) as u8, 1);
+            if i % 3 == 0 {
+                db.bond(seq_id(i), ip, 30303);
             } else {
-                assert!(db.has_entries(id));
+                db.ip_bond(seq_id(i), ip, 30303);
+            }
+            if i % 64 == 0 {
+                db.clock.advance(SECOND);
+                db.check();
             }
         }
-        db.close();
+        assert_eq!(db.len(), MAX);
+        db.check();
+        db.clock.advance(DAY + Duration::from_secs(3600));
+        assert_eq!(db.expire(), MAX);
+        assert!(db.is_empty());
+        db.check();
     }
 
-    /// Port of Go `TestQuerySeedsReleasesIteratorAfterEachBatch`.
+    /// Port of Go `TestNodeDBStaleBondWritesDoNotRecreateEvictedNode` and
+    /// `TestNodeDBLateUpdatesDoNotRecreateEvictedNodes`.
     #[test]
-    fn query_seeds_releases_iterator_after_each_batch() {
-        let db = NodeDb::open("", VERSION as i64, test_node_id()).unwrap();
-        let mut stored = HashSet::new();
-        for i in 0..8u8 {
-            let id = test_node_id();
-            db.update_node(&Node::new(
-                id,
-                IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1)),
-                30303,
-                30303,
-            ))
-            .unwrap();
-            db.update_last_pong(id, SystemTime::now()).unwrap();
-            stored.insert(id);
-        }
+    fn late_writes_do_not_recreate_an_evicted_identity() {
+        let db = TestDb::new(16, 1);
+        // An orphan record of x would evict this one from the unknown-IP bucket.
+        let unknown = random_id();
+        db.put(unknown, v4(0, 0, 0, 0)).unwrap();
+        let ip = v4(203, 0, 113, 7);
+        let x = Node::new(random_id(), ip, 30001, 30001);
+        let y = Node::new(random_id(), ip, 30002, 30002);
+        let bond = |n: &Node| {
+            db.clock.advance(SECOND);
+            // Not peer-confirmed, so there is a TCP port left to confirm.
+            let now = db.now();
+            db.commit_bond(n, false, Some(now), now).unwrap().1
+        };
+        let peer_tcp = |n: &Node| db.state.lock().entries[&n.id].peer_tcp;
+        let gx = bond(&x);
+        let gy = bond(&y);
+        assert!(!db.has(x.id) && !db.has_generation(x.id));
 
-        let mut batches = Vec::new();
-        for want in [3, 3, 2, 0, 3] {
-            let seeds = db.query_seeds(3);
-            assert_eq!(db.alive_iterators(), 0);
-            assert_eq!(seeds.len(), want);
-            batches.push(seeds);
+        assert!(!db.bond_current(x.id, ip, x.udp, gx));
+        assert!(!db.update_last_ping(x.id, db.now()));
+        // Generation 0 is what a caller holds for a bond loaded from disk.
+        for generation in [gx, 0] {
+            db.record_find_fail(&x, generation);
+            db.confirm_peer_tcp(&x, generation, x.tcp);
         }
+        assert!(!db.has(x.id) && db.has(unknown));
+        assert!(db.bond_current(y.id, ip, y.udp, gy));
+        db.check();
 
-        let mut seen = HashSet::new();
-        for batch in &batches[..3] {
-            for n in batch {
-                assert!(stored.contains(&n.id));
-                assert!(seen.insert(n.id));
+        db.confirm_peer_tcp(&y, gy, y.tcp);
+        assert_eq!(peer_tcp(&y), y.tcp);
+        db.record_find_fail(&y, gy);
+        assert_eq!(db.find_fails(y.id), 1);
+
+        // x bonds again at the same endpoint; writes at the old generation do not reach it.
+        let gx2 = bond(&x);
+        assert!(gx2 > gy && !db.has(y.id));
+        assert!(!db.bond_current(x.id, ip, x.udp, gx));
+        db.record_find_fail(&x, gx);
+        assert_eq!(db.find_fails(x.id), 0);
+        db.confirm_peer_tcp(&x, gx, x.tcp);
+        assert_eq!(peer_tcp(&x), 0);
+        db.confirm_peer_tcp(&x, gx2, x.tcp);
+        assert_eq!(peer_tcp(&x), x.tcp);
+        db.check();
+    }
+
+    /// Port of Go `TestNodeDBIPOnlyBondWritesClearVerifiedPort`: a bond that proves only an IP
+    /// vouches for no endpoint.
+    #[test]
+    fn ip_only_bond_vouches_for_no_endpoint() {
+        let db = TestDb::new(16, 4);
+        let (id, ip) = (random_id(), v4(203, 0, 113, 7));
+        let generation = db.bond(id, ip, 30001);
+        db.clock.advance(SECOND);
+        db.ip_bond(id, ip, 30001);
+        assert!(db.bonded_node(id, DAY).is_none());
+        assert!(!db.has_bond_with_endpoint(id, ip, 30001, DAY));
+        assert!(!db.bond_current(id, ip, 30001, generation));
+        assert!(db.has_bond_with_ip(id, ip, DAY));
+        assert!(!db.has_bond_with_ip(id, v4(203, 0, 113, 8), DAY));
+        assert!(db.bond_generation(id) > generation);
+        db.check();
+    }
+
+    #[test]
+    fn bond_ages_and_failures() {
+        let db = TestDb::new(16, 4);
+        let node = Node::new(random_id(), v4(203, 0, 113, 7), 30001, 30001);
+        let generation = db.bond(node.id, node.ip, node.udp);
+        // A bond lasts just under its maximum age and does not count before it was made.
+        db.clock.advance(DAY - SECOND);
+        assert!(db.bonded_node(node.id, DAY).is_some());
+        db.clock.advance(SECOND);
+        assert!(db.bonded_node(node.id, DAY).is_none());
+        assert!(!db.has_bond_with_ip(node.id, node.ip, DAY));
+        let future = db.now() + SECOND;
+        db.commit_bond(&node, true, None, future).unwrap();
+        assert!(db.bonded_node(node.id, DAY).is_none());
+
+        // Five failures of the current bond remove the identity; a new bond resets them.
+        db.record_find_fail(&node, generation);
+        assert_eq!(db.find_fails(node.id), 0, "charged to a replaced bond");
+        let generation = db.bond(node.id, node.ip, node.udp);
+        for _ in 0..4 {
+            db.record_find_fail(&node, generation);
+        }
+        assert_eq!(db.find_fails(node.id), 4);
+        let generation = db.bond(node.id, node.ip, node.udp);
+        for fails in 1..5 {
+            db.record_find_fail(&node, generation);
+            assert_eq!(db.find_fails(node.id), fails);
+        }
+        db.record_find_fail(&node, generation);
+        assert!(!db.has(node.id));
+
+        // Port 0 is no endpoint.
+        let unusable = Node::new(node.id, node.ip, 0, 1);
+        assert_eq!(
+            db.commit_bond(&unusable, true, None, db.now()),
+            Err(DiscoverError::InvalidBondEndpoint)
+        );
+        assert!(db.is_empty());
+    }
+
+    /// A TCP port the peer signed is not replaced by one that somebody else names.
+    #[test]
+    fn unconfirmed_tcp_port_never_replaces_a_signed_one() {
+        let db = TestDb::new(16, 4);
+        let (id, ip) = (random_id(), v4(203, 0, 113, 7));
+        let commit = |tcp: u16, confirmed: bool| {
+            let node = Node::new(id, ip, 30001, tcp);
+            db.commit_bond(&node, confirmed, None, db.now())
+                .unwrap()
+                .0
+                .tcp
+        };
+        assert_eq!(commit(0, false), 30001, "falls back to the UDP port");
+        assert_eq!(commit(4000, false), 4000);
+        assert_eq!(commit(5000, true), 5000);
+        assert_eq!(commit(6000, false), 5000);
+        assert_eq!(commit(7000, true), 7000);
+    }
+
+    /// Port of Go `TestDiscV4RefreshBond*` at the store: the answer to a liveness probe is older
+    /// news than a bond made after the probe started.
+    #[test]
+    fn refresh_bond_yields_to_a_newer_bond() {
+        let db = TestDb::new(16, 4);
+        let old = Node::new(random_id(), v4(203, 0, 113, 7), 30001, 30001);
+        let since = db.bond(old.id, old.ip, old.udp);
+        let now = db.now();
+        let (stored, generation) = db.refresh_bond(&old, since, now, now).unwrap().unwrap();
+        assert_eq!(stored, old);
+        assert!(generation > since);
+
+        let moved = db.bond(old.id, old.ip, 30002);
+        assert_eq!(db.refresh_bond(&old, generation, now, now), Ok(None));
+        assert!(db.bond_current(old.id, old.ip, 30002, moved));
+
+        // An identity that expired meanwhile is bonded again under the limits.
+        db.delete(old.id);
+        assert!(db.refresh_bond(&old, moved, now, now).unwrap().is_some());
+        assert!(db.has_bond_with_endpoint(old.id, old.ip, old.udp, DAY));
+        db.check();
+    }
+
+    /// The rules of Go `ExpireNodes`.
+    #[test]
+    fn expiry_rules() {
+        let db = TestDb::new(16, 16);
+        let ip = v4(203, 0, 113, 7);
+        let ids = random_ids(7);
+        let [bonded, seed, bonded_seed, unanswered, unknown, fresh, at_limit] = ids[..] else {
+            unreachable!();
+        };
+        db.bond(at_limit, ip, 1);
+        db.clock.advance(SECOND);
+        // Everything but `fresh` and `at_limit` is made too old below.
+        let old = db.now() - 2 * DAY;
+        for id in [bonded, bonded_seed] {
+            let node = Node::new(id, ip, 1, 1);
+            db.commit_bond(&node, true, Some(db.now()), old).unwrap();
+        }
+        for id in [seed, unanswered, unknown] {
+            db.put(id, ip).unwrap();
+        }
+        db.update_last_ping(seed, old);
+        db.update_last_ping(unanswered, old);
+        db.clock.advance(DAY - SECOND);
+        db.bond(fresh, ip, 1);
+
+        let seeds = HashSet::from([seed, bonded_seed]);
+        assert_eq!(db.expire_nodes(DAY, &seeds), 3);
+        let kept: Vec<bool> = ids.iter().map(|id| db.has(*id)).collect();
+        // A seed is kept until it has bonded once; a record without any time never expires.
+        assert_eq!(kept, [false, true, false, false, true, true, true]);
+        db.clock.advance(SECOND);
+        assert_eq!(db.expire_nodes(DAY, &seeds), 1);
+        assert!(!db.has(at_limit));
+        db.check();
+    }
+
+    /// The rules of Go `QuerySeeds`: identity order, answered within `max_age`, at most `n`.
+    #[test]
+    fn query_seeds_returns_recently_answering_nodes_in_order() {
+        let db = TestDb::new(64, 64);
+        let ip = v4(203, 0, 113, 7);
+        let mut answered = random_ids(8);
+        db.bond(random_id(), ip, 1);
+        db.clock.advance(DAY + SECOND);
+        for id in &answered {
+            db.bond(*id, ip, 1);
+        }
+        db.put(random_id(), ip).unwrap();
+        answered.sort_unstable();
+        let query = |n| -> Vec<NodeId> { db.query_seeds(n, DAY).iter().map(|n| n.id).collect() };
+        assert_eq!(query(3), answered[..3]);
+        assert_eq!(query(3), answered[..3], "every query starts over");
+        assert_eq!(query(100), answered);
+        assert!(query(0).is_empty());
+    }
+
+    /// Port of Go `TestNodeDBConcurrentBoundedWritesAreConsistent` and
+    /// `TestNodeDBBondWritesConcurrentStayBounded`.
+    #[test]
+    fn concurrent_writes_stay_bounded() {
+        const MAX: usize = 32;
+        let ids: Vec<NodeId> = (0..300).map(seq_id).collect();
+        let db = TestDb::protecting(MAX, 3, &ids[..2]);
+        let ips = [
+            "203.0.113.1",
+            "203.0.113.2",
+            "203.0.7.3",
+            "45.33.1.1",
+            "45.33.2.2",
+            "8.8.8.8",
+            "127.0.0.1",
+            "2001:db8::1",
+            "2001:db8::2",
+        ]
+        .map(|ip| ip.parse::<IpAddr>().unwrap());
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8u64)
+                .map(|seed| {
+                    let (db, ids, ips) = (&db, &ids, &ips);
+                    scope.spawn(move || {
+                        let mut rng = WyRand::from_seed(seed + 1);
+                        for _ in 0..400 {
+                            let id = ids[rng.next_usize(ids.len())];
+                            let ip = ips[rng.next_usize(ips.len())];
+                            let node = Node::new(id, ip, 1, 1);
+                            let now = db.now();
+                            match rng.next_usize(7) {
+                                0 | 1 => {
+                                    let (bonded, generation) =
+                                        db.commit_bond(&node, false, Some(now), now).unwrap();
+                                    db.confirm_peer_tcp(&bonded, generation, bonded.tcp);
+                                    db.record_find_fail(&bonded, generation);
+                                }
+                                2 => drop(db.update_node_if_unbonded(&node, DAY).unwrap()),
+                                3 => drop(db.update_last_ping(id, now)),
+                                4 => db.ip_bond(id, ip, 1),
+                                5 => drop(db.refresh_bond(&node, 0, now, now).unwrap()),
+                                _ => db.delete(id),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    db.clock.advance(Duration::from_secs(3600));
+                    db.expire_nodes(DAY, &HashSet::from([ids[0]]));
+                    assert!(db.len() <= MAX);
+                    assert!(db.query_seeds(16, DAY).len() <= 16);
+                    std::thread::yield_now();
+                }
+            });
+            let done: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+            stop.store(true, Ordering::Relaxed);
+            assert!(done.iter().all(Result::is_ok));
+        });
+        db.check();
+    }
+
+    /// Port of the reset half of Go `TestNodeDBVersionMismatchResetIsAtomic`: the file is
+    /// rewritten at once. A store without a version keeps its records and gets one
+    /// (Go `ensureVersion`).
+    #[test]
+    fn another_schema_version_drops_every_record() {
+        let scratch = ScratchDir::new("p2p_nodedb_ver").unwrap();
+        let clock = TestClock::new();
+        let now = unix_secs(clock.wall());
+        let id = random_id();
+        let record = legacy_record(id, v4(203, 0, 113, 9), now);
+        let current = version_pair(NODE_DB_VERSION);
+        for (version, kept) in [
+            (Some(version_pair(3)), 0),
+            (Some(version_pair(5)), 0),
+            (Some((NODE_DB_VERSION_KEY.to_vec(), vec![0x80])), 0),
+            (Some(current.clone()), 1),
+            (None, 1),
+        ] {
+            let mut pairs = record.clone();
+            pairs.extend(version.clone());
+            write_snapshot(scratch.path(), &pairs);
+            for _ in 0..2 {
+                let db = open_at(scratch.path(), &clock, NodeDbLimits::default());
+                assert_eq!(db.len(), kept, "version {version:?}");
+                let (_, file) =
+                    AtomicSnapFile::load(&scratch.path().join(NODEDB_SNAP_FILE)).unwrap();
+                let mut stored = decode_pairs(&file).unwrap();
+                assert_eq!(stored.pop(), Some((&current.0[..], &current.1[..])));
+                assert_eq!(stored.is_empty(), kept == 0, "version {version:?}");
             }
         }
-        assert_eq!(seen.len(), stored.len());
-        for (i, n) in batches[4].iter().enumerate() {
-            assert_eq!(n.id, batches[0][i].id);
-        }
-        db.close();
     }
 
-    /// Port of Go `TestQuerySeedsCloseRace` (`p2p/discover/database_seeder_race_test.go`).
+    /// Go `decodeEnodeRLP`: an IP has 4 or 16 bytes. Packets are read more leniently.
     #[test]
-    fn query_seeds_close_race() {
-        let db = NodeDb::open("", VERSION as i64, test_node_id()).unwrap();
-        for _ in 0..8 {
-            db.update_last_ping(test_node_id(), SystemTime::now())
-                .unwrap();
-        }
-        let d1 = Arc::clone(&db);
-        let d2 = Arc::clone(&db);
-        let d3 = Arc::clone(&db);
-        let t1 = thread::spawn(move || {
-            let _ = d1.query_seeds(4);
-        });
-        let t2 = thread::spawn(move || {
-            let _ = d2.query_seeds(4);
-        });
-        let t3 = thread::spawn(move || {
-            d3.close();
-        });
-        t1.join().unwrap();
-        t2.join().unwrap();
-        t3.join().unwrap();
-    }
-
-    #[test]
-    fn persistent_version_mismatch_flushes_db() {
-        let dir = ScratchDir::new("p2p_nodedb_ver").unwrap();
-        let path = dir.path().to_str().unwrap();
-        let id = test_node_id();
-        {
-            let db = NodeDb::open(path, 3, test_node_id()).unwrap();
-            db.update_node(&Node::new(
-                id,
-                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
-                30303,
-                30303,
-            ))
-            .unwrap();
-            db.close();
-        }
-        {
-            let db = NodeDb::open(path, 4, test_node_id()).unwrap();
-            assert!(db.node(id).is_none(), "old version data must be flushed");
-            db.close();
+    fn stored_records_need_an_ip() {
+        let id = random_id();
+        let record = |ip: &[u8]| {
+            let mut raw = Node::new(id, v4(0, 0, 0, 0), 30303, 30304).rlp_to_vec();
+            // List header, then the header and the 4 bytes of the IP.
+            assert_eq!(raw[..2], [0xf8, raw.len() as u8 - 2]);
+            assert_eq!(raw[2..7], [0x84, 0, 0, 0, 0]);
+            raw.splice(3..7, ip.iter().copied());
+            raw[2] = 0x80 + ip.len() as u8;
+            raw[1] = raw.len() as u8 - 2;
+            decode_node(&raw).map(|n| n.ip)
+        };
+        assert_eq!(record(&[8, 8, 4, 4]), Some(v4(8, 8, 4, 4)));
+        assert_eq!(record(&[0; 16]), Some("::".parse().unwrap()));
+        assert_eq!(record(&[0; 4]), Some(v4(0, 0, 0, 0)));
+        for len in [0, 1, 3, 5, 15, 17] {
+            assert_eq!(record(&vec![8; len]), None, "{len} bytes");
         }
     }
 
+    /// Port of Go `canonicalNodeIP` in `HasBondWithEndpoint`, `HasBondWithIP` and `BondCurrent`: an
+    /// IPv4-mapped address is its IPv4 address.
     #[test]
-    fn drop_without_close_exits_expirer_promptly() {
-        let db = NodeDb::open("", 4, test_node_id()).unwrap();
-        let weak = Arc::downgrade(&db);
-        let start = std::time::Instant::now();
+    fn bonds_are_found_under_the_ipv4_mapped_address() {
+        let db = TestDb::new(8, 8);
+        let id = random_id();
+        let generation = db.bond(id, v4(8, 8, 8, 8), 30303);
+        let holds = |ip: &str| {
+            let ip = ip.parse().unwrap();
+            [
+                db.has_bond_with_endpoint(id, ip, 30303, DAY),
+                db.has_bond_with_ip(id, ip, DAY),
+                db.bond_current(id, ip, 30303, generation),
+            ]
+        };
+        assert_eq!(holds("8.8.8.8"), [true; 3]);
+        assert_eq!(holds("::ffff:8.8.8.8"), [true; 3]);
+        assert_eq!(holds("::ffff:8.8.4.4"), [false; 3]);
+        assert_eq!(holds("::8.8.8.8"), [false; 3]);
+    }
+
+    /// Snapshots of earlier zenon-rs builds name three fields `:discover:<field>`.
+    #[test]
+    fn earlier_field_names_are_read() {
+        let scratch = ScratchDir::new("p2p_nodedb_names").unwrap();
+        let clock = TestClock::new();
+        let now = unix_secs(clock.wall());
+        let node = Node::new(random_id(), v4(203, 0, 113, 9), 30303, 30304);
+        let int = |field, v| (make_key(node.id, field), encode_signed_varint(v));
+        write_snapshot(
+            scratch.path(),
+            &[
+                version_pair(NODE_DB_VERSION),
+                (make_key(node.id, DISCOVER), node.rlp_to_vec()),
+                int(":discover:lastping", now - 2),
+                int(":discover:lastpong", now - 1),
+                int(":discover:findfail", 3),
+            ],
+        );
+        let db = open_at(scratch.path(), &clock, NodeDbLimits::default());
+        assert_eq!(db.query_seeds(1, DAY), std::slice::from_ref(&node));
+        assert_eq!(db.find_fails(node.id), 3);
+        // It never recorded which endpoint answered.
+        assert!(db.bonded_node(node.id, DAY).is_none());
+        assert!(!db.has_bond_with_ip(node.id, node.ip, DAY));
+        assert_eq!(db.state.lock().entries[&node.id].last_ping, now - 2);
+    }
+
+    #[test]
+    fn corrupt_store_is_moved_aside() {
+        let scratch = ScratchDir::new("p2p_nodedb_corrupt").unwrap();
+        let clock = TestClock::new();
+        let dir = scratch.path().join("nodedb");
+        fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join(NODEDB_SNAP_FILE);
+        fs::write(&snap, b"corrupt-garbage-not-snap").unwrap();
+
+        let node = Node::new(random_id(), v4(10, 0, 0, 42), 30303, 30303);
+        let db = open_at(&dir, &clock, NodeDbLimits::default());
+        db.update_node_if_unbonded(&node, DAY).unwrap();
         drop(db);
-        assert!(
-            weak.upgrade().is_none(),
-            "NodeDb must drop immediately without expirer holding a strong Arc"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "Drop waited for cleanup cycle: {:?}",
-            start.elapsed()
-        );
-    }
-
-    #[test]
-    fn persistent_corrupt_nodedb_is_quarantined_and_recreated() {
-        let dir = ScratchDir::new("p2p_nodedb_corrupt").unwrap();
-        let db_path = dir.path().join("nodedb");
-        fs::create_dir_all(&db_path).unwrap();
-        let garbage = b"corrupt-garbage-not-snap";
-        fs::write(db_path.join(NODEDB_SNAP_FILE), garbage).unwrap();
-
-        let id = test_node_id();
-        let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id())
-            .expect("corrupt nodeDB must be quarantined and recreated fresh");
-        let n = Node::new(id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42)), 30303, 30303);
-        db.update_node(&n).unwrap();
-        assert_eq!(db.node(id).unwrap(), n);
-        db.close();
-
-        // Confirm the corrupt snapshot was moved aside rather than silently running in-memory.
-        let quarantined: Vec<_> = fs::read_dir(&db_path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("nodedb.snap.corrupt-")
-            })
-            .collect();
-        assert_eq!(quarantined.len(), 1, "corrupt file should be quarantined");
-        assert_eq!(fs::read(quarantined[0].path()).unwrap(), garbage);
-
-        // Reopen persisted fresh DB to confirm durability on disk.
-        let db2 = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
-        assert_eq!(db2.node(id).unwrap(), n);
-        db2.close();
-    }
-
-    /// The default `PeerstoreDir` is a directory in ours, and an operator may keep more there.
-    #[test]
-    fn a_nodedb_moves_nothing_that_is_not_its_own() {
-        let dir = ScratchDir::new("p2p_nodedb_foreign").unwrap();
-        let db_path = dir.path().join("network");
-        let peers = db_path.join("libp2p-peerstore").join("peerdb.snap");
-        fs::create_dir_all(peers.parent().unwrap()).unwrap();
-        fs::write(&peers, b"peers").unwrap();
-        fs::write(db_path.join("notes.txt"), b"notes").unwrap();
-
-        // Without a snapshot, then with a damaged one.
-        for damaged in [false, true] {
-            if damaged {
-                fs::write(db_path.join(NODEDB_SNAP_FILE), b"garbage").unwrap();
-            }
-            let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
-            db.close();
-            assert_eq!(fs::read(&peers).unwrap(), b"peers");
-            assert_eq!(fs::read(db_path.join("notes.txt")).unwrap(), b"notes");
-            let beside = fs::read_dir(dir.path()).unwrap().count();
-            assert_eq!(beside, 1, "the directory itself must stay");
-        }
-
-        // A file in place of the directory is not ours either.
-        let file = dir.path().join("file");
-        fs::write(&file, b"file").unwrap();
-        assert!(NodeDb::open(file.to_str().unwrap(), 4, test_node_id()).is_err());
-        assert_eq!(fs::read(&file).unwrap(), b"file");
-    }
-
-    #[test]
-    fn locked_nodedb_returns_error_without_quarantine_and_preserves_data() {
-        let dir = ScratchDir::new("p2p_nodedb_locked").unwrap();
-        let db_path = dir.path().join("nodedb");
-        let id = test_node_id();
-        let n = Node::new(id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77)), 30303, 30303);
-
-        let db1 = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
-        db1.update_node(&n).unwrap();
-
-        // Opening a second handle while db1 holds ZENON.LOCK must return Err and MUST NOT
-        // quarantine or rename the live database directory.
-        assert!(
-            NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).is_err(),
-            "second open on locked nodeDB must fail"
-        );
-        let quarantined: Vec<_> = [dir.path(), &db_path]
-            .into_iter()
-            .flat_map(|d| fs::read_dir(d).unwrap())
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
-            .collect();
-        assert!(
-            quarantined.is_empty(),
-            "locked nodeDB must NEVER be quarantined"
-        );
-
-        db1.close();
-        drop(db1);
-
-        // Reopen after unlock confirms stored records are completely intact.
-        let db2 = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
-        assert_eq!(db2.node(id).unwrap(), n);
-        db2.close();
-    }
-
-    #[test]
-    fn persistent_rapid_writes_coalesce_and_persist_on_close() {
-        let dir = ScratchDir::new("p2p_nodedb_coalesce").unwrap();
-        let db_path = dir.path().join("nodedb");
-        let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
-
-        let id = test_node_id();
-        let node = Node::new(id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 30303, 30303);
-        db.update_node(&node).unwrap();
-
-        // 100 rapid pong updates must coalesce in RAM rather than fsyncing AtomicSnapFile 100x.
-        let start = Instant::now();
-        let last_ts = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
-        for i in 0..100u64 {
-            let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_001 + i);
-            db.update_last_pong(id, ts).unwrap();
-        }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "100 rapid update_last_pong writes took {elapsed:?} (expected coalesced RAM writes, not per-write fsync)"
-        );
-
-        db.close();
+        assert_eq!(quarantined(&dir), 1);
+        let files = fs::read_dir(&dir).unwrap();
+        let garbage = files.filter(|e| {
+            fs::read(e.as_ref().unwrap().path()).unwrap() == b"corrupt-garbage-not-snap"
+        });
+        assert_eq!(garbage.count(), 1);
+        let db = open_at(&dir, &clock, NodeDbLimits::default());
+        assert_eq!(db.node(node.id), Some(node.clone()));
         drop(db);
 
-        let reopened = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
-        assert_eq!(reopened.node(id).unwrap(), node);
-        assert_eq!(reopened.last_pong(id), last_ts);
-        reopened.close();
+        // Truncated pairs inside a valid snapshot file, and an unknown version of it.
+        let truncated = [&2u32.to_le_bytes()[..], &[7, 0, 0, 0], b"versi"].concat();
+        for (moved, version, encoded) in [
+            (2, NODEDB_SNAP_VERSION, &truncated[..]),
+            (3, NODEDB_SNAP_VERSION + 1, &[0; 4]),
+        ] {
+            AtomicSnapFile::save(&snap, version, encoded).unwrap();
+            let db = open_at(&dir, &clock, NodeDbLimits::default());
+            assert!(db.is_empty());
+            assert_eq!(quarantined(&dir), moved);
+            assert!(snap.exists(), "no new store in its place");
+        }
+        assert_eq!(quarantined(scratch.path()), 0, "the directory was moved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_left_of_a_failed_move() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDir::new("p2p_nodedb_stuck").unwrap();
+        let dir = scratch.path().join("nodedb");
+        fs::create_dir(&dir).unwrap();
+        for file in [NODEDB_LOCK_FILE, NODEDB_SNAP_FILE] {
+            fs::write(dir.join(file), b"corrupt").unwrap();
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let opened = open_snapshot(&dir).is_ok();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // Only root can move the file.
+        assert_eq!(quarantined(&dir), usize::from(opened));
+        assert_eq!(dir.join(NODEDB_SNAP_FILE).exists(), !opened);
+    }
+
+    #[test]
+    fn locked_store_is_neither_shared_nor_moved_aside() {
+        let scratch = ScratchDir::new("p2p_nodedb_locked").unwrap();
+        let dir = scratch.path().join("nodedb");
+        let clock = TestClock::new();
+        let node = Node::new(random_id(), v4(10, 0, 0, 77), 30303, 30303);
+        let db = open_at(&dir, &clock, NodeDbLimits::default());
+        db.update_node_if_unbonded(&node, DAY).unwrap();
+        let second = NodeDb::open(
+            dir.to_str().unwrap(),
+            Arc::clone(&clock) as _,
+            NodeDbLimits::default(),
+            &[],
+        );
+        assert!(second.is_err());
+        assert_eq!(quarantined(&dir), 0);
+
+        // Closing releases the lock, and the closed store refuses writes and stays off the file.
+        db.close();
+        let reopened = open_at(&dir, &clock, NodeDbLimits::default());
+        assert_eq!(reopened.node(node.id), Some(node.clone()));
+        assert_eq!(
+            db.update_node_if_unbonded(&node, DAY),
+            Err(DiscoverError::NodeDbClosed)
+        );
+        assert!(db.node(node.id).is_none());
+        db.close();
+        db.flush();
+    }
+
+    /// Writes reach the disk with the next flush, and a failed flush is made up for later
+    /// (Go `TestNodeDBFailedCommitDuringBondIPMoveKeepsIndexAndDisk` has no smaller unit here:
+    /// a snapshot always holds whole writes).
+    #[test]
+    fn flush_persists_and_retries() {
+        let scratch = ScratchDir::new("p2p_nodedb_flush").unwrap();
+        let dir = scratch.path().join("nodedb");
+        let copy = scratch.path().join("copy");
+        let clock = TestClock::new();
+        let db = open_at(&dir, &clock, NodeDbLimits::default());
+        let node = Node::new(random_id(), v4(203, 0, 113, 7), 30303, 30304);
+        let now = clock.wall();
+        let on_disk = || {
+            let (_, payload) = AtomicSnapFile::load(&dir.join(NODEDB_SNAP_FILE)).unwrap();
+            decode_entries(&payload).unwrap().0
+        };
+        db.commit_bond(&node, true, Some(now), now).unwrap();
+        assert!(on_disk().is_empty());
+        db.flush();
+        let entry = &on_disk()[&node.id];
+        assert_eq!(entry.node.as_ref(), Some(&node));
+        assert!(entry.is_bonded_at(node.ip, node.udp));
+        let sec = unix_secs(now);
+        assert_eq!((entry.last_ping, entry.last_pong), (sec, sec));
+        assert_eq!((entry.peer_tcp, entry.generation), (node.tcp, 0));
+
+        // The directory disappears: the change stays pending until a flush succeeds.
+        let moved = Node::new(node.id, node.ip, 30305, 30304);
+        db.commit_bond(&moved, true, None, now).unwrap();
+        fs::rename(&dir, &copy).unwrap();
+        db.flush();
+        fs::rename(&copy, &dir).unwrap();
+        assert_eq!(on_disk()[&node.id].node.as_ref(), Some(&node));
+        db.flush();
+        assert_eq!(on_disk()[&node.id].node.as_ref(), Some(&moved));
     }
 }

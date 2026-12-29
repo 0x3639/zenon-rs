@@ -5,12 +5,13 @@
 //! (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §4.4.1).
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use zenon_common::lru::LruMap;
-use zenon_common::storage::{KvError, KvIter as StorageKvIter};
+use zenon_common::storage::{
+    map_range, read_range_over, KvEntries, KvError, KvIter as StorageKvIter,
+};
 use zenon_common::sync::Mutex;
 
 use crate::batch_committer::{parse_entry_by_height_key, FrontierView, PinnedStagedView};
@@ -228,10 +229,12 @@ impl RollbackCache {
         }
     }
 
-    /// Loads or reads via epoch-checked lock-free `HeightLog::read_rollback_at_epoch(h)` the
-    /// per-height rollback delta, returning `Err(StoreError::Closed)` if the backing store was
-    /// closed (B2) or `Err(StoreError::StaleSnapshot)` if a reorg occurred after `base_frontier`
-    /// was pinned (B3).
+    /// Loads the per-height rollback delta as `base_frontier` sees it, or reads it lock-free from
+    /// the `HeightLog`, returning `Err(StoreError::Closed)` if the backing store was closed (B2).
+    ///
+    /// The cache holds the branch of the store. A view that a reorg has cut off goes without it,
+    /// both ways (B3). It is asked after the probe, since a reorg between the two could have put
+    /// the other branch there, and again before the insert: a reorg after that purges it.
     fn load_height_delta(
         &self,
         expected_gen: u64,
@@ -241,28 +244,22 @@ impl RollbackCache {
         if base_frontier.is_closed() {
             return Err(StoreError::Closed);
         }
-        let expected_epoch = base_frontier.reorg_epoch();
-        if base_frontier.height_log().reorg_epoch() != expected_epoch {
-            return Err(StoreError::StaleSnapshot);
-        }
-        if let Some(cached) = self.get_l1(height) {
+        if let Some(cached) = self.get_l1(height).filter(|_| base_frontier.is_on_branch()) {
             if base_frontier.is_closed() {
                 return Err(StoreError::Closed);
             }
-            if base_frontier.height_log().reorg_epoch() != expected_epoch {
-                return Err(StoreError::StaleSnapshot);
-            }
             return Ok(cached);
         }
-        // Disk pread runs completely outside ALL cache mutexes, pinned to base_frontier's reorg_epoch!
-        let raw = base_frontier
-            .height_log()
-            .read_rollback_at_epoch(height, Some(expected_epoch))?;
-        let patch = Patch::from_dump(&raw)?;
+        // Disk pread runs completely outside ALL cache mutexes.
+        let patch = base_frontier
+            .read_rollback(height)?
+            .ok_or(StoreError::NotFound)?;
         let mut map = DeltaMap::new();
         apply_patch_without_override(&mut map, &patch);
         let arc = Arc::new(map);
-        self.put_l1_if_gen(expected_gen, height, Arc::clone(&arc));
+        if base_frontier.is_on_branch() {
+            self.put_l1_if_gen(expected_gen, height, Arc::clone(&arc));
+        }
         Ok(arc)
     }
 
@@ -340,6 +337,21 @@ impl HistoricalBase {
             Self::Staged(pv) => pv.range_nom_up_to(start, end, max_height),
         }
     }
+
+    #[inline]
+    fn read_nom_range_up_to(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        max_height: u64,
+    ) -> Result<KvEntries, StoreError> {
+        let table = TableId::NomState;
+        match self {
+            Self::Durable(fv) => fv.read_range_up_to(table, start, end, limit, max_height),
+            Self::Staged(pv) => pv.read_range_up_to(table, start, end, limit, max_height),
+        }
+    }
 }
 
 /// Lock-free reconstructed read view of `NomState` at an ancestor height `target_height`.
@@ -379,7 +391,7 @@ impl HistoricalView {
 
     /// Constructs a [`HistoricalView`] by unwinding inverse rollback deltas backwards from an
     /// immutable [`PinnedStagedView`] (`O(frontier - target)` when `target` is close to the staged
-    /// tip, e.g. `H - 1` tick boundaries).
+    /// tip, e.g. `H - 1` tick boundaries, or when a [`HistoricalStepper`] walks there).
     #[must_use]
     pub(crate) fn from_staged_unwound(
         base_staged: Arc<PinnedStagedView>,
@@ -414,13 +426,6 @@ impl HistoricalView {
             return Ok(Self::empty(base_frontier));
         }
 
-        // B3: Reject stale pre-reorg FrontierViews BEFORE consulting L1/L2 RollbackCache so
-        // post-reorg fork-B cache entries can NEVER bleed into a pinned fork-A snapshot!
-        let expected_epoch = base_frontier.reorg_epoch();
-        if base_frontier.height_log().reorg_epoch() != expected_epoch {
-            return Err(StoreError::StaleSnapshot);
-        }
-
         if target_height == frontier_height {
             return Ok(Self {
                 target_height,
@@ -432,14 +437,14 @@ impl HistoricalView {
         let gen = cache.generation();
 
         // Check L2 for an existing folded overlay at `target_height` we can incrementally extend.
-        let (start_h, mut folded) = if let Some((cached_frontier, cached_delta)) =
-            cache.get_l2(target_height, frontier_height)
+        // B3: once a reorg has cut this view off, L1/L2 hold another branch. They are left alone
+        // then (see `RollbackCache::load_height_delta`), and each height is read again.
+        let (start_h, mut folded) = if let Some((cached_frontier, cached_delta)) = cache
+            .get_l2(target_height, frontier_height)
+            .filter(|_| base_frontier.is_on_branch())
         {
             if base_frontier.is_closed() {
                 return Err(StoreError::Closed);
-            }
-            if base_frontier.height_log().reorg_epoch() != expected_epoch {
-                return Err(StoreError::StaleSnapshot);
             }
             if cached_frontier == frontier_height {
                 return Ok(Self {
@@ -462,13 +467,10 @@ impl HistoricalView {
         if base_frontier.is_closed() {
             return Err(StoreError::Closed);
         }
-        if base_frontier.height_log().reorg_epoch() != expected_epoch {
-            return Err(StoreError::StaleSnapshot);
-        }
 
         let folded_arc = Arc::new(folded);
         // Cache folded overlays for multi-height ancestors in L2 (bounded by L2_CACHE_MAX_BYTES).
-        if frontier_height - target_height >= 1 {
+        if frontier_height - target_height >= 1 && base_frontier.is_on_branch() {
             cache.put_l2_if_gen(gen, target_height, frontier_height, Arc::clone(&folded_arc));
         }
 
@@ -535,20 +537,38 @@ impl HistoricalView {
             return Ok(Box::new(std::iter::empty()));
         }
 
-        let start_bound = Bound::Included(start);
-        let end_bound = if end.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Excluded(end)
-        };
-        let local: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
-            .folded_delta
-            .range::<[u8], _>((start_bound, end_bound))
+        let local = map_range(&self.folded_delta, start, end)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-
         let base_iter = self.base.range_nom_up_to(start, end, self.target_height)?;
         Ok(Box::new(MergedKvIter::new(local, base_iter)))
+    }
+
+    /// Returns the first `limit` entries of `[start, end)` at `self.target_height`
+    /// (`end.is_empty()` = unbounded), in parts whose size depends on `limit` only.
+    pub fn read_range(
+        &self,
+        table: TableId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<KvEntries, StoreError> {
+        if table != TableId::NomState || self.target_height == 0 || self.base.is_closed() {
+            return self.range(table, start, end)?.take(limit).collect();
+        }
+        read_range_over(
+            start,
+            end,
+            limit,
+            |start, end, n| {
+                let writes = map_range(&self.folded_delta, start, end).take(n);
+                writes.map(|(k, v)| (k.clone(), v.clone())).collect()
+            },
+            |start, end, n| {
+                self.base
+                    .read_nom_range_up_to(start, end, n, self.target_height)
+            },
+        )
     }
 
     /// Returns a bidirectional iterator over all keys in `table` starting with `prefix`.
@@ -563,6 +583,72 @@ impl HistoricalView {
     }
 }
 
+/// Walks from the frontier of a view down through the states below it, one rollback patch at a time
+/// (`chain.HistoricalStepper`).
+///
+/// [`HistoricalView::reconstruct`] begins at the frontier again for every height, so that asking for
+/// many of them costs their number times their distance. This keeps what it has undone: all heights
+/// together cost one walk to the lowest, if they are asked for from the top down.
+///
+/// It reads through its own view and not through the [`RollbackCache`], so a rollback of the store
+/// is of no matter to it, and a long walk does not push out what other readers keep there.
+pub struct HistoricalStepper {
+    view: Arc<PinnedStagedView>,
+    height: u64,
+    undone: Arc<DeltaMap>,
+}
+
+impl HistoricalStepper {
+    /// Starts at the frontier of `view`.
+    #[must_use]
+    pub fn new(view: Arc<PinnedStagedView>) -> Self {
+        Self {
+            height: view.frontier().height,
+            view,
+            undone: Arc::default(),
+        }
+    }
+
+    /// The state at `target_height`. If that is above the last one, the walk begins again.
+    ///
+    /// Whoever keeps the returned view while the walk goes on pays for a copy of what is undone.
+    pub fn step_to(&mut self, target_height: u64) -> Result<HistoricalView, StoreError> {
+        if self.view.is_closed() {
+            return Err(StoreError::Closed);
+        }
+        let frontier_height = self.view.frontier().height;
+        if target_height > frontier_height {
+            return Err(StoreError::InvalidArgument(format!(
+                "requested historical height {target_height} exceeds frontier height {frontier_height}"
+            )));
+        }
+        if target_height == 0 {
+            return Ok(HistoricalView::empty(Arc::clone(self.view.base_view())));
+        }
+        if target_height > self.height {
+            self.height = frontier_height;
+            self.undone = Arc::default();
+        }
+        while self.height > target_height {
+            let rollback = self
+                .view
+                .read_rollback(self.height)?
+                .ok_or(StoreError::NotFound)?;
+            let undone = Arc::make_mut(&mut self.undone);
+            // On the way down the lower patch has the older value, so the last write wins here.
+            for (key, before) in rollback.iter() {
+                undone.insert(key.to_vec(), before.map(<[u8]>::to_vec));
+            }
+            self.height -= 1;
+        }
+        Ok(HistoricalView::from_staged_unwound(
+            Arc::clone(&self.view),
+            target_height,
+            Arc::clone(&self.undone),
+        ))
+    }
+}
+
 impl zenon_common::storage::KvRead for HistoricalView {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         HistoricalView::get(self, TableId::NomState, key).map_err(KvError::from)
@@ -571,6 +657,11 @@ impl zenon_common::storage::KvRead for HistoricalView {
     fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
         let iter = HistoricalView::prefix_iter(self, TableId::NomState, prefix)?;
         Ok(Box::new(iter.map(|item| item.map_err(KvError::from))))
+    }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        let entries = HistoricalView::read_range(self, TableId::NomState, start, end, limit);
+        entries.map_err(KvError::from)
     }
 }
 

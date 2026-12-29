@@ -53,9 +53,7 @@ pub use fetcher_stage::{
     BodyAssemblyRing, DeferSyncSchedule, FetchedMomentum, HeaderWindow, PeerScore, PeerScoreTable,
     WindowedFetcherCoordinator, BODY_RING_SLOTS, HEADER_WINDOW_COUNT, HEADER_WINDOW_SIZE,
 };
-pub use prefetch_stage::{
-    collect_prefetch_keys, prefetch_into_hot_cache, PrefetchPool, DEFAULT_PREFETCH_THREADS,
-};
+pub use prefetch_stage::{collect_prefetch_keys, prefetch, PrefetchPool, DEFAULT_PREFETCH_THREADS};
 pub use preverify_stage::{
     preverify_account_block_cached, preverify_momentum_cached, PreverifyPool, Stage2Output,
     VerifyingKeyCache, DEFAULT_VK_CACHE_CAP,

@@ -5,39 +5,53 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/zenon-network/go-zenon/chain"
-	"github.com/zenon-network/go-zenon/chain/account"
-	g "github.com/zenon-network/go-zenon/chain/genesis/mock"
-	"github.com/zenon-network/go-zenon/chain/nom"
-	"github.com/zenon-network/go-zenon/chain/store"
-	"github.com/zenon-network/go-zenon/common/db"
-	"github.com/zenon-network/go-zenon/common/types"
-	api "github.com/zenon-network/go-zenon/consensus/api"
-	"github.com/zenon-network/go-zenon/common"
-	"github.com/zenon-network/go-zenon/vm"
-	"github.com/zenon-network/go-zenon/vm/abi"
-	"github.com/zenon-network/go-zenon/vm/constants"
-	"github.com/zenon-network/go-zenon/vm/embedded"
-	"github.com/zenon-network/go-zenon/vm/embedded/definition"
-	"github.com/zenon-network/go-zenon/vm/embedded/implementation"
-	"github.com/zenon-network/go-zenon/vm/vm_context"
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/accelerator"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/htlc"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/liquidity"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/ptlc"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/sentinel"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/spork"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/stake"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/swap"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
+	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
+)
+
+const (
+	abiWordSize = 32
+	oneCoin     = 100_000_000
 )
 
 type ABIVectors struct {
-	Meta                 VectorMeta             `json:"meta"`
-	Contracts            []ABIContractVector    `json:"contracts"`
-	TypeEdgeCases        []ABITypeEdgeVector    `json:"type_edge_cases"`
-	PaddingCanonical     []ABIPaddingEdgeVector `json:"padding_and_canonical_edge_cases"`
-	AliasedArrayCases    []ABIAliasedCase       `json:"aliased_dynamic_array_cases"`
-	InvalidDecodeCases   []ABIInvalidDecodeCase `json:"invalid_decode_cases"`
-	NonUTF8MethodCases   []ABINonUTF8MethodCase `json:"non_utf8_method_cases"`
-	NonUTF8StorageCases  []ABINonUTF8StorageCase `json:"non_utf8_storage_cases"`
+	Meta                VectorMeta               `json:"meta"`
+	Contracts           []ABIContractVector      `json:"contracts"`
+	TypeEdgeCases       []ABITypeEdgeVector      `json:"type_edge_cases"`
+	PaddingCanonical    []ABIPaddingEdgeVector   `json:"padding_and_canonical_edge_cases"`
+	AliasedArrayCases   []ABIAliasedCase         `json:"aliased_dynamic_array_cases"`
+	InvalidDecodeCases  []ABIInvalidDecodeCase   `json:"invalid_decode_cases"`
+	InvalidVariables    []ABIInvalidVariableCase `json:"invalid_variable_cases"`
+	NonUTF8MethodCases  []ABINonUTF8MethodCase   `json:"non_utf8_method_cases"`
+	NonUTF8StorageCases []ABINonUTF8StorageCase  `json:"non_utf8_storage_cases"`
 }
 
 type ABIArgSpec struct {
@@ -89,19 +103,19 @@ type ABITypeEdgeVector struct {
 }
 
 type ABIPaddingEdgeVector struct {
-	Name                    string  `json:"name"`
-	Description             string  `json:"description"`
-	ContractName            string  `json:"contract_name"`
-	ContractAddress         string  `json:"contract_address"`
-	MethodName              string  `json:"method_name"`
-	InputHex                string  `json:"input_hex"`
-	CanonicalHex            string  `json:"canonical_hex"`
-	RawUnpackOK             bool    `json:"raw_unpack_ok"`
-	RawUnpackError          *string `json:"raw_unpack_error,omitempty"`
-	RepackedHex             string  `json:"repacked_hex,omitempty"`
-	CheckNoTrailingPreDP    *string `json:"check_no_trailing_pre_dp_err,omitempty"`
-	CheckNoTrailingPostDP   *string `json:"check_no_trailing_post_dp_err,omitempty"`
-	SupervisorApplyPreDPErr *string `json:"supervisor_apply_pre_dp_err,omitempty"`
+	Name                     string  `json:"name"`
+	Description              string  `json:"description"`
+	ContractName             string  `json:"contract_name"`
+	ContractAddress          string  `json:"contract_address"`
+	MethodName               string  `json:"method_name"`
+	InputHex                 string  `json:"input_hex"`
+	CanonicalHex             string  `json:"canonical_hex"`
+	RawUnpackOK              bool    `json:"raw_unpack_ok"`
+	RawUnpackError           *string `json:"raw_unpack_error,omitempty"`
+	RepackedHex              string  `json:"repacked_hex,omitempty"`
+	CheckNoTrailingPreDP     *string `json:"check_no_trailing_pre_dp_err,omitempty"`
+	CheckNoTrailingPostDP    *string `json:"check_no_trailing_post_dp_err,omitempty"`
+	SupervisorApplyPreDPErr  *string `json:"supervisor_apply_pre_dp_err,omitempty"`
 	SupervisorApplyPostDPErr *string `json:"supervisor_apply_post_dp_err,omitempty"`
 }
 
@@ -122,6 +136,14 @@ type ABIInvalidDecodeCase struct {
 	IsEmptyMethod bool   `json:"is_empty_method"`
 	InputHex      string `json:"input_hex"`
 	Error         string `json:"error"`
+}
+
+type ABIInvalidVariableCase struct {
+	Name         string `json:"name"`
+	ContractName string `json:"contract_name"`
+	VariableName string `json:"variable_name"`
+	InputHex     string `json:"input_hex"`
+	Error        string `json:"error"`
 }
 
 type ABINonUTF8MethodCase struct {
@@ -230,15 +252,27 @@ func serializeABIValue(t abi.Type, v interface{}) interface{} {
 	}
 }
 
+// seedArgName returns the argument name the sample values are derived from. v1 renamed two
+// arguments; the old name keeps the inputs of these vectors stable.
+func seedArgName(name string) string {
+	switch name {
+	case "pillarName":
+		return "name"
+	case "guardiansAddress":
+		return "guardians"
+	}
+	return name
+}
+
 // synthesizeABIArg produces a deterministic, realistic Go value matching t.
 func synthesizeABIArg(t abi.Type, seed int, argName string) interface{} {
 	sampleAddrs := []types.Address{
-		g.User1.Address,
-		g.User2.Address,
-		g.User3.Address,
-		g.Pillar1.Address,
-		g.Pillar2.Address,
-		g.Spork.Address,
+		User1.Address,
+		User2.Address,
+		User3.Address,
+		Pillar1.Address,
+		Pillar2.Address,
+		Spork.Address,
 	}
 	sampleZTS := []types.ZenonTokenStandard{
 		types.ZnnTokenStandard,
@@ -263,7 +297,7 @@ func synthesizeABIArg(t abi.Type, seed int, argName string) interface{} {
 		}
 		return b
 	case abi.FixedBytesTy:
-		arr := reflect.New(t.Type).Elem()
+		arr := reflect.New(t.GoType()).Elem()
 		for i := 0; i < t.Size; i++ {
 			arr.Index(i).SetUint(uint64((seed*13 + i + 1) & 0xff))
 		}
@@ -298,14 +332,14 @@ func synthesizeABIArg(t abi.Type, seed int, argName string) interface{} {
 		}
 	case abi.SliceTy:
 		n := 2
-		slice := reflect.MakeSlice(t.Type, n, n)
+		slice := reflect.MakeSlice(t.GoType(), n, n)
 		for i := 0; i < n; i++ {
 			v := synthesizeABIArg(*t.Elem, seed*10+i+1, argName)
 			slice.Index(i).Set(reflect.ValueOf(v))
 		}
 		return slice.Interface()
 	case abi.ArrayTy:
-		arr := reflect.New(t.Type).Elem()
+		arr := reflect.New(t.GoType()).Elem()
 		for i := 0; i < t.Size; i++ {
 			v := synthesizeABIArg(*t.Elem, seed*10+i+1, argName)
 			arr.Index(i).Set(reflect.ValueOf(v))
@@ -316,100 +350,61 @@ func synthesizeABIArg(t abi.Type, seed int, argName string) interface{} {
 	}
 }
 
-// Minimal stub context & chain for calling embedded.CheckNoTrailingBytes and vm.Supervisor.ApplyBlock
-// identically to vm/supervisor_test.go (PR #339 / PL-8).
-type oracleTrailCtx struct {
-	store.Account
-	dpEnforced bool
-}
-
-func (c *oracleTrailCtx) CacheStore() store.Cache                       { return nil }
-func (c *oracleTrailCtx) MomentumStore() store.Momentum                 { return nil }
-func (c *oracleTrailCtx) GetFrontierMomentum() (*nom.Momentum, error)   { return nil, nil }
-func (c *oracleTrailCtx) GetGenesisMomentum() *nom.Momentum             { return nil }
-func (c *oracleTrailCtx) Save()                                         {}
-func (c *oracleTrailCtx) Reset()                                        {}
-func (c *oracleTrailCtx) Done()                                         {}
-func (c *oracleTrailCtx) AddBalance(*types.ZenonTokenStandard, *big.Int) {}
-func (c *oracleTrailCtx) SubBalance(*types.ZenonTokenStandard, *big.Int) {}
-func (c *oracleTrailCtx) IsAcceleratorSporkEnforced() bool              { return true }
-func (c *oracleTrailCtx) IsHtlcSporkEnforced() bool                     { return true }
-func (c *oracleTrailCtx) IsBridgeAndLiquiditySporkEnforced() bool       { return true }
-func (c *oracleTrailCtx) IsDynamicPlasmaSporkEnforced() bool            { return c.dpEnforced }
-func (c *oracleTrailCtx) IsPtlcSporkEnforced() bool                     { return true }
-func (c *oracleTrailCtx) GetPillarWeights() (map[string]*big.Int, error) { return nil, nil }
-func (c *oracleTrailCtx) EpochTicker() common.Ticker                    { return nil }
-func (c *oracleTrailCtx) EpochStats(uint64) (*api.EpochStats, error)    { return nil, nil }
-func (c *oracleTrailCtx) GetPillarDelegationsByEpoch(uint64) (map[string]*types.PillarDelegationDetail, error) {
-	return nil, nil
-}
-
-var _ vm_context.AccountVmContext = (*oracleTrailCtx)(nil)
-
-type oracleSupChain struct {
-	chain.Chain
-	momentumStore store.Momentum
-	accountStore  store.Account
-	cacheStore    store.Cache
-}
-
-func (c *oracleSupChain) ChainIdentifier() uint64                                { return 1 }
-func (c *oracleSupChain) GetFrontierMomentumStore() store.Momentum               { return c.momentumStore }
-func (c *oracleSupChain) GetAccountStore(_ types.Address, _ types.HashHeight) store.Account { return c.accountStore }
-func (c *oracleSupChain) GetCacheStore(_ types.HashHeight) store.Cache           { return c.cacheStore }
-
-type oracleSupMomentumStore struct {
-	store.Momentum
-	frontier *nom.Momentum
-}
-
-func (s *oracleSupMomentumStore) ChainIdentifier() uint64                     { return 1 }
-func (s *oracleSupMomentumStore) Identifier() types.HashHeight                { return s.frontier.Identifier() }
-func (s *oracleSupMomentumStore) GetFrontierMomentum() (*nom.Momentum, error) { return s.frontier, nil }
-func (s *oracleSupMomentumStore) GetMomentumByHeight(height uint64) (*nom.Momentum, error) {
-	if height == s.frontier.Height {
-		return s.frontier, nil
+// checkNoTrailingBytes is the check vm.ApplySend runs once DynamicPlasmaSpork is active.
+func checkNoTrailingBytes(method abi.Method, data []byte) error {
+	if trailing, err := abi.HasTrailingBytes(&method, data); err == nil && trailing {
+		return vmerr.ErrABDataTrailingBytes
 	}
-	return nil, nil
+	return nil
 }
 
-type oracleSupCache struct {
-	store.Cache
-	dynamicPlasma bool
-	fusedQsr      *big.Int
+// projectJSON and pillarVoteJSON carry the JSON names of the stored entries. v1 has no JSON
+// form for them; what the vector pins is how Go renders strings that are not valid UTF-8.
+type projectJSON struct {
+	Id                  types.Hash    `json:"id"`
+	Owner               types.Address `json:"owner"`
+	Name                string        `json:"name"`
+	Description         string        `json:"description"`
+	Url                 string        `json:"url"`
+	ZnnFundsNeeded      *big.Int      `json:"znnFundsNeeded"`
+	QsrFundsNeeded      *big.Int      `json:"qsrFundsNeeded"`
+	CreationTimestamp   int64         `json:"creationTimestamp"`
+	LastUpdateTimestamp int64         `json:"lastUpdateTimestamp"`
+	Status              uint8         `json:"status"`
+	PhaseIds            []types.Hash  `json:"PhaseIds"`
 }
 
-func (c *oracleSupCache) IsSporkActive(spork *types.ImplementedSpork) (bool, error) {
-	if spork == types.DynamicPlasmaSpork {
-		return c.dynamicPlasma, nil
-	}
-	// Enable other contract sporks so all contracts resolve cleanly
-	return spork == types.AcceleratorSpork || spork == types.BridgeAndLiquiditySpork ||
-		spork == types.HtlcSpork || spork == types.PtlcSpork, nil
+type pillarVoteJSON struct {
+	Id   types.Hash `json:"id"`
+	Name string     `json:"name"`
+	Vote uint8      `json:"vote"`
 }
-func (c *oracleSupCache) GetChainPlasma(types.Address) (*big.Int, error) { return big.NewInt(0), nil }
-func (c *oracleSupCache) GetStakeBeneficialAmount(types.Address) (*big.Int, error) {
-	return new(big.Int).Set(c.fusedQsr), nil
+
+func selectorOf(m abi.Method) []byte {
+	id := m.Id()
+	return id[:]
 }
+
+func selectorHex(m abi.Method) string { return toHex(selectorOf(m)) }
 
 func abiWord(n int) []byte {
-	b := make([]byte, abi.WordSize)
-	binary.BigEndian.PutUint64(b[abi.WordSize-8:], uint64(n))
+	b := make([]byte, abiWordSize)
+	binary.BigEndian.PutUint64(b[abiWordSize-8:], uint64(n))
 	return b
 }
 
 func abiPadToWord(b []byte) []byte {
-	padded := make([]byte, (len(b)+abi.WordSize-1)/abi.WordSize*abi.WordSize)
+	padded := make([]byte, (len(b)+abiWordSize-1)/abiWordSize*abiWordSize)
 	copy(padded, b)
 	return padded
 }
 
 func buildAliasedArray(n int, payload []byte) []byte {
 	var enc []byte
-	enc = append(enc, abiWord(abi.WordSize)...)
+	enc = append(enc, abiWord(abiWordSize)...)
 	enc = append(enc, abiWord(n)...)
 	for i := 0; i < n; i++ {
-		enc = append(enc, abiWord(n*abi.WordSize)...)
+		enc = append(enc, abiWord(n*abiWordSize)...)
 	}
 	enc = append(enc, abiWord(len(payload))...)
 	enc = append(enc, abiPadToWord(payload)...)
@@ -424,20 +419,20 @@ func generateABI() *ABIVectors {
 	contractSpecs := []struct {
 		name string
 		addr types.Address
-		abi  abi.ABIContract
+		abi  abi.ABI
 	}{
-		{"Accelerator", types.AcceleratorContract, definition.ABIAccelerator},
-		{"Bridge", types.BridgeContract, definition.ABIBridge},
-		{"Htlc", types.HtlcContract, definition.ABIHtlc},
-		{"Liquidity", types.LiquidityContract, definition.ABILiquidity},
-		{"Pillar", types.PillarContract, definition.ABIPillars},
-		{"Plasma", types.PlasmaContract, definition.ABIPlasma},
-		{"Ptlc", types.PtlcContract, definition.ABIPtlc},
-		{"Sentinel", types.SentinelContract, definition.ABISentinel},
-		{"Spork", types.SporkContract, definition.ABISpork},
-		{"Stake", types.StakeContract, definition.ABIStake},
-		{"Swap", types.SwapContract, definition.ABISwap},
-		{"Token", types.TokenContract, definition.ABIToken},
+		{"Accelerator", types.AcceleratorContract, accelerator.ABI()},
+		{"Bridge", types.BridgeContract, bridge.ABI()},
+		{"Htlc", types.HtlcContract, htlc.ABI()},
+		{"Liquidity", types.LiquidityContract, liquidity.ABI()},
+		{"Pillar", types.PillarContract, pillar.ABI()},
+		{"Plasma", types.PlasmaContract, plasma.ABI()},
+		{"Ptlc", types.PtlcContract, ptlc.ABI()},
+		{"Sentinel", types.SentinelContract, sentinel.ABI()},
+		{"Spork", types.SporkContract, spork.ABI()},
+		{"Stake", types.StakeContract, stake.ABI()},
+		{"Swap", types.SwapContract, swap.ABI()},
+		{"Token", types.TokenContract, token.ABI()},
 	}
 
 	for cIdx, spec := range contractSpecs {
@@ -447,21 +442,28 @@ func generateABI() *ABIVectors {
 		}
 
 		// Methods sorted by name
-		methodNames := make([]string, 0, len(spec.abi.Methods))
+		methodNames := make([]string, 0, len(spec.abi.Methods)+1)
 		for name := range spec.abi.Methods {
 			methodNames = append(methodNames, name)
+		}
+		if spec.name == "Bridge" {
+			// v1 does not declare SetRedeemDelay; its slot keeps the argument seeds of the others.
+			methodNames = append(methodNames, "SetRedeemDelay")
 		}
 		sort.Strings(methodNames)
 
 		for mIdx, mName := range methodNames {
-			m := spec.abi.Methods[mName]
+			m, declared := spec.abi.Methods[mName]
+			if !declared {
+				continue
+			}
 			inputs := make([]ABIArgSpec, len(m.Inputs))
 			argsGo := make([]interface{}, len(m.Inputs))
 			argsJSON := make([]ABIArgValue, len(m.Inputs))
 
 			for aIdx, inp := range m.Inputs {
 				inputs[aIdx] = ABIArgSpec{Name: inp.Name, Type: inp.Type.String()}
-				v := synthesizeABIArg(inp.Type, cIdx*100+mIdx*10+aIdx+1, inp.Name)
+				v := synthesizeABIArg(inp.Type, cIdx*100+mIdx*10+aIdx+1, seedArgName(inp.Name))
 				argsGo[aIdx] = v
 				argsJSON[aIdx] = ABIArgValue{
 					Name:  inp.Name,
@@ -494,7 +496,7 @@ func generateABI() *ABIVectors {
 			cv.Methods = append(cv.Methods, ABIMethodVector{
 				Name:        mName,
 				Signature:   m.Sig(),
-				SelectorHex: toHex(m.Id()),
+				SelectorHex: selectorHex(m),
 				Inputs:      inputs,
 				Args:        argsJSON,
 				EncodedHex:  toHex(encoded),
@@ -503,14 +505,18 @@ func generateABI() *ABIVectors {
 		}
 
 		// Variables sorted by name
-		varNames := make([]string, 0, len(spec.abi.Variables))
-		for name := range spec.abi.Variables {
-			varNames = append(varNames, name)
+		variables := maps.Clone(spec.abi.Variables)
+		// These two are layouts of signed bridge messages, not storage.
+		delete(variables, "haltMessage")
+		delete(variables, "changeTssMessage")
+		if spec.name == "Liquidity" {
+			// v1 keeps the shared entry in the common ABI only.
+			variables["securityInfo"] = abi_common.CommonABI().Variables["securityInfo"]
 		}
-		sort.Strings(varNames)
+		varNames := slices.Sorted(maps.Keys(variables))
 
 		for vIdx, vName := range varNames {
-			vSpec := spec.abi.Variables[vName]
+			vSpec := variables[vName]
 			inputs := make([]ABIArgSpec, len(vSpec.Inputs))
 			argsGo := make([]interface{}, len(vSpec.Inputs))
 			argsJSON := make([]ABIArgValue, len(vSpec.Inputs))
@@ -524,7 +530,7 @@ func generateABI() *ABIVectors {
 					Value: serializeABIValue(inp.Type, v),
 				}
 			}
-			encoded, err := spec.abi.PackVariable(vName, argsGo...)
+			encoded, err := vSpec.Inputs.Pack(argsGo...)
 			if err != nil {
 				panic(fmt.Sprintf("PackVariable %s.%s: %v", spec.name, vName, err))
 			}
@@ -585,7 +591,7 @@ func generateABI() *ABIVectors {
 			{"name":"blobs","type":"bytes[]"}
 		]}
 	]`
-	edgeABI := abi.JSONToABIContract(strings.NewReader(edgeSchema))
+	edgeABI := must(abi.JSON(strings.NewReader(edgeSchema)))
 	maxU256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
 
 	typeEdgeCases := []struct {
@@ -601,12 +607,12 @@ func generateABI() *ABIVectors {
 		{
 			"ints_extremes",
 			"IntsAndUints",
-			[]interface{}{uint8(255), uint32(math.MaxUint32), uint64(math.MaxUint64), maxU256, int64(math.MinInt64), new(big.Int).Set(common.BigP255m1)},
+			[]interface{}{uint8(255), uint32(math.MaxUint32), uint64(math.MaxUint64), maxU256, int64(math.MinInt64), bigP255m1()},
 		},
 		{
 			"zenon_types_nonzero_true",
 			"ZenonTypes",
-			[]interface{}{g.User1.Address, types.ZnnTokenStandard, types.NewHash([]byte("zenon")), true},
+			[]interface{}{User1.Address, types.ZnnTokenStandard, types.NewHash([]byte("zenon")), true},
 		},
 		{
 			"zenon_types_zero_false",
@@ -654,7 +660,7 @@ func generateABI() *ABIVectors {
 		if err != nil {
 			panic(fmt.Sprintf("edge repack %s: %v", tc.name, err))
 		}
-		repackedFull := append(append([]byte(nil), m.Id()...), repackedArgs...)
+		repackedFull := append(selectorOf(m), repackedArgs...)
 
 		inArgs := make([]ABIArgValue, len(m.Inputs))
 		unpackedJSON := make([]interface{}, len(m.Inputs))
@@ -672,7 +678,7 @@ func generateABI() *ABIVectors {
 			ABISchemaJSON:  edgeSchema,
 			MethodName:     tc.method,
 			Signature:      m.Sig(),
-			SelectorHex:    toHex(m.Id()),
+			SelectorHex:    selectorHex(m),
 			InputArgs:      inArgs,
 			EncodedHex:     toHex(encoded),
 			UnpackedValues: unpackedJSON,
@@ -688,61 +694,61 @@ func generateABI() *ABIVectors {
 	priv := ed25519.NewKeyFromSeed(seed)
 	pub := priv.Public().(ed25519.PublicKey)
 	userAddr := types.PubKeyToAddress(pub)
-	frontier := &nom.Momentum{
-		Hash:   types.HexToHashPanic("01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900"),
-		Height: 1,
-	}
 
-	prevSporkAddr := types.SporkAddress
-	sporkAddrCopy := userAddr
-	types.SporkAddress = &sporkAddrCopy
-	defer func() { types.SporkAddress = prevSporkAddr }()
+	params := common.AlphanetParams().WithGenesis(1_000_000_000, userAddr)
+	registry := supervisor.NewFullRegistry(params)
+	allSporks := uint8(supervisor.NumSporkVariants - 1)
+	hundredK := common.FromUint64(100_000 * oneCoin)
 
-	runSupervisorApply := func(dynamicPlasma bool, to types.Address, zts types.ZenonTokenStandard, amount *big.Int, data []byte) error {
-		tenK := new(big.Int).Mul(big.NewInt(100000), big.NewInt(constants.Decimals))
-		acctStore := account.NewAccountStore(userAddr, db.NewMemDB())
-		common.DealWithErr(acctStore.SetBalance(types.ZnnTokenStandard, tenK))
-		common.DealWithErr(acctStore.SetBalance(types.QsrTokenStandard, tenK))
-		chainStub := &oracleSupChain{
-			momentumStore: &oracleSupMomentumStore{frontier: frontier},
-			accountStore:  acctStore,
-			cacheStore: &oracleSupCache{
-				dynamicPlasma: dynamicPlasma,
-				fusedQsr:      new(big.Int).Mul(constants.FuseMinAmount, big.NewInt(100)),
-			},
-		}
-		sup := vm.NewSupervisor(chainStub, nil)
+	runSupervisorApply := func(dynamicPlasma bool, to types.Address, zts types.ZenonTokenStandard, amount common.Uint256, data []byte) error {
+		// Sporks never count at height 1, so the block is anchored at height 2.
+		c := newStateChain(params)
+		defer c.close()
+		c.commit(&nom.Momentum{Version: 1, TimestampUnix: 1_000_000_000}, func(ms *chain.MomentumStore) {
+			seedBalance(ms, userAddr, types.ZnnTokenStandard, hundredK)
+			seedBalance(ms, userAddr, types.QsrTokenStandard, hundredK)
+			seedFusedQsr(ms, userAddr, common.FromUint64(100*pow.FuseMinAmount))
+			for _, id := range []types.Hash{types.AcceleratorSpork, types.BridgeAndLiquiditySpork, types.HtlcSpork, types.PtlcSpork} {
+				seedActiveSpork(ms, id, 2)
+			}
+			if dynamicPlasma {
+				seedActiveSpork(ms, types.DynamicPlasmaSpork, 2)
+			}
+		})
+		frontier := c.commit(&nom.Momentum{Version: 1, TimestampUnix: 1_000_000_010}, nil)
+
 		b := &nom.AccountBlock{
 			Version:              1,
 			ChainIdentifier:      1,
 			BlockType:            nom.BlockTypeUserSend,
 			Address:              userAddr,
 			ToAddress:            to,
-			Amount:               new(big.Int).Set(amount),
+			Amount:               amount,
 			TokenStandard:        zts,
 			MomentumAcknowledged: frontier.Identifier(),
 			Height:               1,
-			Data:                 append([]byte(nil), data...),
-			FusedPlasma:          constants.EmbeddedWDoubleResponse + uint64(len(data))*constants.ABByteDataPlasma,
+			Data:                 bytes.Clone(data),
+			FusedPlasma:          pow.EmbeddedWDoubleResponsePlasma + uint64(len(data))*pow.ABByteDataPlasma,
+			PublicKey:            pub,
 		}
 		b.Hash = b.ComputeHash()
-		b.PublicKey = append([]byte(nil), pub...)
-		b.Signature = ed25519.Sign(priv, b.Hash.Bytes())
-		_, err := sup.ApplyBlock(b)
+		b.Signature = ed25519.Sign(priv, b.Hash[:])
+		sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{Registry: registry, Params: params, ChainCache: c.chainCache})
+		_, err := sup.ApplyBlock(verifier.NewPoolContext(c.momentums, c.accounts, params), b, supervisor.DefaultApplyOptions())
 		return err
 	}
 
-	fuseCanon := definition.ABIPlasma.PackMethodPanic(definition.FuseMethodName, userAddr)
+	fuseCanon := must(plasma.ABI().PackMethod("Fuse", userAddr))
 	fuseNonCanonPad := append([]byte(nil), fuseCanon...)
 	fuseNonCanonPad[4] = 0x01 // dirty byte in 12-byte left padding of address
 	fuseTrailing := append(append([]byte(nil), fuseCanon...), 0x00)
 
-	stakeCanon := definition.ABIStake.PackMethodPanic(definition.StakeMethodName, int64(constants.StakeTimeMinSec))
+	stakeCanon := must(stake.ABI().PackMethod("Stake", params.Config().StakeTimeMinSec))
 	stakeNonCanonPad := append([]byte(nil), stakeCanon...)
 	stakeNonCanonPad[4] = 0x01 // dirty upper byte in 24-byte left padding of int64 (positive)
 	stakeTrailing := append(append([]byte(nil), stakeCanon...), 0xaa, 0xbb)
 
-	sporkCanon := definition.ABISpork.PackMethodPanic(definition.SporkCreateMethodName, "alpha-spork", "desc")
+	sporkCanon := must(spork.ABI().PackMethod("CreateSpork", "alpha-spork", "desc"))
 	// Dirty byte in right-padding of "alpha-spork" string word (after 11 bytes of string data)
 	sporkDirtyRightPad := append([]byte(nil), sporkCanon...)
 	// Layout: 4B selector + 32B off1(64) + 32B off2(128) + 32B len1(11) + 32B "alpha-spork\0.." (offset 4+96=100; byte 100+11 = 111 is first right-pad byte)
@@ -758,23 +764,24 @@ func generateABI() *ABIVectors {
 	copy(sporkSwappedTails[68:132], sporkCanon[132:196])
 	copy(sporkSwappedTails[132:196], sporkCanon[68:132])
 
-	depositCanon := definition.ABIPillars.PackMethodPanic(definition.DepositQsrMethodName)
+	depositCanon := must(pillar.ABI().PackMethod("DepositQsr"))
 	depositTrailing := append(append([]byte(nil), depositCanon...), 0x00)
 
 	// Non-canonical left padding on TokenStandard (Token.Mint(tokenStandard, amount, receiveAddress))
-	mintCanon := definition.ABIToken.PackMethodPanic(definition.MintMethodName, types.ZnnTokenStandard, big.NewInt(100), userAddr)
+	mintCanon := must(token.ABI().PackMethod("Mint", types.ZnnTokenStandard, big.NewInt(100), userAddr))
 	mintNonCanonZtsPad := append([]byte(nil), mintCanon...)
 	mintNonCanonZtsPad[4] = 0x7f // dirty byte in 22-byte left padding of 10-byte tokenStandard
 
 	// Non-canonical uint8 padding on Htlc.Create (hashType uint8, keyMaxSize uint8)
-	htlcCanon := definition.ABIHtlc.PackMethodPanic(
-		definition.CreateHtlcMethodName,
-		g.User2.Address,
+	secretHash := types.NewHash([]byte("secret"))
+	htlcCanon := must(htlc.ABI().PackMethod(
+		"Create",
+		User2.Address,
 		int64(1000000300),
-		uint8(definition.HashTypeSHA3),
+		uint8(0), /* SHA3 */
 		uint8(32),
-		types.NewHash([]byte("secret")).Bytes(),
-	)
+		secretHash[:],
+	))
 	htlcNonCanonU8Pad := append([]byte(nil), htlcCanon...)
 	// arg 0 = address (4..36), arg 1 = int64 (36..68), arg 2 = uint8 (68..100) -> byte 68 is high pad byte
 	htlcNonCanonU8Pad[68] = 0x05
@@ -784,77 +791,74 @@ func generateABI() *ABIVectors {
 		desc        string
 		contract    string
 		addr        types.Address
-		contractABI abi.ABIContract
+		contractABI abi.ABI
 		method      string
 		input       []byte
 		canonical   []byte
 		zts         types.ZenonTokenStandard
-		amount      *big.Int
+		amount      common.Uint256
 	}{
 		{
 			"plasma_fuse_canonical",
 			"Canonical Plasma.Fuse(address) encoding passes both pre- and post-DP",
-			"Plasma", types.PlasmaContract, definition.ABIPlasma, definition.FuseMethodName,
-			fuseCanon, fuseCanon, types.QsrTokenStandard, constants.FuseMinAmount,
+			"Plasma", types.PlasmaContract, plasma.ABI(), "Fuse",
+			fuseCanon, fuseCanon, types.QsrTokenStandard, common.FromUint64(pow.FuseMinAmount),
 		},
 		{
 			"plasma_fuse_noncanonical_address_left_padding",
 			"PR #339 / PL-8: non-zero byte in 12-byte address left padding; raw unpack succeeds & CheckNoTrailingBytes passes (same len), but ValidateSendBlock repacks and Supervisor rejects with ErrABHashInvalid",
-			"Plasma", types.PlasmaContract, definition.ABIPlasma, definition.FuseMethodName,
-			fuseNonCanonPad, fuseCanon, types.QsrTokenStandard, constants.FuseMinAmount,
+			"Plasma", types.PlasmaContract, plasma.ABI(), "Fuse",
+			fuseNonCanonPad, fuseCanon, types.QsrTokenStandard, common.FromUint64(pow.FuseMinAmount),
 		},
 		{
 			"plasma_fuse_trailing_zero_byte",
 			"Trailing 0x00 byte past canonical Plasma.Fuse: pre-DP rejected by repack hash mismatch (ErrABHashInvalid), post-DP rejected earlier by CheckNoTrailingBytes (ErrABDataTrailingBytes)",
-			"Plasma", types.PlasmaContract, definition.ABIPlasma, definition.FuseMethodName,
-			fuseTrailing, fuseCanon, types.QsrTokenStandard, constants.FuseMinAmount,
+			"Plasma", types.PlasmaContract, plasma.ABI(), "Fuse",
+			fuseTrailing, fuseCanon, types.QsrTokenStandard, common.FromUint64(pow.FuseMinAmount),
 		},
 		{
 			"stake_noncanonical_int64_left_padding",
 			"Non-zero upper byte in positive int64 word: raw readInteger reads lower 8 bytes only, repack zeroes upper 24 bytes -> ErrABHashInvalid",
-			"Stake", types.StakeContract, definition.ABIStake, definition.StakeMethodName,
-			stakeNonCanonPad, stakeCanon, types.ZnnTokenStandard, constants.StakeMinAmount,
+			"Stake", types.StakeContract, stake.ABI(), "Stake",
+			stakeNonCanonPad, stakeCanon, types.ZnnTokenStandard, params.Config().StakeMinZnnAmount,
 		},
 		{
 			"stake_trailing_bytes",
 			"Trailing 2 bytes past canonical Stake.Stake(int64): pre-DP ErrABHashInvalid, post-DP ErrABDataTrailingBytes",
-			"Stake", types.StakeContract, definition.ABIStake, definition.StakeMethodName,
-			stakeTrailing, stakeCanon, types.ZnnTokenStandard, constants.StakeMinAmount,
+			"Stake", types.StakeContract, stake.ABI(), "Stake",
+			stakeTrailing, stakeCanon, types.ZnnTokenStandard, params.Config().StakeMinZnnAmount,
 		},
 		{
 			"spork_create_dirty_string_right_padding",
 			"Dirty 0xff byte in right-padding of dynamic string word: same total length so CheckNoTrailingBytes passes, repack zeroes right-pad -> ErrABHashInvalid",
-			"Spork", types.SporkContract, definition.ABISpork, definition.SporkCreateMethodName,
-			sporkDirtyRightPad, sporkCanon, types.ZeroTokenStandard, big.NewInt(0),
+			"Spork", types.SporkContract, spork.ABI(), "CreateSpork",
+			sporkDirtyRightPad, sporkCanon, types.ZeroTokenStandard, common.FromUint64(0),
 		},
 		{
 			"spork_create_swapped_dynamic_tails",
 			"Valid ABI offsets pointing to swapped string tails (same total length): raw unpack decodes identically, CheckNoTrailingBytes passes, repack restores canonical tail order -> ErrABHashInvalid",
-			"Spork", types.SporkContract, definition.ABISpork, definition.SporkCreateMethodName,
-			sporkSwappedTails, sporkCanon, types.ZeroTokenStandard, big.NewInt(0),
+			"Spork", types.SporkContract, spork.ABI(), "CreateSpork",
+			sporkSwappedTails, sporkCanon, types.ZeroTokenStandard, common.FromUint64(0),
 		},
 		{
 			"pillar_deposit_empty_method_trailing_byte",
 			"Empty-argument method DepositQsr() with 1 trailing byte: UnpackEmptyMethod rejects directly, post-DP CheckNoTrailingBytes also rejects",
-			"Pillar", types.PillarContract, definition.ABIPillars, definition.DepositQsrMethodName,
-			depositTrailing, depositCanon, types.QsrTokenStandard, big.NewInt(1),
+			"Pillar", types.PillarContract, pillar.ABI(), "DepositQsr",
+			depositTrailing, depositCanon, types.QsrTokenStandard, common.FromUint64(1),
 		},
 		{
 			"token_mint_noncanonical_zts_left_padding",
 			"Dirty byte in 22-byte left-padding of 10-byte tokenStandard word: raw unpack reads last 10 bytes, repack zeroes upper bytes -> ErrABHashInvalid",
-			"Token", types.TokenContract, definition.ABIToken, definition.MintMethodName,
-			mintNonCanonZtsPad, mintCanon, types.ZeroTokenStandard, big.NewInt(0),
+			"Token", types.TokenContract, token.ABI(), "Mint",
+			mintNonCanonZtsPad, mintCanon, types.ZeroTokenStandard, common.FromUint64(0),
 		},
 		{
 			"htlc_create_noncanonical_uint8_left_padding",
 			"Dirty byte in 31-byte left-padding of uint8 word: raw unpack reads last byte, repack zeroes upper bytes -> ErrABHashInvalid",
-			"Htlc", types.HtlcContract, definition.ABIHtlc, definition.CreateHtlcMethodName,
-			htlcNonCanonU8Pad, htlcCanon, types.ZnnTokenStandard, big.NewInt(100),
+			"Htlc", types.HtlcContract, htlc.ABI(), "Create",
+			htlcNonCanonU8Pad, htlcCanon, types.ZnnTokenStandard, common.FromUint64(100),
 		},
 	}
-
-	ctxPre := &oracleTrailCtx{dpEnforced: false}
-	ctxPost := &oracleTrailCtx{dpEnforced: true}
 
 	for _, ps := range paddingSpecs {
 		m := ps.contractABI.Methods[ps.method]
@@ -865,7 +869,7 @@ func generateABI() *ABIVectors {
 			unpackErr = ps.contractABI.UnpackEmptyMethod(ps.method, ps.input)
 			unpackOK = unpackErr == nil
 			if unpackOK {
-				repackedHex = toHex(m.Id())
+				repackedHex = selectorHex(m)
 			}
 		} else {
 			vals, err := m.Inputs.UnpackValues(ps.input[4:])
@@ -876,12 +880,11 @@ func generateABI() *ABIVectors {
 				if err != nil {
 					panic(err)
 				}
-				repackedHex = toHex(append(append([]byte(nil), m.Id()...), rp...))
+				repackedHex = toHex(append(selectorOf(m), rp...))
 			}
 		}
 
-		trailPre := embedded.CheckNoTrailingBytes(ctxPre, ps.addr, ps.input)
-		trailPost := embedded.CheckNoTrailingBytes(ctxPost, ps.addr, ps.input)
+		trailErr := checkNoTrailingBytes(m, ps.input)
 		supPre := runSupervisorApply(false, ps.addr, ps.zts, ps.amount, ps.input)
 		supPost := runSupervisorApply(true, ps.addr, ps.zts, ps.amount, ps.input)
 
@@ -896,8 +899,8 @@ func generateABI() *ABIVectors {
 			RawUnpackOK:              unpackOK,
 			RawUnpackError:           errStr(unpackErr),
 			RepackedHex:              repackedHex,
-			CheckNoTrailingPreDP:     errStr(trailPre),
-			CheckNoTrailingPostDP:    errStr(trailPost),
+			CheckNoTrailingPreDP:     errStr(trailErr),
+			CheckNoTrailingPostDP:    errStr(trailErr),
 			SupervisorApplyPreDPErr:  errStr(supPre),
 			SupervisorApplyPostDPErr: errStr(supPost),
 		})
@@ -908,20 +911,30 @@ func generateABI() *ABIVectors {
 		{"type":"function","name":"strings","inputs":[{"name":"v","type":"string[]"}]},
 		{"type":"function","name":"blobs","inputs":[{"name":"v","type":"bytes[]"}]}
 	]`
-	aliasContract := abi.JSONToABIContract(strings.NewReader(aliasABIJSON))
+	aliasContract := must(abi.JSON(strings.NewReader(aliasABIJSON)))
 	payload96 := bytes.Repeat([]byte{'y'}, 96)
 	for _, ac := range []struct {
 		name   string
 		method string
 		n      int
+		patch  func(args []byte)
 	}{
-		{"strings_single_canonical", "strings", 1},
-		{"strings_two_aliased_within_bound_ok", "strings", 2},
-		{"strings_three_aliased_exceeds_bound_rejected", "strings", 3},
-		{"blobs_two_aliased_within_bound_ok", "blobs", 2},
-		{"blobs_three_aliased_exceeds_bound_rejected", "blobs", 3},
+		{"strings_single_canonical", "strings", 1, nil},
+		{"strings_two_aliased_within_bound_ok", "strings", 2, nil},
+		{"strings_three_aliased_exceeds_bound_rejected", "strings", 3, nil},
+		{"blobs_two_aliased_within_bound_ok", "blobs", 2, nil},
+		{"blobs_three_aliased_exceeds_bound_rejected", "blobs", 3, nil},
+		// One element: the arguments are the array offset, its size, the element offset (relative to
+		// the size's end), the element length and the payload.
+		{"strings_element_offset_out_of_bounds", "strings", 1, func(args []byte) { copy(args[64:96], abiWord(9999)) }},
+		{"strings_element_offset_one_too_high", "strings", 1, func(args []byte) { copy(args[64:96], abiWord(129)) }},
+		{"strings_element_longer_than_input", "strings", 1, func(args []byte) { copy(args[96:128], abiWord(120)) }},
+		{"strings_element_one_byte_too_long", "strings", 1, func(args []byte) { copy(args[96:128], abiWord(97)) }},
 	} {
-		raw := append(append([]byte(nil), aliasContract.Methods[ac.method].Id()...), buildAliasedArray(ac.n, payload96)...)
+		raw := append(selectorOf(aliasContract.Methods[ac.method]), buildAliasedArray(ac.n, payload96)...)
+		if ac.patch != nil {
+			ac.patch(raw[4:])
+		}
 		var err error
 		if ac.method == "strings" {
 			var outStrs []string
@@ -943,12 +956,12 @@ func generateABI() *ABIVectors {
 
 	// 5. Invalid decode cases (bad bool words, truncated inputs, unknown selector, empty input)
 	// Token.IssueToken has bool args (arg 6 = isMintable, arg 7 = isBurnable, arg 8 = isUtility)
-	issueCanon := definition.ABIToken.PackMethodPanic(
-		definition.IssueMethodName,
+	issueCanon := must(token.ABI().PackMethod(
+		"IssueToken",
 		"Tok", "TOK", "tok.org",
 		big.NewInt(100), big.NewInt(1000), uint8(8),
 		true, true, false,
-	)
+	))
 	issueBadBoolVal2 := append([]byte(nil), issueCanon...)
 	// arg 6 starts at 4 + 6*32 = 196; last byte is 227
 	issueBadBoolVal2[227] = 0x02
@@ -959,24 +972,55 @@ func generateABI() *ABIVectors {
 	// Out-of-bounds dynamic offset in Spork.CreateSpork
 	sporkBadOffset := append([]byte(nil), sporkCanon...)
 	copy(sporkBadOffset[4:36], abiWord(9999))
+	// The last word that could hold a length starts 32 bytes before the end.
+	sporkOffsetOneTooHigh := append([]byte(nil), sporkCanon...)
+	copy(sporkOffsetOneTooHigh[4:36], abiWord(len(sporkCanon)-4-32+1))
+
+	sporkOffsetHigh := append([]byte(nil), sporkCanon...)
+	sporkOffsetHigh[4] = 0x01
+	sporkOffsetAboveInt64 := append([]byte(nil), sporkCanon...)
+	sporkOffsetAboveInt64[4+24] = 0x80
+	sporkStringTooLong := append([]byte(nil), sporkCanon...)
+	copy(sporkStringTooLong[4+64:4+96], abiWord(9999))
+	sporkStringOneTooLong := append([]byte(nil), sporkCanon...)
+	copy(sporkStringOneTooLong[4+64:4+96], abiWord(len(sporkCanon)-4-96+1))
+	ptlcBytesTooLong := must(ptlc.ABI().PackMethod("Unlock", types.NewHash([]byte("ptlc")), []byte{1, 2, 3}))
+	copy(ptlcBytesTooLong[4+64:4+96], abiWord(9999))
+	guardiansTooMany := must(bridge.ABI().PackMethod("NominateGuardians", []types.Address{User1.Address}))
+	copy(guardiansTooMany[4+32:4+64], abiWord(9999))
+	guardiansOneTooMany := append([]byte(nil), guardiansTooMany...)
+	copy(guardiansOneTooMany[4+32:4+64], abiWord(2))
 
 	invalidCases := []struct {
 		name          string
 		contractName  string
-		contractABI   abi.ABIContract
+		contractABI   abi.ABI
 		method        string
 		isEmptyMethod bool
 		input         []byte
 	}{
-		{"empty_bytes", "Plasma", definition.ABIPlasma, definition.FuseMethodName, false, []byte{}},
-		{"selector_only_for_nonempty_method", "Plasma", definition.ABIPlasma, definition.FuseMethodName, false, fuseCanon[:4]},
-		{"truncated_word_35_bytes", "Plasma", definition.ABIPlasma, definition.FuseMethodName, false, fuseCanon[:35]},
-		{"wrong_selector", "Plasma", definition.ABIPlasma, definition.FuseMethodName, false, append([]byte{0xde, 0xad, 0xbe, 0xef}, fuseCanon[4:]...)},
-		{"empty_method_short_3_bytes", "Pillar", definition.ABIPillars, definition.DepositQsrMethodName, true, depositCanon[:3]},
-		{"empty_method_trailing_byte", "Pillar", definition.ABIPillars, definition.DepositQsrMethodName, true, depositTrailing},
-		{"bad_bool_value_2", "Token", definition.ABIToken, definition.IssueMethodName, false, issueBadBoolVal2},
-		{"bad_bool_dirty_high_byte", "Token", definition.ABIToken, definition.IssueMethodName, false, issueBadBoolHighByte},
-		{"dynamic_offset_out_of_bounds", "Spork", definition.ABISpork, definition.SporkCreateMethodName, false, sporkBadOffset},
+		{"empty_bytes", "Plasma", plasma.ABI(), "Fuse", false, []byte{}},
+		{"selector_only_for_nonempty_method", "Plasma", plasma.ABI(), "Fuse", false, fuseCanon[:4]},
+		{"truncated_word_35_bytes", "Plasma", plasma.ABI(), "Fuse", false, fuseCanon[:35]},
+		{"wrong_selector", "Plasma", plasma.ABI(), "Fuse", false, append([]byte{0xde, 0xad, 0xbe, 0xef}, fuseCanon[4:]...)},
+		{"empty_method_short_3_bytes", "Pillar", pillar.ABI(), "DepositQsr", true, depositCanon[:3]},
+		{"empty_method_trailing_byte", "Pillar", pillar.ABI(), "DepositQsr", true, depositTrailing},
+		{"bad_bool_value_2", "Token", token.ABI(), "IssueToken", false, issueBadBoolVal2},
+		{"bad_bool_dirty_high_byte", "Token", token.ABI(), "IssueToken", false, issueBadBoolHighByte},
+		{"dynamic_offset_out_of_bounds", "Spork", spork.ABI(), "CreateSpork", false, sporkBadOffset},
+		{"dynamic_offset_one_too_high", "Spork", spork.ABI(), "CreateSpork", false, sporkOffsetOneTooHigh},
+		{"dynamic_offset_above_uint64", "Spork", spork.ABI(), "CreateSpork", false, sporkOffsetHigh},
+		{"dynamic_offset_above_int64", "Spork", spork.ABI(), "CreateSpork", false, sporkOffsetAboveInt64},
+		{"string_longer_than_input", "Spork", spork.ABI(), "CreateSpork", false, sporkStringTooLong},
+		{"string_one_byte_too_long", "Spork", spork.ABI(), "CreateSpork", false, sporkStringOneTooLong},
+		{"bytes_longer_than_input", "Ptlc", ptlc.ABI(), "Unlock", false, ptlcBytesTooLong},
+		{"array_longer_than_input", "Bridge", bridge.ABI(), "NominateGuardians", false, guardiansTooMany},
+		{"array_one_element_too_long", "Bridge", bridge.ABI(), "NominateGuardians", false, guardiansOneTooMany},
+		{"unknown_method", "Plasma", plasma.ABI(), "NoSuchMethod", false, fuseCanon},
+		{"unknown_empty_method", "Plasma", plasma.ABI(), "NoSuchMethod", true, fuseCanon},
+		{"empty_method_read_as_nonempty", "Pillar", pillar.ABI(), "DepositQsr", false, depositCanon},
+		{"nonempty_method_read_as_empty", "Plasma", plasma.ABI(), "Fuse", true, fuseCanon},
+		{"empty_method_wrong_selector", "Pillar", pillar.ABI(), "DepositQsr", true, []byte{0xde, 0xad, 0xbe, 0xef}},
 	}
 
 	for _, ic := range invalidCases {
@@ -1007,13 +1051,36 @@ func generateABI() *ABIVectors {
 		})
 	}
 
+	fusedAmount := must(plasma.ABI().PackVariable("fusedAmount", big.NewInt(1)))
+	for _, c := range []struct {
+		name, variable string
+		input          []byte
+	}{
+		{"empty_value", "fusedAmount", nil},
+		{"truncated_value", "fusedAmount", fusedAmount[:31]},
+		{"unknown_variable", "noSuchVariable", fusedAmount},
+	} {
+		var values []any
+		err := plasma.ABI().UnpackVariable(&values, c.variable, c.input)
+		if err == nil {
+			panic("expected invalid variable error for " + c.name)
+		}
+		out.InvalidVariables = append(out.InvalidVariables, ABIInvalidVariableCase{
+			Name: c.name, ContractName: "Plasma", VariableName: c.variable, InputHex: toHex(c.input), Error: err.Error(),
+		})
+	}
+
 	// 6. C1 Non-UTF-8 ABI `string` method & storage vectors (Go string preserves raw arbitrary bytes)
-	populateNonUTF8ABIVectors(out)
+	populateNonUTF8ABIVectors(out, params, registry, allSporks)
 
 	return out
 }
 
-func populateNonUTF8ABIVectors(out *ABIVectors) {
+func populateNonUTF8ABIVectors(out *ABIVectors, params *common.ProtocolParams, registry *supervisor.ContractRegistry, sporkMask uint8) {
+	validateSend := func(b *nom.AccountBlock) error {
+		return must(registry.GetMethod(sporkMask, b.ToAddress, b.Data)).ValidateSendBlock(b)
+	}
+
 	out.NonUTF8MethodCases = []ABINonUTF8MethodCase{}
 	out.NonUTF8StorageCases = []ABINonUTF8StorageCase{}
 
@@ -1028,35 +1095,35 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 	phaseID := types.NewHash([]byte("non-utf8-phase-1"))
 	projURL := "https://zenon.network/project"
 	phaseURL := "https://zenon.network/phase-1"
-	znnProj := new(big.Int).Mul(big.NewInt(100), big.NewInt(constants.Decimals))
-	qsrProj := new(big.Int).Mul(big.NewInt(1000), big.NewInt(constants.Decimals))
-	znnPhase := new(big.Int).Mul(big.NewInt(50), big.NewInt(constants.Decimals))
-	qsrPhase := new(big.Int).Mul(big.NewInt(500), big.NewInt(constants.Decimals))
+	znnProj := new(big.Int).Mul(big.NewInt(100), big.NewInt(oneCoin))
+	qsrProj := new(big.Int).Mul(big.NewInt(1000), big.NewInt(oneCoin))
+	znnPhase := new(big.Int).Mul(big.NewInt(50), big.NewInt(oneCoin))
+	qsrPhase := new(big.Int).Mul(big.NewInt(500), big.NewInt(oneCoin))
 
 	// 6a. Accelerator.CreateProject with non-UTF-8 name & description
-	cpEncoded := definition.ABIAccelerator.PackMethodPanic(
-		definition.CreateProjectMethodName,
+	cpEncoded := must(accelerator.ABI().PackMethod(
+		"CreateProject",
 		nonUTF8Name,
 		nonUTF8Desc,
 		projURL,
 		znnProj,
 		qsrProj,
-	)
-	cpParam := new(definition.AcceleratorParam)
-	if err := definition.ABIAccelerator.UnpackMethod(cpParam, definition.CreateProjectMethodName, cpEncoded); err != nil {
+	))
+	cpParam := new(accelerator.CreateProjectParam)
+	if err := accelerator.ABI().UnpackMethod(cpParam, "CreateProject", cpEncoded); err != nil {
 		panic(fmt.Sprintf("UnpackMethod CreateProject non-UTF-8: %v", err))
 	}
 	if !bytes.Equal([]byte(cpParam.Name), nonUTF8NameBytes) || !bytes.Equal([]byte(cpParam.Description), nonUTF8DescBytes) {
 		panic("CreateProject non-UTF-8 bytes altered on unpack")
 	}
 	cpBlock := &nom.AccountBlock{
-		Address:       g.User1.Address,
+		Address:       User1.Address,
 		ToAddress:     types.AcceleratorContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        new(big.Int).Set(constants.ProjectCreationAmount),
+		Amount:        params.Config().AcceleratorProjectCreationFeeZnn,
 		Data:          append([]byte(nil), cpEncoded...),
 	}
-	cpValErr := (&implementation.CreateProjectMethod{MethodName: definition.CreateProjectMethodName}).ValidateSendBlock(cpBlock)
+	cpValErr := validateSend(cpBlock)
 	if cpValErr != nil {
 		panic(fmt.Sprintf("CreateProject ValidateSendBlock failed on non-UTF-8: %v", cpValErr))
 	}
@@ -1066,7 +1133,7 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 	out.NonUTF8MethodCases = append(out.NonUTF8MethodCases, ABINonUTF8MethodCase{
 		Name:                   "accelerator_create_project_non_utf8",
 		ContractName:           "Accelerator",
-		MethodName:             definition.CreateProjectMethodName,
+		MethodName:             "CreateProject",
 		RawNameHex:             toHex(nonUTF8NameBytes),
 		RawDescriptionHex:      toHex(nonUTF8DescBytes),
 		Url:                    projURL,
@@ -1080,30 +1147,30 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 	})
 
 	// 6b. Accelerator.AddPhase with non-UTF-8 name & description
-	apEncoded := definition.ABIAccelerator.PackMethodPanic(
-		definition.AddPhaseMethodName,
+	apEncoded := must(accelerator.ABI().PackMethod(
+		"AddPhase",
 		projID,
 		nonUTF8Name,
 		nonUTF8PhaseDesc,
 		phaseURL,
 		znnPhase,
 		qsrPhase,
-	)
-	apParam := new(definition.AcceleratorParam)
-	if err := definition.ABIAccelerator.UnpackMethod(apParam, definition.AddPhaseMethodName, apEncoded); err != nil {
+	))
+	apParam := new(accelerator.PhaseParam)
+	if err := accelerator.ABI().UnpackMethod(apParam, "AddPhase", apEncoded); err != nil {
 		panic(fmt.Sprintf("UnpackMethod AddPhase non-UTF-8: %v", err))
 	}
 	if apParam.Id != projID || !bytes.Equal([]byte(apParam.Name), nonUTF8NameBytes) || !bytes.Equal([]byte(apParam.Description), nonUTF8PhaseDescBytes) {
 		panic("AddPhase non-UTF-8 bytes altered on unpack")
 	}
 	apBlock := &nom.AccountBlock{
-		Address:       g.User1.Address,
+		Address:       User1.Address,
 		ToAddress:     types.AcceleratorContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        big.NewInt(0),
-		Data:          append([]byte(nil), apEncoded...),
+
+		Data: append([]byte(nil), apEncoded...),
 	}
-	apValErr := (&implementation.AddPhaseMethod{MethodName: definition.AddPhaseMethodName}).ValidateSendBlock(apBlock)
+	apValErr := validateSend(apBlock)
 	if apValErr != nil {
 		panic(fmt.Sprintf("AddPhase ValidateSendBlock failed on non-UTF-8: %v", apValErr))
 	}
@@ -1113,7 +1180,7 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 	out.NonUTF8MethodCases = append(out.NonUTF8MethodCases, ABINonUTF8MethodCase{
 		Name:                   "accelerator_add_phase_non_utf8",
 		ContractName:           "Accelerator",
-		MethodName:             definition.AddPhaseMethodName,
+		MethodName:             "AddPhase",
 		IdHex:                  projID.String(),
 		RawNameHex:             toHex(nonUTF8NameBytes),
 		RawDescriptionHex:      toHex(nonUTF8PhaseDescBytes),
@@ -1127,29 +1194,30 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 		RepackedHex:            toHex(apBlock.Data),
 	})
 
-	// 6c. Common.VoteByName with non-UTF-8 pillar name
-	voteVal := uint8(definition.VoteYes)
-	vnEncoded := definition.ABICommon.PackMethodPanic(
-		definition.VoteByNameMethodName,
+	// 6c. VoteByName with non-UTF-8 pillar name. v1 declares it in the accelerator ABI; the vector
+	// keeps the shared-ABI contract name.
+	voteVal := uint8(0) /* yes */
+	vnEncoded := must(accelerator.ABI().PackMethod(
+		"VoteByName",
 		projID,
 		nonUTF8Name,
 		voteVal,
-	)
-	vnParam := new(definition.PillarVote)
-	if err := definition.ABICommon.UnpackMethod(vnParam, definition.VoteByNameMethodName, vnEncoded); err != nil {
+	))
+	vnParam := new(accelerator.VoteByNameParam)
+	if err := accelerator.ABI().UnpackMethod(vnParam, "VoteByName", vnEncoded); err != nil {
 		panic(fmt.Sprintf("UnpackMethod VoteByName non-UTF-8: %v", err))
 	}
-	if vnParam.Id != projID || !bytes.Equal([]byte(vnParam.Name), nonUTF8NameBytes) || vnParam.Vote != voteVal {
+	if vnParam.Id != projID || !bytes.Equal([]byte(vnParam.PillarName), nonUTF8NameBytes) || vnParam.Vote != voteVal {
 		panic("VoteByName non-UTF-8 bytes altered on unpack")
 	}
 	vnBlock := &nom.AccountBlock{
-		Address:       g.Pillar1.Address,
+		Address:       Pillar1.Address,
 		ToAddress:     types.AcceleratorContract,
 		TokenStandard: types.ZnnTokenStandard,
-		Amount:        big.NewInt(0),
-		Data:          append([]byte(nil), vnEncoded...),
+
+		Data: append([]byte(nil), vnEncoded...),
 	}
-	vnValErr := (&implementation.VoteByNameMethod{MethodName: definition.VoteByNameMethodName}).ValidateSendBlock(vnBlock)
+	vnValErr := validateSend(vnBlock)
 	if vnValErr != nil {
 		panic(fmt.Sprintf("VoteByName ValidateSendBlock failed on non-UTF-8: %v", vnValErr))
 	}
@@ -1159,43 +1227,45 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 	out.NonUTF8MethodCases = append(out.NonUTF8MethodCases, ABINonUTF8MethodCase{
 		Name:                   "common_vote_by_name_non_utf8",
 		ContractName:           "Common",
-		MethodName:             definition.VoteByNameMethodName,
+		MethodName:             "VoteByName",
 		IdHex:                  projID.String(),
 		RawNameHex:             toHex(nonUTF8NameBytes),
 		Vote:                   &voteVal,
 		EncodedHex:             toHex(vnEncoded),
-		UnpackedRawNameHex:     toHex([]byte(vnParam.Name)),
+		UnpackedRawNameHex:     toHex([]byte(vnParam.PillarName)),
 		ValidateSendBlockError: errStr(vnValErr),
 		RepackedHex:            toHex(vnBlock.Data),
 	})
 
-	// 6d. Stored definition.Project with non-UTF-8 name & description (Save + GetProjectEntry + Go json.Marshal lossy UTF-8)
-	mem := db.NewMemDB()
-	proj := &definition.Project{
+	// 6d. Stored accelerator.Project with non-UTF-8 name & description (Save + GetProject + Go json.Marshal lossy UTF-8)
+	c := newStateChain(params)
+	defer c.close()
+	c.commit(&nom.Momentum{Version: 1, TimestampUnix: 1_000_000_000}, nil)
+	ms, release := c.momentums.GetFrontierMomentumStore()
+	defer release()
+	vmCtx := supervisor.NewAccountVmContext(supervisor.AccountVmContextConfig{
+		Address: types.AcceleratorContract, MomentumStore: ms, Params: params,
+	})
+	defer vmCtx.Release()
+	proj := &accelerator.Project{
 		Id:                  projID,
-		Owner:               g.User1.Address,
+		Owner:               User1.Address,
 		Name:                nonUTF8Name,
 		Description:         nonUTF8Desc,
 		Url:                 projURL,
-		ZnnFundsNeeded:      znnProj,
-		QsrFundsNeeded:      qsrProj,
+		ZnnFundsNeeded:      bigToU256(znnProj),
+		QsrFundsNeeded:      bigToU256(qsrProj),
 		CreationTimestamp:   1700000000,
 		LastUpdateTimestamp: 1700000100,
-		Status:              definition.VotingStatus,
+		Status:              0, // voting
 		PhaseIds:            []types.Hash{phaseID},
 	}
-	proj.Save(mem)
-	projKey := proj.Key()
-	projRawVal, err := mem.Get(projKey)
-	if err != nil {
-		panic(err)
-	}
-	projRT, err := definition.GetProjectEntry(mem, projID)
-	if err != nil {
-		panic(fmt.Sprintf("GetProjectEntry non-UTF-8: %v", err))
-	}
+	mustNoErr(accelerator.SaveProject(vmCtx, proj))
+	projKey := accelerator.ProjectKey(projID)
+	projRawVal := must(vmCtx.GetStorage(projKey[:]))
+	projRT := must(accelerator.GetProject(vmCtx, projID))
 	if !bytes.Equal([]byte(projRT.Name), nonUTF8NameBytes) || !bytes.Equal([]byte(projRT.Description), nonUTF8DescBytes) {
-		panic("GetProjectEntry non-UTF-8 bytes altered on roundtrip")
+		panic("GetProject non-UTF-8 bytes altered on roundtrip")
 	}
 	projStatus := proj.Status
 	out.NonUTF8StorageCases = append(out.NonUTF8StorageCases, ABINonUTF8StorageCase{
@@ -1212,29 +1282,26 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 		LastUpdateTimestamp: proj.LastUpdateTimestamp,
 		Status:              &projStatus,
 		PhaseIdsHex:         []string{phaseID.String()},
-		StorageKeyHex:       toHex(projKey),
+		StorageKeyHex:       toHex(projKey[:]),
 		StorageValueHex:     toHex(projRawVal),
 		RoundtripRawNameHex: toHex([]byte(projRT.Name)),
 		RoundtripRawDescHex: toHex([]byte(projRT.Description)),
-		LossyJSON:           mustJSONString(projRT),
+		LossyJSON: mustJSONString(projectJSON{
+			projRT.Id, projRT.Owner, projRT.Name, projRT.Description, projRT.Url, projRT.ZnnFundsNeeded.ToBigInt(), projRT.QsrFundsNeeded.ToBigInt(),
+			projRT.CreationTimestamp, projRT.LastUpdateTimestamp, projRT.Status, projRT.PhaseIds,
+		}),
 	})
 
-	// 6e. Stored definition.PillarVote with non-UTF-8 pillar name (Save + GetPillarVote + SHA3-256 raw-byte Key + lossy JSON)
-	pv := &definition.PillarVote{
+	// 6e. Stored abi_common.PillarVote with non-UTF-8 pillar name (Save + GetPillarVote + SHA3-256 raw-byte Key + lossy JSON)
+	pv := &abi_common.PillarVote{
 		Id:   projID,
 		Name: nonUTF8Name,
 		Vote: voteVal,
 	}
-	pv.Save(mem)
-	pvKey := pv.Key()
-	pvRawVal, err := mem.Get(pvKey)
-	if err != nil {
-		panic(err)
-	}
-	pvRT, err := definition.GetPillarVote(mem, projID, nonUTF8Name)
-	if err != nil || pvRT == nil {
-		panic(fmt.Sprintf("GetPillarVote non-UTF-8: %v", err))
-	}
+	mustNoErr(abi_common.SavePillarVote(vmCtx, pv))
+	pvKey := abi_common.PillarVoteKey(projID, nonUTF8Name)
+	pvRawVal := must(vmCtx.GetStorage(pvKey[:]))
+	pvRT := must(abi_common.GetPillarVote(vmCtx, projID, nonUTF8Name))
 	if !bytes.Equal([]byte(pvRT.Name), nonUTF8NameBytes) {
 		panic("GetPillarVote non-UTF-8 bytes altered on roundtrip")
 	}
@@ -1245,9 +1312,9 @@ func populateNonUTF8ABIVectors(out *ABIVectors) {
 		RawNameHex:          toHex(nonUTF8NameBytes),
 		PhaseIdsHex:         []string{},
 		Vote:                &voteVal,
-		StorageKeyHex:       toHex(pvKey),
+		StorageKeyHex:       toHex(pvKey[:]),
 		StorageValueHex:     toHex(pvRawVal),
 		RoundtripRawNameHex: toHex([]byte(pvRT.Name)),
-		LossyJSON:           mustJSONString(pvRT),
+		LossyJSON:           mustJSONString(pillarVoteJSON(*pvRT)),
 	})
 }

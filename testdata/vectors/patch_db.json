@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "patch_db"
   },
   "patches": [
@@ -81,7 +81,7 @@
     },
     {
       "name": "put_overwrite_delete_sequence",
-      "description": "Insertion-order preservation: Put, overwrite same key, Delete, re-Put (goleveldb.Batch preserves every operation in order)",
+      "description": "Put, overwrite same key, Delete, re-Put: storage.Patch keeps only the last write of each key",
       "ops": [
         {
           "op": "put",
@@ -107,15 +107,15 @@
           "key_hex": "ff"
         }
       ],
-      "op_count": 5,
-      "dump_len": 26,
-      "dump_hex": "01020102011001020102022030000201020102010201400001ff",
-      "patch_hash": "d2adc600a18c86507c71341547f83650794cebf06acd9a50c640524fab5c30d7",
-      "debug_text": "0102 - 10\n0102 - 2030\n0102 - DELETE\n0102 - 40\nff - DELETE\n"
+      "op_count": 2,
+      "dump_len": 9,
+      "dump_hex": "0102010201400001ff",
+      "patch_hash": "ea259f5d71a04a37e98a64c60f15060d177a7eb3c68ff0e9b5732a1076f28662",
+      "debug_text": "0102 - 40\nff - DELETE\n"
     },
     {
       "name": "reverse_key_order_preserved",
-      "description": "Two Puts in descending key order (verifies PatchHash depends on operation order, not sorted key order)",
+      "description": "Two Puts in descending key order (storage.Patch dumps in ascending key order, so Dump and PatchHash equal ascending_key_order_preserved)",
       "ops": [
         {
           "op": "put",
@@ -130,13 +130,13 @@
       ],
       "op_count": 2,
       "dump_len": 26,
-      "dump_hex": "01057a2d6b65790576616c2d7a0105612d6b65790576616c2d61",
-      "patch_hash": "ef276977303bceff1f7c62c28bb1ebe3d3d8fef45b52a371ec656d6697702db1",
-      "debug_text": "7a2d6b6579 - 76616c2d7a\n612d6b6579 - 76616c2d61\n"
+      "dump_hex": "0105612d6b65790576616c2d6101057a2d6b65790576616c2d7a",
+      "patch_hash": "f6ff4b3c8245935119bdf25b16f391a8b109b51b99d8afbe5e6a1af6136f6eb7",
+      "debug_text": "612d6b6579 - 76616c2d61\n7a2d6b6579 - 76616c2d7a\n"
     },
     {
       "name": "ascending_key_order_preserved",
-      "description": "Same two Puts in ascending key order (distinct Dump and PatchHash from reverse_key_order_preserved)",
+      "description": "Same two Puts in ascending key order",
       "ops": [
         {
           "op": "put",
@@ -299,9 +299,9 @@
       ],
       "op_count": 5,
       "dump_len": 831,
-      "dump_hex": "0102840100008001c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e40322017fc2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504ac02c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f8018001c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e706258001c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726000100",
-      "patch_hash": "143d3e30ea7f2e16caf540be392a257ba070917a55fc8e7ac0d84f4f34c92c05",
-      "debug_text": "8401 - \nc1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e40322 - DELETE\nc2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504 - c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f8\nc4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625 - c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726\n00 - DELETE\n"
+      "dump_hex": "0001000102840100008001c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e40322017fc2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504ac02c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f8018001c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e706258001c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726",
+      "patch_hash": "de926bb9ff4ca3693520c0eee35a19b0b4d1967cf72d2a4ee82864719579548a",
+      "debug_text": "00 - DELETE\n8401 - \nc1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e40322 - DELETE\nc2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504 - c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f8\nc4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625 - c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726\n"
     }
   ],
   "prefix_patch_values": [
@@ -365,15 +365,15 @@
       "removed_keys_hex": [
         "0909"
       ],
-      "output_dump_hex": "010301020301640003010203010301020301c8",
-      "output_patch_hash": "c42a6027aef79dfb957eb248f27b9c91b3193c2f2d44068f465add69b2691c63",
-      "output_debug_text": "010203 - 64\n010203 - DELETE\n010203 - c8\n"
+      "output_dump_hex": "010301020301c8",
+      "output_patch_hash": "f05d4a2aa0e7c44b079dfb497e795bfe37d87df5c41bb31470123e27b194026f",
+      "output_debug_text": "010203 - c8\n"
     }
   ],
   "rollback_scenarios": [
     {
       "name": "memdb_snapshot_changes_and_rollback",
-      "description": "Snapshot mutations collapse to ascending-key Changes() patch; RollbackPatch restores existing keys and deletes newly inserted key 09aa",
+      "description": "Overlay mutations collapse to ascending-key Changes() patch; the rollback patch restores existing keys and deletes newly inserted key 09aa",
       "initial_db": [
         {
           "key_hex": "010203",
@@ -437,77 +437,77 @@
       "description": "Unknown record type tag 0x02 (only 0x00 Delete and 0x01 Put are valid)",
       "dump_hex": "0201aa",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid type 0x2"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "invalid_record_tag_0xff",
       "description": "Unknown record type tag 0xff",
       "dump_hex": "ff00",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid type 0xff"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "truncated_put_missing_key_len",
       "description": "Put tag 0x01 with no key length varint",
       "dump_hex": "01",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid key length"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "truncated_put_unterminated_varint",
       "description": "Put tag 0x01 with unterminated key length varint 0x80",
       "dump_hex": "0180",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid key length"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "truncated_put_key_short",
       "description": "Put declares 5-byte key but only 2 key bytes follow",
       "dump_hex": "0105aabb",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid key length"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "truncated_put_missing_val_len",
       "description": "Put has valid 1-byte key but no value length varint",
       "dump_hex": "0101aa",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid value length"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "truncated_put_val_short",
       "description": "Put has 1-byte key and declares 4-byte value, but only 1 value byte follows",
       "dump_hex": "0101aa0411",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid value length"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "truncated_delete_missing_key_len",
       "description": "Delete tag 0x00 with no key length varint",
       "dump_hex": "00",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid key length"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "truncated_delete_key_short",
       "description": "Delete declares 3-byte key but only 1 key byte follows",
       "dump_hex": "0003aa",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid key length"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "valid_delete_then_bad_tag",
       "description": "Valid Delete record followed by corrupt second record tag 0x02",
       "dump_hex": "0001aa0200",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid type 0x2"
+      "error": "storage: corrupt patch encoding"
     },
     {
       "name": "varint_overflow_key_len",
       "description": "Delete with 10-byte overflowing uvarint key length",
       "dump_hex": "00ffffffffffffffffff02",
       "accepted": false,
-      "error": "leveldb: batch corrupted: bad record: invalid key length"
+      "error": "storage: corrupt patch encoding"
     }
   ]
 }

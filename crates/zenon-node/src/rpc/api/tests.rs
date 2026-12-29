@@ -13,32 +13,41 @@ use std::time::{Duration, Instant};
 
 use zenon_abi::definition::TokenInfo;
 use zenon_chain::account::AccountStore;
+use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{Chain, ChainError};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::hex::decode_hex;
 use zenon_common::math::WireInt;
-use zenon_common::storage::MemKv;
+use zenon_common::storage::{KvEntries, KvError, KvIter, KvRead, KvWrite as _, MemKv};
 use zenon_common::sync::Mutex;
-use zenon_common::types::{AccountHeader, Address, Hash, ZenonTokenStandard, ZNN_TOKEN_STANDARD};
+use zenon_common::types::{
+    AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard, ZNN_TOKEN_STANDARD,
+};
 use zenon_genesis::mock as g;
 use zenon_nom::{
-    AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
-    Momentum as NomMomentum, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, MAX_AMOUNT_DIGITS,
+    deserialize_momentum, AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
+    Momentum as NomMomentum, MomentumHeader, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
+    MAX_AMOUNT_DIGITS,
 };
 use zenon_p2p::RemoteAddr;
+use zenon_store::{entry_by_height_key, Patch};
 
-use crate::rpc::api::errors::{
-    err_detailed_momentum_too_large, err_page_index_param_too_big, err_page_size_param_too_big,
-};
+use crate::rpc::api::errors::err_detailed_momentum_too_large;
 use crate::rpc::api::ledger::{
-    LedgerApi, ReceivedLookup, UNRECEIVED_MAX_PAGE_SIZE, UNRECEIVED_MAX_SCAN, UNRECEIVED_QUERY_SIZE,
+    read_account_blocks, LedgerApi, UNRECEIVED_MAX_OFFSET, UNRECEIVED_MAX_PAGE_SIZE,
 };
 use crate::rpc::api::ledger_types::{
-    detailed_momentums_by_height_with, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
-    AccountBlock, AccountBlockList, BalanceInfo, DetailedMomentum, DetailedMomentumList,
-    LedgerReads, MomentumList,
+    detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
+    momentums_by_height, momentums_by_page, AccountBlock, AccountBlockList, BalanceInfo,
+    DetailedMomentum, DetailedMomentumList, LedgerReads, MomentumList,
+    DETAILED_MOMENTUMS_BYTE_BUDGET, DETAILED_MOMENTUMS_ENVELOPE_BYTES, MAX_PAIRED_DEPTH,
 };
+use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
 use crate::rpc::api::utils::FrontierStore;
-use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE};
+use crate::rpc::api::utils::{get_range, newest_page, RPC_MAX_COUNT_SIZE};
+use crate::rpc::apis::get_public_apis;
+use crate::rpc::server::{Params, RpcContext, ServiceBuilder, ServiceRegistry};
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, MockZenon, MockZenonImpl,
     SKIP_VM_CHANGES,
@@ -48,6 +57,24 @@ use crate::zenon::Zenon;
 // ---------------------------------------------------------------------------
 // 1. utils_test.go (1 test) & stats_test.go (1 test + NetworkInfoResponse "self")
 // ---------------------------------------------------------------------------
+
+#[test]
+fn test_newest_page_reaches_both_ends_of_the_heights() {
+    let page = |total, index, size| newest_page(total, index, size).collect::<Vec<u64>>();
+    let empty = Vec::<u64>::new();
+    assert_eq!(page(u64::MAX, 0, 2), [u64::MAX - 1, u64::MAX]);
+    assert_eq!(page(u64::MAX, 1, 2), [u64::MAX - 3, u64::MAX - 2]);
+    assert_eq!(page(5, 0, 2), [4, 5]);
+    assert_eq!(page(5, 2, 2), [1]);
+    assert_eq!(page(4, 1, 2), [1, 2]);
+    assert_eq!(page(4, 2, 2), empty);
+    assert_eq!(page(4, u32::MAX, u32::MAX), empty);
+    assert_eq!(page(4, 0, 0), empty);
+    assert_eq!(page(0, 0, 2), empty);
+    // `more` of an account's page is whether heights below its first are left.
+    assert_eq!(*newest_page(4, 0, 0).start(), 1);
+    assert_eq!(*newest_page(4, 2, 2).start(), 1);
+}
 
 #[test]
 fn test_get_range_large_index_does_not_wrap() {
@@ -389,7 +416,7 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
             format!(
                 r#"{{"height":1,"nonce":"0000000000000000","descendantBlocks":[{{"height":2,"nonce":"0000000000000000","amount":"{too_long}"}}]}}"#
             ),
-            &["amount", "index 0"],
+            &["amount"],
         ),
         (
             "paired amount",
@@ -410,7 +437,7 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
             format!(
                 r#"{{"height":1,"nonce":"0000000000000000","pairedAccountBlock":{{"height":2,"nonce":"0000000000000000","descendantBlocks":[{{"height":3,"nonce":"0000000000000000","amount":"{too_long}"}}]}}}}"#
             ),
-            &["amount", "depth 1", "index 0"],
+            &["amount", "depth 1"],
         ),
     ];
     for (name, text, wants) in cases {
@@ -442,6 +469,26 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
         let start = Instant::now();
         assert!(AccountBlock::unmarshal_json(text.as_bytes()).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn test_account_block_unmarshal_json_paired_blocks_have_a_limit() {
+    let nested = |depth: usize| {
+        let open = r#"{"height":1,"nonce":"0000000000000000","pairedAccountBlock":"#;
+        format!("{}null{}", open.repeat(depth + 1), "}".repeat(depth + 1))
+    };
+    let mut block = AccountBlock::unmarshal_json(nested(MAX_PAIRED_DEPTH).as_bytes()).unwrap();
+    let mut depth = 0;
+    while let Some(paired) = block.paired_account_block {
+        block = *paired;
+        depth += 1;
+    }
+    assert_eq!(depth, MAX_PAIRED_DEPTH);
+
+    for depth in [MAX_PAIRED_DEPTH + 1, 2000] {
+        let err = AccountBlock::unmarshal_json(nested(depth).as_bytes()).unwrap_err();
+        assert_eq!(err, "paired block at depth 17: too many paired blocks");
     }
 }
 
@@ -493,7 +540,6 @@ const RECEIVE_MOMENTUM_HEIGHT: u64 = 2 + BUDGET_FIXTURE_MOMENTUMS as u64;
 #[derive(Default)]
 struct BudgetCounts {
     momentums: usize,
-    bulk: usize,
     read: usize,
     paired: usize,
     prefetched: usize,
@@ -507,24 +553,21 @@ struct CountingReads {
 }
 
 impl LedgerReads for CountingReads {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        LedgerReads::get_frontier_identifier(&self.inner)
+    }
+    fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        LedgerReads::get_momentum_header_by_height(&self.inner, height)
+    }
     fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
         LedgerReads::get_frontier_momentum(&self.inner)
     }
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
+        self.counts.lock().momentums += 1;
         LedgerReads::get_momentum_by_height(&self.inner, height)
-    }
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        if count > 1 {
-            self.counts.lock().bulk += 1;
-        }
-        let list = LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)?;
-        self.counts.lock().momentums += list.len();
-        Ok(list)
     }
     fn get_account_block(
         &self,
@@ -576,7 +619,14 @@ fn counted_detailed_momentums(
     count: u64,
     budget: usize,
 ) -> Result<DetailedMomentumList, crate::rpc::server::RpcCallError> {
-    detailed_momentums_by_height_with(chain, &counting_reads(chain, counts), height, count, budget)
+    detailed_momentums_by_height(
+        &RpcContext::default(),
+        &counting_reads(chain, counts),
+        &OversizedMomentums::default(),
+        height,
+        count,
+        budget,
+    )
 }
 
 fn new_budget_fixture() -> (
@@ -636,7 +686,9 @@ fn unbudgeted_reference(
     let mut sizes = Vec::with_capacity(headers.list.len());
     for m in headers.list {
         let detailed = store.prefetch_momentum(&m.inner).unwrap();
-        let blocks = ledger_account_blocks_to_rpc(chain, &detailed.account_blocks).unwrap();
+        let blocks =
+            ledger_account_blocks_to_rpc(&RpcContext::default(), &store, &detailed.account_blocks)
+                .unwrap();
         let dm = DetailedMomentum {
             account_blocks: blocks,
             momentum: ledger_momentum_to_rpc(detailed.momentum),
@@ -655,7 +707,7 @@ fn unbudgeted_reference(
 }
 
 fn encoded_list_size(sizes: &[usize], k: usize) -> usize {
-    let mut size = 2;
+    let mut size = DETAILED_MOMENTUMS_ENVELOPE_BYTES;
     for (i, &s) in sizes.iter().take(k).enumerate() {
         size += s;
         if i > 0 {
@@ -713,7 +765,6 @@ fn test_detailed_momentums_by_height_stops_at_byte_budget() {
             assert!(got.more, "budget={budget}");
             let c = counts.lock();
             assert_eq!(c.momentums, want + 1);
-            assert_eq!(c.bulk, 0);
             assert_eq!(c.prefetched, 0);
             let encoded = serde_json::to_vec(&got.list).unwrap();
             assert!(encoded.len() <= budget);
@@ -735,8 +786,103 @@ fn test_detailed_momentums_by_height_stops_at_byte_budget() {
     assert_eq!(got.list.len(), BUDGET_FIXTURE_MOMENTUMS);
     assert!(!got.more);
     assert_eq!(counts.lock().momentums, BUDGET_FIXTURE_MOMENTUMS);
-    assert_eq!(counts.lock().bulk, 0);
     mock.stop_panic();
+}
+
+/// Like go-zenon-v1, every list of momentums ends where the store has lost one, whichever way it
+/// runs. The node's own store cannot lose one, so this chain is in memory.
+#[test]
+fn test_momentum_lists_end_at_a_lost_momentum() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/vectors/rpc_v1_lost_momentum.json"
+    );
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let recorded = &file["scenarios"]["lost_momentum"];
+    let hex = |v: &serde_json::Value| decode_hex(v.as_str().unwrap()).unwrap();
+
+    let mut kv = MemKv::new();
+    for committed in recorded["momentums"].as_array().unwrap() {
+        let bytes = hex(&committed["momentum"]);
+        let mut store = MomentumStore::new(None, kv);
+        let id = deserialize_momentum(&bytes).unwrap().identifier();
+        store.set_frontier(id, &bytes).unwrap();
+        kv = store.into_inner();
+        for (key, value) in Patch::from_dump(&hex(&committed["changes"]))
+            .unwrap()
+            .iter()
+        {
+            match value {
+                Some(value) => kv.put(key, value).unwrap(),
+                None => kv.delete(key).unwrap(),
+            }
+        }
+    }
+    let store = MomentumStore::new(None, kv);
+    assert_eq!(store.get_momentum_by_height(3).unwrap(), None);
+
+    let ctx = RpcContext::default();
+    let mut compared = 0;
+    for case in recorded["cases"].as_array().unwrap() {
+        let request: serde_json::Value =
+            serde_json::from_str(case["request"].as_str().unwrap()).unwrap();
+        let param = |i: usize| request["params"][i].as_u64().unwrap();
+        let (a, b) = (param(0), param(1));
+        let got = match request["method"].as_str().unwrap() {
+            "ledger.getMomentumsByPage" => {
+                serde_json::to_string(&momentums_by_page(&ctx, &store, a as u32, b as u32).unwrap())
+            }
+            // Refused before the store is read.
+            _ if a == 0 => continue,
+            "ledger.getMomentumsByHeight" => {
+                serde_json::to_string(&momentums_by_height(&ctx, &store, a, b).unwrap())
+            }
+            "ledger.getDetailedMomentumsByHeight" => {
+                let (oversized, budget) = (
+                    OversizedMomentums::default(),
+                    DETAILED_MOMENTUMS_BYTE_BUDGET,
+                );
+                serde_json::to_string(
+                    &detailed_momentums_by_height(&ctx, &store, &oversized, a, b, budget).unwrap(),
+                )
+            }
+            other => panic!("unexpected method {other}"),
+        };
+        let reply = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,
+            request["id"],
+            got.unwrap()
+        );
+        assert_eq!(reply, case["response"].as_str().unwrap(), "{request}");
+        compared += 1;
+    }
+    assert_eq!(compared, 7 * 4 * 2 + 8 * 5);
+}
+
+/// The same with a store that has only its frontier (`testdata/vectors/chain.json`).
+#[test]
+fn test_a_list_from_a_lost_momentum_on_is_empty() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/vectors/chain.json"
+    );
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let hole = &file["momentum_queries"]["hole_below_frontier"];
+    assert_eq!(
+        (&hole["higher"], &hole["expected_error"]),
+        (&true.into(), &"".into())
+    );
+
+    let mut store = MomentumStore::new(None, MemKv::new());
+    let bytes = decode_hex(hole["frontier_momentum_proto_hex"].as_str().unwrap()).unwrap();
+    let frontier = deserialize_momentum(&bytes).unwrap();
+    store.set_frontier(frontier.identifier(), &bytes).unwrap();
+
+    let [height, count] = ["query_height", "count"].map(|name| hole[name].as_u64().unwrap());
+    assert!(height < frontier.height);
+    let list = momentums_by_height(&RpcContext::default(), &store, height, count).unwrap();
+    assert!(list.list.is_empty());
+    assert_eq!(list.count, frontier.height as usize);
 }
 
 #[test]
@@ -773,7 +919,8 @@ fn test_detailed_momentums_by_height_oversized_first_momentum_is_an_error() {
     })
     .unwrap()
     .len();
-    let budget = 2 + shell + serde_json::to_vec(&receives[0]).unwrap().len();
+    let budget =
+        DETAILED_MOMENTUMS_ENVELOPE_BYTES + shell + serde_json::to_vec(&receives[0]).unwrap().len();
     *counts.lock() = BudgetCounts::default();
     let err = counted_detailed_momentums(&chain, &counts, RECEIVE_MOMENTUM_HEIGHT, 1, budget)
         .unwrap_err();
@@ -844,6 +991,345 @@ fn test_get_detailed_momentums_by_height_continues_across_budget() {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Enrichment cost of wide momentums (go-zenon-v1 `accountBlockFormatCache`)
+// ---------------------------------------------------------------------------
+
+const WIDE_MOMENTUM_HEIGHT: u64 = 7;
+const WIDE_MOMENTUM_BLOCKS: u64 = 1_000;
+const WIDE_PAIRED_HEIGHTS: u64 = 4;
+
+#[derive(Default)]
+struct WideCounts {
+    /// Momentums decoded together with every `AccountHeader` of their content.
+    full_momentums: usize,
+    /// Momentums decoded without their content.
+    headers: usize,
+    token_infos: usize,
+    blocks: usize,
+}
+
+/// One momentum confirming [`WIDE_MOMENTUM_BLOCKS`] sends, each received in one of the
+/// [`WIDE_PAIRED_HEIGHTS`] momentums below it; counts what enriching them reads.
+struct WideReads {
+    inner: FrontierStore,
+    momentum: NomMomentum,
+    blocks: Vec<NomAccountBlock>,
+    counts: Mutex<WideCounts>,
+    /// Ends a call as soon as that many blocks have been read.
+    end_call: Option<(usize, RpcContext)>,
+}
+
+impl WideReads {
+    fn new(inner: FrontierStore) -> Self {
+        let mut blocks = Vec::new();
+        for i in 1..=WIDE_MOMENTUM_BLOCKS {
+            blocks.push(NomAccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                hash: Hash::new(&i.to_be_bytes()),
+                height: i,
+                address: g::USER1.address,
+                to_address: g::USER2.address,
+                token_standard: ZNN_TOKEN_STANDARD,
+                amount: WireInt::from_u64(i),
+                ..Default::default()
+            });
+        }
+        let momentum = NomMomentum {
+            height: WIDE_MOMENTUM_HEIGHT,
+            hash: Hash::new(b"wide"),
+            timestamp_unix: 1_000_000_070,
+            content: blocks.iter().map(NomAccountBlock::header).collect(),
+            ..Default::default()
+        };
+        Self {
+            inner,
+            momentum,
+            blocks,
+            counts: Mutex::new(WideCounts::default()),
+            end_call: None,
+        }
+    }
+
+    fn count_block(&self) {
+        let mut counts = self.counts.lock();
+        counts.blocks += 1;
+        if let Some((after, ctx)) = &self.end_call {
+            if counts.blocks == *after {
+                ctx.cancel.cancel();
+            }
+        }
+    }
+
+    fn at(&self, height: u64) -> NomMomentum {
+        NomMomentum {
+            height,
+            hash: Hash::new(&height.to_be_bytes()),
+            timestamp_unix: 1_000_000_000 + 10 * height,
+            content: self.momentum.content.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+impl LedgerReads for WideReads {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        Ok(self.at(WIDE_MOMENTUM_HEIGHT + 1).identifier())
+    }
+    fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        self.counts.lock().headers += 1;
+        let m = self.at(height);
+        Ok(Some(MomentumHeader {
+            hash: m.hash,
+            previous_hash: m.previous_hash,
+            height: m.height,
+            timestamp_unix: m.timestamp_unix,
+        }))
+    }
+    fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
+        self.counts.lock().full_momentums += 1;
+        Ok(Some(self.at(WIDE_MOMENTUM_HEIGHT + 1)))
+    }
+    fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
+        assert_eq!(height, WIDE_MOMENTUM_HEIGHT);
+        self.counts.lock().full_momentums += 1;
+        Ok(Some(self.momentum.clone()))
+    }
+    fn get_account_block(
+        &self,
+        header: AccountHeader,
+    ) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.counts.lock().blocks += 1;
+        Ok(self
+            .blocks
+            .get(header.hash_height.height as usize - 1)
+            .cloned())
+    }
+    fn get_account_block_by_hash(&self, _: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        Ok(None)
+    }
+    fn get_block_which_receives(&self, hash: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.count_block();
+        Ok(Some(NomAccountBlock {
+            block_type: BLOCK_TYPE_USER_RECEIVE,
+            hash: Hash::new(hash.as_bytes()),
+            from_block_hash: hash,
+            address: g::USER2.address,
+            ..Default::default()
+        }))
+    }
+    fn get_block_confirmation_height(&self, hash: Hash) -> Result<u64, ChainError> {
+        Ok(1 + u64::from(hash.as_bytes()[0]) % WIDE_PAIRED_HEIGHTS)
+    }
+    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
+        self.counts.lock().token_infos += 1;
+        LedgerReads::get_token_info_by_ts(&self.inner, ts)
+    }
+    fn prefetch_momentum(&self, _: &NomMomentum) -> Result<NomDetailedMomentum, ChainError> {
+        unreachable!("blocks are read one at a time")
+    }
+    fn for_each_unreceived(
+        &self,
+        _: Address,
+        _: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
+    ) -> Result<(), ChainError> {
+        unreachable!("no mailbox scan")
+    }
+}
+
+/// Enriching the N blocks of a momentum must not decode an N-header momentum per block: that is
+/// O(N^2) for one small unauthenticated request.
+#[test]
+fn test_detailed_momentum_enrichment_reads_each_momentum_and_token_once() {
+    let mock = new_mock_zenon();
+    let chain = mock.chain();
+    let reads = WideReads::new(chain.get_frontier_momentum_store().expect("frontier store"));
+    let got = detailed_momentums_by_height(
+        &RpcContext::default(),
+        &reads,
+        &OversizedMomentums::default(),
+        WIDE_MOMENTUM_HEIGHT,
+        1,
+        usize::MAX,
+    )
+    .unwrap();
+    assert_eq!(got.list.len(), 1);
+    assert_eq!(
+        got.list[0].account_blocks.len(),
+        WIDE_MOMENTUM_BLOCKS as usize
+    );
+    let counts = reads.counts.lock();
+    assert_eq!(counts.blocks, 2 * WIDE_MOMENTUM_BLOCKS as usize);
+    assert_eq!(counts.full_momentums, 1);
+    assert_eq!(counts.headers, WIDE_PAIRED_HEIGHTS as usize);
+    assert_eq!(counts.token_infos, 1);
+    drop(counts);
+    mock.stop_panic();
+}
+
+/// A call that has ended must not go on reading the rest of the momentum.
+#[test]
+fn test_detailed_momentum_scan_stops_reading_when_the_call_ends() {
+    let mock = new_mock_zenon();
+    let ctx = RpcContext::default();
+    let mut reads = WideReads::new(
+        mock.chain()
+            .get_frontier_momentum_store()
+            .expect("frontier store"),
+    );
+    reads.end_call = Some((10, ctx.clone()));
+    let scan = |oversized| {
+        detailed_momentums_by_height(&ctx, &reads, oversized, WIDE_MOMENTUM_HEIGHT, 1, usize::MAX)
+    };
+    let oversized = OversizedMomentums::default();
+    assert_eq!(scan(&oversized).unwrap_err().message(), "context canceled");
+    // Each block is read together with its paired block.
+    assert_eq!(reads.counts.lock().blocks, 10);
+    assert_eq!(scan(&oversized).unwrap_err().message(), "context canceled");
+    assert_eq!(reads.counts.lock().blocks, 10);
+
+    let list = ledger_account_blocks_to_rpc(&ctx, &reads, &reads.blocks).map(|list| list.len());
+    assert_eq!(list.unwrap_err().message(), "context canceled");
+    assert_eq!(reads.counts.lock().blocks, 10);
+    mock.stop_panic();
+}
+
+/// Methods whose cost depends on the ledger run on the blocking pool. With that pool occupied
+/// they wait, while the async workers (P2P, WebSocket pings, cheap calls) go on.
+#[test]
+fn test_ledger_reads_do_not_occupy_async_workers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mock = new_mock_zenon();
+    let z: Arc<dyn Zenon> = mock.clone();
+    let registry = ServiceRegistry::new();
+    registry
+        .register_name("ledger", &LedgerApi::new(z))
+        .unwrap();
+    let address = serde_json::json!(g::USER1.address);
+    let calls = [
+        ("getDetailedMomentumsByHeight", vec![1.into(), 1.into()]),
+        ("getMomentumsByHeight", vec![1.into(), 1.into()]),
+        ("getMomentumsByPage", vec![0.into(), 1.into()]),
+        (
+            "getAccountBlocksByHeight",
+            vec![address.clone(), 1.into(), 1.into()],
+        ),
+        (
+            "getAccountBlocksByPage",
+            vec![address.clone(), 0.into(), 1.into()],
+        ),
+        (
+            "getUnreceivedBlocksByAddress",
+            vec![address.clone(), 0.into(), 1.into()],
+        ),
+        (
+            "getUnconfirmedBlocksByAddress",
+            vec![address.clone(), 0.into(), 1.into()],
+        ),
+        ("getFrontierAccountBlock", vec![address.clone()]),
+        ("getAccountBlockByHash", vec![serde_json::json!(Hash::ZERO)]),
+        ("getAccountInfoByAddress", vec![address]),
+    ];
+    runtime.block_on(async {
+        let call = |method: &str, args| {
+            let callback = registry
+                .callback(&format!("ledger.{method}"))
+                .unwrap_or_else(|| panic!("{method} is not registered"));
+            let method = method.to_owned();
+            async move {
+                callback
+                    .call_method(RpcContext::default(), &method, Params::from_values(args))
+                    .await
+            }
+        };
+        let (release, occupied) = std::sync::mpsc::channel::<()>();
+        let occupant = tokio::task::spawn_blocking(move || occupied.recv());
+        let mut running = Vec::new();
+        for (method, args) in calls {
+            running.push((method, tokio::spawn(call(method, args))));
+        }
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        for (method, task) in &running {
+            assert!(!task.is_finished(), "{method} ran on an async worker");
+        }
+        call("string", vec![]).await.unwrap();
+        release.send(()).unwrap();
+        occupant.await.unwrap().unwrap();
+        for (method, task) in running {
+            task.await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{method}: {e}"));
+        }
+    });
+    mock.stop_panic();
+}
+
+/// Of all methods of the node only two are answered on the async workers, and those have constant
+/// answers. A new one belongs on the blocking pool unless it is as cheap.
+#[test]
+fn test_only_constants_are_answered_on_async_workers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mock = new_mock_zenon();
+    let z: Arc<dyn Zenon> = mock.clone();
+    runtime.block_on(async {
+        let (release, occupied) = std::sync::mpsc::channel::<()>();
+        let occupant = tokio::task::spawn_blocking(move || occupied.recv());
+        let mut running = Vec::new();
+        for api in get_public_apis(&z, None) {
+            let mut service = ServiceBuilder::new();
+            api.service.register(&mut service);
+            for (name, callback) in service.callbacks {
+                let method = format!("{}.{name}", api.namespace);
+                // Even to refuse the missing arguments is left to the pool.
+                let call = {
+                    let method = method.clone();
+                    async move {
+                        let params = Params::default();
+                        let ctx = RpcContext::default();
+                        callback.call_method(ctx, &method, params).await
+                    }
+                };
+                running.push((method, tokio::spawn(call)));
+            }
+        }
+        assert!(running.len() > 70, "{} methods", running.len());
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let mut answered: Vec<&str> = running
+            .iter()
+            .filter(|(_, call)| call.is_finished())
+            .map(|(method, _)| method.as_str())
+            // Asks the system on the pool by itself, or has the answer from an earlier call.
+            .filter(|method| *method != "stats.osInfo")
+            .collect();
+        answered.sort_unstable();
+        assert_eq!(answered, ["ledger.string", "stats.processInfo"]);
+        release.send(()).unwrap();
+        occupant.await.unwrap().unwrap();
+        for (method, call) in running {
+            let answer = call.await.unwrap_or_else(|e| panic!("{method}: {e}"));
+            if let Err(e) = answer {
+                assert_ne!(e.message(), "method handler crashed", "{method}");
+            }
+        }
+    });
+    mock.stop_panic();
+}
+
+// ---------------------------------------------------------------------------
 // 5. ledger_unreceived_test.go (6 tests)
 // ---------------------------------------------------------------------------
 
@@ -851,44 +1337,43 @@ struct UnreceivedFixture {
     mock: Arc<MockZenonImpl>,
     api: LedgerApi,
     pending: Vec<Hash>,
+    /// Sends that blocks in the pool receive.
     received: HashSet<Hash>,
     recipient: Address,
-    account_lookups: Arc<AtomicUsize>,
     next_advances: Arc<AtomicUsize>,
     block_reads: Arc<AtomicUsize>,
     momentum_pins: Arc<AtomicUsize>,
-    account_pins: Arc<AtomicUsize>,
-    tombstones: Arc<Mutex<HashSet<Hash>>>,
+    pool_reads: Arc<AtomicUsize>,
     blocks: Arc<BTreeMap<Hash, NomAccountBlock>>,
 }
 
-/// Momentum reads serving the recipient's mailbox from `pending` (skipping `tombstones`,
-/// counting every advance) and its send blocks from `blocks` (counting reads); everything else
-/// is read from the real frontier store (Go `unreceivedMomentumStore` + `unreceivedMailbox`).
+/// Momentum reads serving the recipient's mailbox from `pending` (counting every advance) and
+/// its send blocks from `blocks` (counting reads); everything else is read from the real
+/// frontier store.
 struct UnreceivedReads {
     inner: FrontierStore,
     recipient: Address,
     pending: Vec<Hash>,
-    tombstones: Arc<Mutex<HashSet<Hash>>>,
     next_advances: Arc<AtomicUsize>,
     blocks: Arc<BTreeMap<Hash, NomAccountBlock>>,
     block_reads: Arc<AtomicUsize>,
 }
 
 impl LedgerReads for UnreceivedReads {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        LedgerReads::get_frontier_identifier(&self.inner)
+    }
+    fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        LedgerReads::get_momentum_header_by_height(&self.inner, height)
+    }
     fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
         LedgerReads::get_frontier_momentum(&self.inner)
     }
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
         LedgerReads::get_momentum_by_height(&self.inner, height)
-    }
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)
     }
     fn get_account_block(
         &self,
@@ -901,6 +1386,7 @@ impl LedgerReads for UnreceivedReads {
         Ok(self.blocks.get(&hash).cloned())
     }
     fn get_block_which_receives(&self, _: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.block_reads.fetch_add(1, Ordering::AcqRel);
         Ok(None)
     }
     fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {
@@ -918,32 +1404,13 @@ impl LedgerReads for UnreceivedReads {
         f: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
     ) -> Result<(), ChainError> {
         assert_eq!(address, self.recipient, "mailbox of an unexpected address");
-        let tombs = self.tombstones.lock().clone();
         for &h in &self.pending {
             self.next_advances.fetch_add(1, Ordering::AcqRel);
-            if tombs.contains(&h) {
-                continue;
-            }
             if !f(h)? {
                 break;
             }
         }
         Ok(())
-    }
-}
-
-/// Recipient account answering `is_received` from a fixed set, counting lookups (Go
-/// `unreceivedAccount`); everything else lives in an empty in-memory account store.
-struct UnreceivedAccount {
-    _inner: AccountStore<MemKv>,
-    received: HashSet<Hash>,
-    lookups: Arc<AtomicUsize>,
-}
-
-impl ReceivedLookup for UnreceivedAccount {
-    fn is_received(&self, h: Hash) -> Result<bool, ChainError> {
-        self.lookups.fetch_add(1, Ordering::AcqRel);
-        Ok(self.received.contains(&h))
     }
 }
 
@@ -988,12 +1455,10 @@ impl UnreceivedFixture {
             pending,
             received,
             recipient,
-            account_lookups: Arc::new(AtomicUsize::new(0)),
             next_advances: Arc::new(AtomicUsize::new(0)),
             block_reads: Arc::new(AtomicUsize::new(0)),
             momentum_pins: Arc::new(AtomicUsize::new(0)),
-            account_pins: Arc::new(AtomicUsize::new(0)),
-            tombstones: Arc::new(Mutex::new(HashSet::new())),
+            pool_reads: Arc::new(AtomicUsize::new(0)),
             blocks: Arc::new(blocks),
         }
     }
@@ -1010,12 +1475,14 @@ impl UnreceivedFixture {
             page_index,
             page_size,
             || {
-                self.account_pins.fetch_add(1, Ordering::AcqRel);
-                UnreceivedAccount {
-                    _inner: AccountStore::new(self.recipient, MemKv::default()),
-                    received: self.received.clone(),
-                    lookups: Arc::clone(&self.account_lookups),
-                }
+                self.pool_reads.fetch_add(1, Ordering::AcqRel);
+                self.received
+                    .iter()
+                    .map(|&from_block_hash| NomAccountBlock {
+                        from_block_hash,
+                        ..Default::default()
+                    })
+                    .collect()
             },
             || {
                 self.momentum_pins.fetch_add(1, Ordering::AcqRel);
@@ -1023,7 +1490,6 @@ impl UnreceivedFixture {
                     inner: chain.get_frontier_momentum_store().expect("frontier store"),
                     recipient: self.recipient,
                     pending: self.pending.clone(),
-                    tombstones: Arc::clone(&self.tombstones),
                     next_advances: Arc::clone(&self.next_advances),
                     blocks: Arc::clone(&self.blocks),
                     block_reads: Arc::clone(&self.block_reads),
@@ -1033,15 +1499,14 @@ impl UnreceivedFixture {
     }
 
     fn reset_counters(&self) {
-        self.account_lookups.store(0, Ordering::Release);
         self.next_advances.store(0, Ordering::Release);
         self.block_reads.store(0, Ordering::Release);
         self.momentum_pins.store(0, Ordering::Release);
-        self.account_pins.store(0, Ordering::Release);
+        self.pool_reads.store(0, Ordering::Release);
     }
 
-    fn unreceived(&self, slice: &[Hash]) -> Vec<Hash> {
-        slice
+    fn unreceived(&self) -> Vec<Hash> {
+        self.pending
             .iter()
             .copied()
             .filter(|h| !self.received.contains(h))
@@ -1058,7 +1523,12 @@ impl UnreceivedFixture {
         for page_index in 0u32.. {
             let res = self.get(page_index, page_size);
             all.extend(res.list.iter().map(|b| b.block.hash));
-            if !res.more && ((page_index as u64 + 1) * page_size as u64) >= res.count as u64 {
+            assert_eq!(
+                res.more,
+                (page_index as usize + 1) * (page_size as usize) < res.count
+            );
+            assert!(self.block_reads.load(Ordering::Acquire) <= page_size as usize);
+            if !res.more {
                 return (all, res);
             }
             assert_eq!(res.list.len(), page_size as usize);
@@ -1068,76 +1538,58 @@ impl UnreceivedFixture {
     }
 }
 
+fn hashes(list: &AccountBlockList) -> Vec<Hash> {
+    list.list.iter().map(|b| b.block.hash).collect()
+}
+
 #[test]
 fn test_get_unreceived_blocks_by_address_pages_past_first_500() {
     let f = UnreceivedFixture::new(1200, |pos| pos % 5 == 2);
-    let want = f.unreceived(&f.pending);
+    let want = f.unreceived();
     assert_eq!(want.len(), 960);
 
     for page_size in [50u32, 37, 1] {
         let (got, last) = f.walk(page_size);
         assert_eq!(got, want);
         assert_eq!(last.count, want.len());
-        assert!(!last.more);
     }
 
     let first = f.get(0, 50);
-    let want_first_count = f
-        .unreceived(&f.pending[..UNRECEIVED_QUERY_SIZE as usize])
-        .len();
-    assert_eq!(first.count, want_first_count);
+    assert_eq!(first.count, 960);
     assert!(first.more);
-    assert_eq!(
-        first.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[..50]
-    );
-    assert_eq!(
-        f.account_lookups.load(Ordering::Acquire),
-        UNRECEIVED_QUERY_SIZE as usize
-    );
+    assert_eq!(hashes(&first), want[..50]);
 
     let deep = f.get(15, 50);
-    assert_eq!(
-        deep.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[750..800]
-    );
+    assert_eq!(hashes(&deep), want[750..800]);
     assert!(deep.more);
-    assert_eq!(deep.count, 800);
-    assert_eq!(f.account_lookups.load(Ordering::Acquire), 1000);
+    assert_eq!(deep.count, 960);
+    assert_eq!(f.block_reads.load(Ordering::Acquire), 50);
     f.mock.stop_panic();
 }
 
 #[test]
 fn test_get_unreceived_blocks_by_address_widens_past_received_entries() {
     let f = UnreceivedFixture::new(2000, |pos| (450..600).contains(&pos));
-    let want = f.unreceived(&f.pending);
+    let want = f.unreceived();
 
     let page = f.get(9, 50);
-    assert_eq!(
-        page.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[450..500]
-    );
+    assert_eq!(hashes(&page), want[450..500]);
     assert!(page.more);
-    assert_eq!(page.count, 500);
-    assert_eq!(f.account_lookups.load(Ordering::Acquire), 650);
+    assert_eq!(page.count, 1850);
 
     let (got, last) = f.walk(50);
     assert_eq!(got, want);
     assert_eq!(last.count, want.len());
-    assert!(!last.more);
     f.mock.stop_panic();
 }
 
 #[test]
 fn test_get_unreceived_blocks_by_address_small_mailbox_unchanged() {
     let f = UnreceivedFixture::new(30, |pos| pos % 6 == 0);
-    let want = f.unreceived(&f.pending);
+    let want = f.unreceived();
 
     let page = f.get(2, 10);
-    assert_eq!(
-        page.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[20..25]
-    );
+    assert_eq!(hashes(&page), want[20..25]);
     assert_eq!(page.count, 25);
     assert!(!page.more);
 
@@ -1146,116 +1598,317 @@ fn test_get_unreceived_blocks_by_address_small_mailbox_unchanged() {
     assert_eq!(past.count, 25);
     assert!(!past.more);
 
-    let twelfth = f.get(12, 2);
-    assert_eq!(
-        twelfth
-            .list
-            .iter()
-            .map(|b| b.block.hash)
-            .collect::<Vec<_>>(),
-        want[24..25]
-    );
+    assert_eq!(hashes(&f.get(12, 2)), want[24..25]);
+
+    // No page, only the count, whatever the index.
+    for page_index in [0, u32::MAX] {
+        let none = f.get(page_index, 0);
+        assert!(none.list.is_empty());
+        assert_eq!(none.count, 25);
+        assert!(!none.more);
+    }
 
     let err = f.query(0, UNRECEIVED_MAX_PAGE_SIZE + 1).unwrap_err();
-    assert_eq!(err.message(), err_page_size_param_too_big().message());
-    f.mock.stop_panic();
-
-    let full = UnreceivedFixture::new(UNRECEIVED_QUERY_SIZE as usize, |_| false);
-    let res = full.get(0, 50);
-    assert_eq!(res.count, UNRECEIVED_QUERY_SIZE as usize);
-    assert!(res.more);
-    let after = full.get(10, 50);
-    assert!(after.list.is_empty());
-    assert_eq!(after.count, UNRECEIVED_QUERY_SIZE as usize);
-    assert!(!after.more);
-    full.mock.stop_panic();
-}
-
-#[test]
-fn test_get_unreceived_blocks_by_address_stops_before_trailing_tombstones() {
-    let f = UnreceivedFixture::new(2000, |_| false);
-    for &h in &f.pending[UNRECEIVED_QUERY_SIZE as usize..] {
-        f.tombstones.lock().insert(h);
-    }
-    let res = f.get(0, 50);
-    assert_eq!(
-        res.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        f.pending[..50]
-    );
-    assert_eq!(res.count, UNRECEIVED_QUERY_SIZE as usize);
-    assert!(res.more);
-    assert_eq!(
-        f.next_advances.load(Ordering::Acquire),
-        UNRECEIVED_QUERY_SIZE as usize
-    );
+    assert_eq!(err.message(), "pageSize 51 exceeds max 50");
     f.mock.stop_panic();
 }
 
 #[test]
-fn test_get_unreceived_blocks_by_address_scan_bound() {
-    let f = UnreceivedFixture::new(UNRECEIVED_MAX_SCAN as usize + 200, |pos| pos % 100 == 0);
-    let want = f.unreceived(&f.pending[..UNRECEIVED_MAX_SCAN as usize]);
-    assert_eq!(want.len(), 9900);
+fn test_get_unreceived_blocks_by_address_counts_a_send_it_cannot_read() {
+    let mut f = UnreceivedFixture::new(30, |_| false);
+    let mut blocks = (*f.blocks).clone();
+    blocks.remove(&f.pending[3]);
+    f.blocks = Arc::new(blocks);
 
-    let last = f.get(197, 50);
-    assert_eq!(
-        last.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[9850..9900]
-    );
-    assert_eq!(last.count, 9900);
-    assert!(last.more);
-    assert_eq!(
-        f.account_lookups.load(Ordering::Acquire),
-        UNRECEIVED_MAX_SCAN as usize
-    );
+    let page = f.get(0, 10);
+    let mut want = f.pending[..10].to_vec();
+    want.remove(3);
+    assert_eq!(hashes(&page), want);
+    assert_eq!(page.count, 30);
+    assert!(page.more);
+    f.mock.stop_panic();
+}
 
-    f.reset_counters();
-    let err = f.query(198, 50).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
-    assert!(f.account_lookups.load(Ordering::Acquire) <= UNRECEIVED_MAX_SCAN as usize);
+#[test]
+fn test_get_unreceived_blocks_by_address_stops_when_the_call_ends() {
+    let mut f = UnreceivedFixture::new(2000, |_| false);
+    let ctx = RpcContext::default();
+    ctx.cancel.cancel();
+    f.api = LedgerApi::new(f.mock.clone()).with_context(ctx);
+    let err = f.query(0, 50).unwrap_err();
+    assert_eq!(err.message(), "context canceled");
+    assert_eq!(f.next_advances.load(Ordering::Acquire), 1);
     assert_eq!(f.block_reads.load(Ordering::Acquire), 0);
 
-    // Page whose offset alone is past the bound is rejected before touching any store.
-    f.reset_counters();
-    let err = f.query((UNRECEIVED_MAX_SCAN / 50) as u32, 50).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
-    assert_eq!(f.momentum_pins.load(Ordering::Acquire), 0);
-    assert_eq!(f.account_pins.load(Ordering::Acquire), 0);
-
-    let err = f.query(u32::MAX, UNRECEIVED_MAX_PAGE_SIZE).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
+    // While somebody can read the answer, the blocks are counted as in go-zenon-v1.
+    let ctx = RpcContext::default().with_reader(CancellationToken::new());
+    ctx.cancel.cancel();
+    f.api = LedgerApi::new(f.mock.clone()).with_context(ctx);
+    assert_eq!(f.query(0, 0).unwrap().count, 2000);
+    let err = f.query(0, 50).unwrap_err();
+    assert_eq!(err.message(), "context canceled");
+    assert_eq!(f.block_reads.load(Ordering::Acquire), 0);
     f.mock.stop_panic();
 }
 
 #[test]
-fn test_get_unreceived_blocks_by_address_exactly_at_scan_bound() {
-    let f = UnreceivedFixture::new(UNRECEIVED_MAX_SCAN as usize, |_| false);
-    let last = f.get((UNRECEIVED_MAX_SCAN / 50 - 1) as u32, 50);
-    assert_eq!(
-        last.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        f.pending[UNRECEIVED_MAX_SCAN as usize - 50..]
-    );
-    assert_eq!(last.count, UNRECEIVED_MAX_SCAN as usize);
-    assert!(last.more);
+fn test_get_unreceived_blocks_by_address_offset_bound() {
+    let f = UnreceivedFixture::new(UNRECEIVED_MAX_OFFSET as usize + 200, |pos| pos % 100 == 0);
+    let want = f.unreceived();
+    assert_eq!(want.len(), 10_098);
 
-    let err = f.query((UNRECEIVED_MAX_SCAN / 50) as u32, 50).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
+    let last = f.get((UNRECEIVED_MAX_OFFSET / 50 - 1) as u32, 50);
+    assert_eq!(hashes(&last), want[9950..10_000]);
+    assert_eq!(last.count, 10_098);
+    assert!(last.more);
+    assert_eq!(f.block_reads.load(Ordering::Acquire), 50);
+
+    // A page that starts at the bound is refused before anything is read.
+    for (page_index, page_size) in [
+        ((UNRECEIVED_MAX_OFFSET / 50) as u32, 50),
+        (UNRECEIVED_MAX_OFFSET as u32, 1),
+        (u32::MAX, UNRECEIVED_MAX_PAGE_SIZE),
+    ] {
+        f.reset_counters();
+        let err = f.query(page_index, page_size).unwrap_err();
+        assert_eq!(err.message(), "pageIndex * pageSize must be < 10000");
+        assert_eq!(f.momentum_pins.load(Ordering::Acquire), 0);
+        assert_eq!(f.pool_reads.load(Ordering::Acquire), 0);
+    }
     f.mock.stop_panic();
+}
+
+/// An account's store that counts what is read from it, and ends the call with the range read
+/// `ends_with` or the block `ends_with_block`.
+struct CountedAccount {
+    kv: MemKv,
+    ctx: RpcContext,
+    ends_with: usize,
+    ends_with_block: Option<u64>,
+    ranges: AtomicUsize,
+    entries: AtomicUsize,
+    blocks: AtomicUsize,
+}
+
+impl KvRead for CountedAccount {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        if key.len() == 9 {
+            self.blocks.fetch_add(1, Ordering::AcqRel);
+        }
+        let last = self.ends_with_block.map(entry_by_height_key);
+        if last.is_some_and(|last| last == *key) {
+            self.ctx.cancel.cancel();
+        }
+        self.kv.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        panic!("reads a prefix without a bound");
+    }
+
+    fn read_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<KvEntries, KvError> {
+        if self.ranges.fetch_add(1, Ordering::AcqRel) + 1 == self.ends_with {
+            self.ctx.cancel.cancel();
+        }
+        let entries = self.kv.read_range(start, end, limit)?;
+        self.entries.fetch_add(entries.len(), Ordering::AcqRel);
+        Ok(entries)
+    }
+}
+
+impl CountedAccount {
+    /// USER1 with blocks at `heights`, the last of which is its newest one.
+    fn with_blocks(ctx: &RpcContext, heights: impl IntoIterator<Item = u64>) -> AccountStore<Self> {
+        let mut store = AccountStore::new(g::USER1.address, MemKv::new());
+        for height in heights {
+            let mut block = NomAccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                address: g::USER1.address,
+                height,
+                ..Default::default()
+            };
+            block.hash = block.compute_hash();
+            let data = block.serialize().unwrap();
+            store.set_frontier(block.identifier(), &data).unwrap();
+        }
+        let counted = Self {
+            kv: store.into_inner(),
+            ctx: ctx.clone(),
+            ends_with: usize::MAX,
+            ends_with_block: None,
+            ranges: AtomicUsize::new(0),
+            entries: AtomicUsize::new(0),
+            blocks: AtomicUsize::new(0),
+        };
+        AccountStore::new(g::USER1.address, counted)
+    }
+
+    /// The range reads, the entries that they returned, and the blocks read one by one.
+    fn reads(&self) -> [usize; 3] {
+        [&self.ranges, &self.entries, &self.blocks].map(|n| n.swap(0, Ordering::AcqRel))
+    }
+}
+
+fn heights_of(blocks: &[NomAccountBlock]) -> Vec<u64> {
+    blocks.iter().map(|block| block.height).collect()
+}
+
+/// `AccountStore.MoreByHeight` ends with the last block that is asked for. A node would spend
+/// seconds on each page of an account if it looked for more.
+#[test]
+fn test_account_blocks_take_no_more_reads_than_there_are_blocks() {
+    let ctx = RpcContext::default();
+    // 300 blocks, 5 of them pending.
+    let confirmed = CountedAccount::with_blocks(&ctx, 1..=295);
+    let pending = CountedAccount::with_blocks(&ctx, 1..=300);
+    let read = |first, count| {
+        let blocks = read_account_blocks(&ctx, &confirmed, &pending, first, count).unwrap();
+        let reads = (confirmed.kv().reads(), pending.kv().reads());
+        (heights_of(&blocks), reads)
+    };
+
+    // The newest page of 10, and one further back.
+    let found = read(291, 10);
+    assert_eq!(found, ((291..=300).collect(), ([1, 5, 0], [0, 0, 5])));
+    let found = read(281, 10);
+    assert_eq!(found, ((281..=290).collect(), ([1, 10, 0], [0, 0, 0])));
+    // A long one is read in parts.
+    let found = read(1, 200);
+    assert_eq!(found, ((1..=200).collect(), ([4, 200, 0], [0, 0, 0])));
+    // More than what is left.
+    let found = read(290, 1024);
+    assert_eq!(found, ((290..=300).collect(), ([1, 6, 0], [0, 0, 5])));
+    let found = read(300, u64::MAX);
+    assert_eq!(found, (vec![300], ([0, 0, 0], [0, 0, 1])));
+    let found = read(301, 1024);
+    assert_eq!(found, (vec![], ([0, 0, 0], [0, 0, 0])));
+    let found = read(u64::MAX, u64::MAX);
+    assert_eq!(found, (vec![], ([0, 0, 0], [0, 0, 0])));
+    // No blocks at all, also where there are some.
+    for first in [1, 295, 296, 300, 301, u64::MAX] {
+        assert_eq!(read(first, 0), (vec![], ([0, 0, 0], [0, 0, 0])));
+    }
+}
+
+/// The chain of a contract can have gaps of any size, and a newest block of any height.
+#[test]
+fn test_account_blocks_pass_over_a_gap_without_reading_it() {
+    let ctx = RpcContext::default();
+    let far = 1 << 40;
+    let heights = [1, 2, far, far + 1, u64::MAX, far + 2];
+    let confirmed = CountedAccount::with_blocks(&ctx, heights);
+    let pending = CountedAccount::with_blocks(&ctx, heights.into_iter().chain([far + 3]));
+    let read = |first, count| {
+        let blocks = read_account_blocks(&ctx, &confirmed, &pending, first, count).unwrap();
+        let reads = (confirmed.kv().reads(), pending.kv().reads());
+        (heights_of(&blocks), reads)
+    };
+    let found = read(1, 3);
+    assert_eq!(found, (vec![1, 2, far], ([1, 3, 0], [0, 0, 0])));
+    let found = read(3, 10);
+    let rest = vec![far, far + 1, far + 2, u64::MAX];
+    assert_eq!(found, (rest, ([1, 4, 0], [0, 0, 0])));
+    let found = read(far + 2, 2);
+    assert_eq!(found, (vec![far + 2, far + 3], ([1, 1, 0], [0, 0, 1])));
+
+    // There are fewer blocks than heights, and nothing is looked for behind the last one.
+    let confirmed = CountedAccount::with_blocks(&ctx, [1, 5, far]);
+    let blocks = read_account_blocks(&ctx, &confirmed, &confirmed, 1, 1024).unwrap();
+    assert_eq!(heights_of(&blocks), [1, 5, far]);
+    assert_eq!(confirmed.kv().reads(), [1, 3, 0]);
+}
+
+/// The bounds of a page are heights that it has, so none is above the greatest one. The answers for
+/// confirmed blocks are those of go-zenon-v1 on an account with these.
+#[test]
+fn test_account_blocks_go_up_to_the_greatest_height_there_is() {
+    const MAX: u64 = u64::MAX;
+    let ctx = RpcContext::default();
+    let read = |confirmed: &[u64], pending: &[u64], first, count| {
+        let all = confirmed.iter().chain(pending).copied();
+        let pending = CountedAccount::with_blocks(&ctx, all);
+        let confirmed = CountedAccount::with_blocks(&ctx, confirmed.iter().copied());
+        let blocks = read_account_blocks(&ctx, &confirmed, &pending, first, count).unwrap();
+        heights_of(&blocks)
+    };
+    let page = |confirmed: &[u64], pending: &[u64], index, size| {
+        let page = newest_page(MAX, index, size);
+        let first = *page.start();
+        read(confirmed, pending, first, page.count() as u64)
+    };
+
+    let far = [1, 2, MAX];
+    for count in [1, 1024, MAX] {
+        assert_eq!(read(&far, &[], MAX, count), [MAX]);
+        assert_eq!(read(&far, &[], MAX - 1, count), [MAX]);
+    }
+    assert!(read(&far, &[], MAX, 0).is_empty());
+    assert_eq!(read(&far, &[], 1, 1024), far);
+    for (index, size) in [(0, 10), (0, 1), (1, 1), (1, 10)] {
+        assert_eq!(page(&far, &[], index, size), [MAX]);
+    }
+    assert!(page(&far, &[], 0, 0).is_empty());
+
+    let near: Vec<u64> = (MAX - 11..=MAX).collect();
+    // The last page also has a later block for each height that has none.
+    assert_eq!(page(&near, &[], 1, 10), near[..10]);
+    // Some of them pending, or all, or none.
+    for confirmed in [0, 1, 11, 12] {
+        let (confirmed, pending) = near.split_at(confirmed);
+        assert_eq!(read(confirmed, pending, MAX, 1024), [MAX]);
+        assert_eq!(read(confirmed, pending, MAX - 1, 1), [MAX - 1]);
+        assert_eq!(read(confirmed, pending, MAX - 1, 2), [MAX - 1, MAX]);
+        assert_eq!(read(confirmed, pending, MAX - 1, 1024), [MAX - 1, MAX]);
+        assert!(read(confirmed, pending, MAX, 0).is_empty());
+        assert_eq!(page(confirmed, pending, 0, 10), near[2..]);
+        assert_eq!(page(confirmed, pending, 1, 1), [MAX - 1]);
+    }
+}
+
+/// Nobody waits for the blocks of a call that has ended, so no more of them are read.
+#[test]
+fn test_account_blocks_are_no_longer_read_when_the_call_ends() {
+    let read = |ends_with: usize, ends_with_block: Option<u64>| {
+        let ctx = RpcContext::default();
+        if ends_with == 0 {
+            ctx.cancel.cancel();
+        }
+        let mut confirmed = CountedAccount::with_blocks(&ctx, 1..=600);
+        confirmed.kv_mut().ends_with = ends_with;
+        let mut pending = CountedAccount::with_blocks(&ctx, 1..=700);
+        pending.kv_mut().ends_with_block = ends_with_block;
+        let found = read_account_blocks(&ctx, &confirmed, &pending, 1, 1024);
+        let reads = (confirmed.kv().reads(), pending.kv().reads());
+        (found.map_err(|err| err.message().to_owned()), reads)
+    };
+    let ended = || Err("context canceled".to_owned());
+    assert_eq!(read(0, None), (ended(), ([0, 0, 0], [0, 0, 0])));
+    assert_eq!(read(1, None), (ended(), ([1, 64, 0], [0, 0, 0])));
+    assert_eq!(read(3, None), (ended(), ([3, 192, 0], [0, 0, 0])));
+    let all_confirmed = [10, 600, 0];
+    assert_eq!(read(10, None), (ended(), (all_confirmed, [0, 0, 0])));
+    assert_eq!(read(11, Some(601)), (ended(), (all_confirmed, [0, 0, 1])));
+    assert_eq!(read(11, Some(650)), (ended(), (all_confirmed, [0, 0, 50])));
+    let (found, reads) = read(11, None);
+    assert_eq!(heights_of(&found.unwrap()), (1..=700).collect::<Vec<_>>());
+    assert_eq!(reads, (all_confirmed, [0, 0, 100]));
 }
 
 #[test]
 fn test_check_token_id_valid_unknown_returns_data_non_existent() {
     let mock = MockZenonImpl::new();
     let chain = mock.chain();
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let check = |zts| crate::rpc::api::check_token_id_valid(&chain, &store, zts);
 
     // Known token (ZNN) and zero token succeed.
-    assert!(crate::rpc::api::check_token_id_valid(&chain, Some(ZNN_TOKEN_STANDARD)).is_ok());
-    assert!(crate::rpc::api::check_token_id_valid(&chain, Some(ZenonTokenStandard::ZERO)).is_ok());
-    assert!(crate::rpc::api::check_token_id_valid(&chain, None).is_ok());
+    assert!(check(Some(ZNN_TOKEN_STANDARD)).is_ok());
+    assert!(check(Some(ZenonTokenStandard::ZERO)).is_ok());
+    assert!(check(None).is_ok());
 
     // Unknown token standard propagates `data non existent` matching Go `rpc/api/utils.go:72-74`.
     let unknown = ZenonTokenStandard::from_bytes(&[0xab; 10]).unwrap();
-    let err = crate::rpc::api::check_token_id_valid(&chain, Some(unknown)).unwrap_err();
+    let err = check(Some(unknown)).unwrap_err();
     assert!(
         err.message().contains("data non existent"),
         "expected 'data non existent', got {:?}",

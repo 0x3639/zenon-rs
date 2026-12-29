@@ -1,7 +1,7 @@
 //! Deterministic pillar producer selection (`consensus/election_algorithm.go`).
 //!
 //! Uses [`crate::go_rand::GoRand`] (exact Go `math/rand` v1 Lagged Fibonacci PRNG) so every
-//! producer schedule matches `go-zenon/dev` verbatim across all pillar counts and heights.
+//! producer schedule matches go-zenon-v1 verbatim across all pillar counts and heights.
 
 use zenon_common::types::{sort_pd_by_weight, HashHeight, PillarDelegation};
 

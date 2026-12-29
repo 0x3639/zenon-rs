@@ -16,11 +16,13 @@ use zenon_common::types::{Address, Hash, STAKE_CONTRACT};
 use crate::rpc::api::embedded::shared::{
     get_frontier_reward_by_page, get_uncollected_reward, RewardHistoryList,
 };
-use crate::rpc::api::errors::err_page_size_param_too_big;
+use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{
     get_frontier_context, get_range, ChainFrontier, ToWire, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +128,8 @@ impl<'de> Deserialize<'de> for StakeList {
 pub struct StakeApi {
     chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl StakeApi {
@@ -133,7 +137,13 @@ impl StakeApi {
         Self {
             chain: z.chain(),
             params: z.params(),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     pub fn get_uncollected_reward(&self, address: Address) -> Result<RewardDeposit, RpcCallError> {
@@ -150,10 +160,9 @@ impl StakeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<RewardHistoryList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         get_frontier_reward_by_page(
+            &self.call,
             &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
             STAKE_CONTRACT,
             address,
@@ -168,9 +177,7 @@ impl StakeApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<StakeList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
+        check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, STAKE_CONTRACT)?;
         let (mut list, total, total_weighted) = get_stake_list_by_address(&*ctx.storage(), address)
@@ -203,32 +210,29 @@ impl StakeApi {
 impl RpcService for StakeApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getUncollectedReward", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getUncollectedReward", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
+            api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getFrontierRewardByPage", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getFrontierRewardByPage", move |ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(api.get_frontier_reward_by_page(
-                addr, page_index, page_size,
-            )?)?)
+            let api = api.clone().with_context(ctx);
+            api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getEntriesByAddress", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getEntriesByAddress", move |_ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_entries_by_address(addr, page_index, page_size)?,
-            )?)
+            api.get_entries_by_address(addr, page_index, page_size)
         });
     }
 }

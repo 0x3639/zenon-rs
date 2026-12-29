@@ -7,37 +7,40 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use zenon_chain::{Chain, Genesis};
+use zenon_chain::{Chain, Genesis, MomentumEventListener};
 use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::MockClock;
-use zenon_common::types::{AccountHeader, Hash, ZNN_TOKEN_STANDARD};
+use zenon_common::types::{AccountHeader, Hash, HashHeight, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock::{embedded_genesis, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
     AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction,
     BLOCK_TYPE_USER_SEND,
 };
-use zenon_store::{MomentumCommitInput, Patch, StoreConfig, VersionedStore};
+use zenon_store::{
+    is_write_once_key, CacheLookup, MomentumCommitInput, Patch, StoreConfig, VersionedStore,
+};
 use zenon_vm::verifier::VerifierError;
 use zenon_vm::VmError;
 
+use crate::attribution::decided_by_hash;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::pipeline::{
-    classify_stage4b_mismatch, collect_prefetch_keys, prefetch_into_hot_cache,
-    preverify_momentum_cached, BodyAssemblyRing, ChangesHashKind, ChangesHashTask,
-    ChangesHashVerdict, DeferSyncSchedule, FetchedMomentum, PeerScoreTable, PipelineConfig,
-    PipelineControl, PrefetchPool, PreverifyPool, Stage4ItemOutcome, Stage4bBatchTracker,
-    VerifyingKeyCache, WindowedFetcherCoordinator, BODY_RING_SLOTS, HEADER_WINDOW_COUNT,
-    HEADER_WINDOW_SIZE,
+    classify_stage4b_mismatch, collect_prefetch_keys, prefetch, preverify_momentum_cached,
+    BodyAssemblyRing, ChangesHashKind, ChangesHashTask, ChangesHashVerdict, DeferSyncSchedule,
+    FetchedMomentum, PeerScoreTable, PipelineConfig, PipelineControl, PrefetchPool, PreverifyPool,
+    Stage4ItemOutcome, Stage4bBatchTracker, VerifyingKeyCache, WindowedFetcherCoordinator,
+    BODY_RING_SLOTS, HEADER_WINDOW_COUNT, HEADER_WINDOW_SIZE,
 };
 use crate::request_budget::{
-    RequestBudget, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
-    REQUEST_REPLY_BYTE_BURST, REQUEST_REPLY_BYTE_RATE,
+    MAX_PACE_WAIT, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE,
+    REQUEST_MISS_COST, REQUEST_REPLY_BYTE_BURST, REQUEST_REPLY_BYTE_MAX_DEBT,
+    REQUEST_REPLY_BYTE_RATE,
 };
 use crate::sidechain_rejection::{
-    candidate_key, is_uncommitted_body_error, rememberable, RejectedCandidates,
+    account_block_failure, is_uncommitted_body_error, validation_failure, RejectedCandidates,
 };
 
 struct TempDirGuard(PathBuf);
@@ -93,6 +96,15 @@ fn make_signed_user_block(height: u64) -> AccountBlock {
     ab.signature = USER1.sign(ab.hash.bytes()).to_vec();
     ab.public_key = USER1.public.to_vec();
     ab
+}
+
+/// A signed momentum that lists `blocks`, with the blocks.
+fn make_signed_detailed(height: u64, blocks: Vec<AccountBlock>) -> DetailedMomentum {
+    let mut m = make_signed_momentum(height, Hash::ZERO);
+    m.content = MomentumContent(blocks.iter().map(AccountBlock::header).collect());
+    m.hash = m.compute_hash();
+    m.signature = USER1.sign(m.hash.bytes()).to_vec();
+    DetailedMomentum::new(m, blocks)
 }
 
 fn test_chain_with_momentums(target_height: u64) -> (TempDirGuard, Arc<Chain>) {
@@ -277,8 +289,8 @@ fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
     let mut cache = VerifyingKeyCache::new(64);
 
     // Valid momentum signature: first call is a cache miss, account block hits cache.
-    let m1 = make_signed_momentum(2, Hash::ZERO);
-    let dm1 = DetailedMomentum::new(m1.clone(), vec![make_signed_user_block(1)]);
+    let dm1 = make_signed_detailed(2, vec![make_signed_user_block(1)]);
+    let m1 = dm1.momentum.clone();
     let pv1 = preverify_momentum_cached(dm1, &mut cache);
     assert!(pv1.mom_hash_checked && pv1.mom_hash_valid);
     assert!(pv1.mom_sig_checked && pv1.mom_sig_valid);
@@ -318,9 +330,8 @@ fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
     // Parallel PreverifyPool produces bit-identical flags to serial preverify_momentum_cached.
     let batch: Vec<(String, DetailedMomentum)> = (2..18u64)
         .map(|h| {
-            let m = make_signed_momentum(h, Hash::ZERO);
-            let ab = make_signed_user_block(h);
-            ("peer-0".to_string(), DetailedMomentum::new(m, vec![ab]))
+            let dm = make_signed_detailed(h, vec![make_signed_user_block(h)]);
+            ("peer-0".to_string(), dm)
         })
         .collect();
     let mut pool = PreverifyPool::spawn(4, 256, 64);
@@ -334,6 +345,70 @@ fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
         assert_eq!(out.preverified.block_flags, s.block_flags);
     }
     pool.shutdown();
+}
+
+/// go-zenon-v1 `PreverifyDetailedMomentum`: a momentum that is refused whatever its blocks are
+/// costs one signature check. Its blocks count as not checked, so that the import still finds
+/// the same fault.
+#[test]
+fn stage2_blocks_of_a_momentum_that_is_refused_anyway_are_not_checked() {
+    let genuine = make_signed_detailed(2, (1..=3).map(make_signed_user_block).collect());
+    let altered = |alter: fn(&mut DetailedMomentum)| {
+        let mut detailed = genuine.clone();
+        alter(&mut detailed);
+        detailed
+    };
+    let cases = [
+        ("genuine", genuine.clone(), true),
+        (
+            "hash",
+            altered(|d| d.momentum.hash = Hash::new(b"another")),
+            false,
+        ),
+        (
+            "signature",
+            altered(|d| d.momentum.signature[0] ^= 0xff),
+            false,
+        ),
+        (
+            "no signature",
+            altered(|d| d.momentum.signature.clear()),
+            false,
+        ),
+        (
+            "no public key",
+            altered(|d| d.momentum.public_key.clear()),
+            false,
+        ),
+        (
+            "missing block",
+            altered(|d| {
+                d.account_blocks.pop();
+            }),
+            false,
+        ),
+        ("order", altered(|d| d.account_blocks.swap(0, 1)), false),
+    ];
+    for (name, detailed, checked) in cases {
+        let blocks = detailed.account_blocks.len();
+        let signed =
+            !detailed.momentum.signature.is_empty() && !detailed.momentum.public_key.is_empty();
+        let mut cache = VerifyingKeyCache::new(8);
+        let pv = preverify_momentum_cached(detailed, &mut cache);
+
+        let of_blocks = if checked { blocks as u64 } else { 0 };
+        assert_eq!(
+            cache.hits() + cache.misses(),
+            u64::from(signed) + of_blocks,
+            "{name}: signatures checked"
+        );
+        assert_eq!(pv.block_flags.len(), blocks, "{name}");
+        let want = checked.then_some(true);
+        for flags in &pv.block_flags {
+            assert_eq!(flags.hash_result(), want, "{name}");
+            assert_eq!(flags.ed25519_sig_result(), want, "{name}");
+        }
+    }
 }
 
 /// Carry-over: `preverify_batch` chunks submissions below the bounded channel capacity, so a
@@ -386,9 +461,8 @@ fn stage2_worker_panic_is_contained_and_batch_completes_in_order() {
     );
     let batch: Vec<(String, DetailedMomentum)> = (2..40u64)
         .map(|h| {
-            let m = make_signed_momentum(h, Hash::ZERO);
-            let ab = make_signed_user_block(h);
-            ("peer-0".to_string(), DetailedMomentum::new(m, vec![ab]))
+            let dm = make_signed_detailed(h, vec![make_signed_user_block(h)]);
+            ("peer-0".to_string(), dm)
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -429,7 +503,8 @@ fn stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence() {
     let dir = TempDirGuard::new("stage3");
     let mut store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).expect("open_mem");
     let m1 = make_signed_momentum(1, Hash::ZERO);
-    let ab = make_signed_user_block(1);
+    let mut ab = make_signed_user_block(1);
+    ab.from_block_hash = m1.hash;
     let dm = DetailedMomentum::new(m1.clone(), vec![ab]);
 
     let keys = collect_prefetch_keys(&dm);
@@ -454,8 +529,21 @@ fn stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence() {
     let hc = store.hot_cache();
     let snap1 = fv.load();
     let stale_tx_id = snap1.commit_tx_id();
-    let filled = prefetch_into_hot_cache(&snap1, &hc, &keys);
-    assert!(filled >= 1, "expected fresh snapshot prefetch fill");
+    // The mutable keys are in the cache after it, there or not, and the write-once keys are not.
+    let entries = hc.len();
+    prefetch(&snap1, &keys);
+    let stats = hc.stats();
+    let mutable = keys.iter().filter(|key| !is_write_once_key(key)).count();
+    assert!(mutable >= 3 && mutable < keys.len());
+    assert_eq!(hc.len(), entries + mutable - 1);
+    assert_eq!(
+        hc.get_for_tx(stale_tx_id, &keys[0]),
+        CacheLookup::Hit(Some(Arc::from(b"v1".as_slice())))
+    );
+    assert_eq!(hc.get_for_tx(stale_tx_id, &keys[1]), CacheLookup::Hit(None));
+    // What is there already is not put in again.
+    prefetch(&snap1, &keys);
+    assert_eq!(hc.stats().prefetch_accepted, stats.prefetch_accepted);
 
     // Advance store commit_tx_id to 2 and verify C1: stale `snap1` tx_id is REJECTED by
     // `HotStateCache::try_prefetch_fill`!
@@ -480,7 +568,7 @@ fn stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence() {
     );
 
     // PrefetchPool executes cleanly across a batch and shuts down deterministically.
-    let pool = PrefetchPool::spawn(2, fv, hc, 32);
+    let pool = PrefetchPool::spawn(2, fv, 32);
     pool.hint_momentum(&dm);
     pool.shutdown();
     let _ = store.stop();
@@ -665,8 +753,198 @@ fn stage4b_strict_ordering_rewind_and_c3_split_disposition() {
     tracker.shutdown();
 }
 
+struct StopCacheOnDelete(Arc<Chain>);
+
+impl MomentumEventListener for StopCacheOnDelete {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        self.0.chain_cache().stop();
+    }
+}
+
+/// A batch that can't be taken back leaves refused momentums on the chain, or a cache that does
+/// not match it. No account block may be admitted on top of that.
 #[test]
-fn c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_never_quarantines() {
+fn rewind_that_fails_ends_block_admission() {
+    for cache_fails in [true, false] {
+        let (_dir, chain) = test_chain_with_momentums(4);
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let momentum = |height| store.get_momentum_by_height(height).unwrap().unwrap();
+        let first = momentum(1).identifier();
+        let mut base = first;
+        if cache_fails {
+            chain.register(Arc::new(StopCacheOnDelete(Arc::clone(&chain))));
+        } else {
+            base.hash = Hash::new(b"not on this chain");
+        }
+        let items = [2, 3, 4].map(|height| {
+            let refused = ProtocolError::msg("refused");
+            (
+                "peer-a".to_string(),
+                DetailedMomentum::new(momentum(height), Vec::new()),
+                Stage4ItemOutcome::PreChangesHashErr(refused),
+            )
+        });
+        let rejected =
+            RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
+
+        let mut tracker = Stage4bBatchTracker::new(1);
+        let insert = chain.acquire_insert("stage4b reconcile");
+        let err = tracker
+            .reconcile_and_commit(&chain, &insert, &rejected, base, &items, 3, false)
+            .unwrap_err();
+        insert.unlock();
+        // As go-zenon-v1 joins them (`errors.Join(ErrCanonicalStateUncertain, rbErr, origErr)`).
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
+        let text = err.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            [lines[0], lines[lines.len() - 1]],
+            [
+                "chain: canonical state uncertain after failed rollback",
+                "refused"
+            ],
+            "cache_fails={cache_fails}"
+        );
+        assert_eq!(lines[1] == "cache manager is stopped", cache_fails, "{err}");
+        let halted = chain.check_not_halted().unwrap_err();
+        assert_eq!(halted.to_string(), text, "cache_fails={cache_fails}");
+        let halted = chain.account_pool().admission_halted_error();
+        assert!(
+            halted.is_some_and(|halted| halted.to_string().ends_with(&text)),
+            "cache_fails={cache_fails}: {err}"
+        );
+
+        // From then on nothing is taken back either, where it would have been possible.
+        let before = chain.get_frontier_momentum_store().unwrap().identifier();
+        let insert = chain.acquire_insert("the next batch");
+        let err = tracker
+            .reconcile_and_commit(&chain, &insert, &rejected, first, &items, 3, false)
+            .unwrap_err();
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
+        let after = chain.get_frontier_momentum_store().unwrap().identifier();
+        assert_eq!(after.unwrap(), before.unwrap(), "cache_fails={cache_fails}");
+        tracker.shutdown();
+    }
+}
+
+/// go-zenon-v1 `shouldBlacklistMomentumHash`: only a verdict on the header is remembered. A body
+/// delivery error is not, also if the verifier alone has marked it, and neither is a verdict on
+/// what the hash does not commit to. The chain bridge remembers the same.
+#[test]
+fn reconcile_remembers_what_the_chain_bridge_remembers() {
+    let (_dir, chain) = test_chain_with_momentums(2);
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let base = store.get_momentum_by_height(1).unwrap().unwrap();
+    let next = store.get_momentum_by_height(2).unwrap().unwrap();
+    let mut forged = next.clone();
+    forged.previous_hash = Hash::new(b"unknown");
+    let on_the_body = VerifierError::uncommitted_body(VerifierError::MContentTooBig);
+    let before: fn(ProtocolError) -> _ = Stage4ItemOutcome::PreChangesHashErr;
+    let after: fn(ProtocolError) -> _ = Stage4ItemOutcome::PostChangesHashErr;
+    for (candidate, verdict, found, remembered) in [
+        (&next, on_the_body, before, false),
+        (&next, VerifierError::MContentTooBig, before, true),
+        (&next, VerifierError::MPreviousMissing, before, true),
+        (&forged, VerifierError::MPreviousMissing, before, false),
+        (&next, VerifierError::MTimestampInTheFuture, before, false),
+        (&forged, VerifierError::MHashInvalid, before, false),
+        (&next, VerifierError::MSignatureInvalid, before, false),
+        (&next, VerifierError::MBlockPriceTooSmall, before, false),
+        (&next, VerifierError::MProducerInvalid, after, false),
+    ] {
+        let memory =
+            || RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
+        let detailed = DetailedMomentum::new(candidate.clone(), Vec::new());
+        let key = detailed.momentum.hash;
+        let by_the_bridge = memory();
+        let refused = crate::chain_bridge::reject_if_validation_with(
+            &by_the_bridge,
+            &detailed,
+            validation_failure(ProtocolError::from(verdict.clone())),
+        );
+        assert_eq!(by_the_bridge.has(key), remembered, "{verdict:?}");
+
+        let rejected = memory();
+        let quarantine = refuse_first(
+            &chain,
+            &rejected,
+            base.identifier(),
+            detailed,
+            found(refused),
+        );
+        assert_eq!(rejected.has(key), remembered, "{verdict:?}");
+        assert_eq!(quarantine, Some(remembered), "{verdict:?}");
+    }
+}
+
+/// go-zenon-v1 `rejected.Contains` and `rejectOrigin` (`reorg.go`): a hash that is remembered
+/// already is refused, and its hour does not begin anew. What is no rejection is not remembered
+/// either, even if the verdict in it is one on the header.
+#[test]
+fn reconcile_remembers_only_new_rejections() {
+    let (_dir, chain) = test_chain_with_momentums(2);
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let base = store.get_momentum_by_height(1).unwrap().unwrap();
+    let next = store.get_momentum_by_height(2).unwrap().unwrap();
+    let known = ProtocolError::SideChainKnownInvalid;
+    let known = ProtocolError::side_chain_rejected(next.identifier(), known);
+    let misplaced = ProtocolError::from(VerifierError::MPreviousMissing);
+    let misplaced = ProtocolError::batch_misplaced(misplaced);
+    let untagged = ProtocolError::from(VerifierError::MDataMustBeZero);
+    for (err, remembered, quarantine) in [
+        (known, true, Some(false)),
+        (misplaced, false, None),
+        (untagged, false, None),
+    ] {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(60), 16, clock.now_fn());
+        if remembered {
+            rejected.add(next.hash);
+        }
+        clock.advance(Duration::from_secs(59));
+        let detailed = DetailedMomentum::new(next.clone(), Vec::new());
+        let failed = Stage4ItemOutcome::PreChangesHashErr(err.clone());
+        let got = refuse_first(&chain, &rejected, base.identifier(), detailed, failed);
+        assert_eq!(got, quarantine, "{err}");
+        assert_eq!(rejected.has(next.hash), remembered, "{err}");
+        clock.advance(Duration::from_secs(1));
+        assert!(!rejected.has(next.hash), "{err}");
+    }
+}
+
+/// Lets the tracker refuse `detailed`, the first of its batch. Returns whether the message that
+/// quarantines the peer says that the hash is remembered, or `None` if there is no such message.
+fn refuse_first(
+    chain: &Chain,
+    rejected: &RejectedCandidates,
+    base: HashHeight,
+    detailed: DetailedMomentum,
+    failed: Stage4ItemOutcome,
+) -> Option<bool> {
+    let items = [("peer-a".to_string(), detailed, failed)];
+    let mut tracker = Stage4bBatchTracker::new(1);
+    let insert = chain.acquire_insert("stage4b reconcile");
+    let outcome = tracker
+        .reconcile_and_commit(chain, &insert, rejected, base, &items, 0, false)
+        .unwrap();
+    insert.unlock();
+    tracker.shutdown();
+    assert_eq!(
+        (outcome.committed_prefix, outcome.failed_index),
+        (0, Some(0))
+    );
+    outcome.control.map(|control| match control {
+        PipelineControl::QuarantinePeer {
+            poisons_candidate_hash,
+            ..
+        } => poisons_candidate_hash,
+        other => panic!("{other:?}"),
+    })
+}
+
+#[test]
+fn c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash() {
     let ab = make_signed_user_block(1);
     let mut m = Momentum {
         version: 1,
@@ -690,63 +968,49 @@ fn c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_neve
     assert!(verdict.is_uncommitted_body());
     assert!(!verdict.poisons_candidate_hash());
     assert!(verdict.quarantines_peer());
-    let key = candidate_key(&detailed).unwrap();
+    let key = detailed.momentum.hash;
     assert!(
         !rejected.has(key),
         "C3: UncommittedBody MUST NOT poison rejected_candidates!"
     );
 
     // 2. Empty momentum `MChangesHashInvalid` -> poisoning `SideChainRejected`.
-    let empty_dm = DetailedMomentum::new(
-        Momentum {
-            content: MomentumContent::default(),
-            ..m
-        },
-        Vec::new(),
-    );
+    let mut empty = Momentum {
+        content: MomentumContent::default(),
+        ..m
+    };
+    empty.hash = empty.compute_hash();
+    let empty_dm = DetailedMomentum::new(empty, Vec::new());
     let empty_err = ProtocolError::from(VerifierError::MChangesHashInvalid);
     assert!(!is_uncommitted_body_error(&empty_dm, &empty_err));
     let empty_verdict = crate::chain_bridge::reject_with(&rejected, &empty_dm, empty_err);
     assert!(empty_verdict.is_side_chain_rejected());
     assert!(empty_verdict.poisons_candidate_hash());
     assert!(empty_verdict.quarantines_peer());
-    assert!(rejected.has(candidate_key(&empty_dm).unwrap()));
+    assert!(rejected.has(empty_dm.momentum.hash));
 
-    // 3. `VmError::VmRunPanic` is NEVER rememberable, NEVER poisons, and NEVER quarantines!
+    // 3. An account-block that panics the VM quarantines, and is NEVER remembered!
     let vm_panic = ProtocolError::from(VmError::VmRunPanic);
-    assert!(!rememberable(&vm_panic));
-    assert!(!vm_panic.poisons_candidate_hash());
-    assert!(!vm_panic.quarantines_peer());
+    assert!(!decided_by_hash(&detailed, &vm_panic));
+    let block_type = detailed.account_blocks[0].block_type;
+    let vm_panic = account_block_failure(detailed.momentum.identifier(), block_type, vm_panic);
     let panic_verdict = crate::chain_bridge::reject_with(&rejected, &detailed, vm_panic);
     assert!(panic_verdict.is_vm_run_panic());
     assert!(!panic_verdict.poisons_candidate_hash());
-    assert!(!panic_verdict.quarantines_peer());
+    assert!(panic_verdict.quarantines_peer());
     assert!(!rejected.has(key));
 }
 
 #[test]
 fn request_budget_v2_8x_miss_penalty_and_pipeline_config_defaults() {
-    assert_eq!(REQUEST_LOOKUP_RATE, 8_192.0);
-    assert_eq!(REQUEST_LOOKUP_BURST, 32_768.0);
-    assert_eq!(REQUEST_MISS_COST, 8.0);
-    assert_eq!(REQUEST_REPLY_BYTE_RATE, 16.0 * 1024.0 * 1024.0);
-    assert_eq!(REQUEST_REPLY_BYTE_BURST, 64.0 * 1024.0 * 1024.0);
-
-    let budget = RequestBudget::new(
-        "peer-miss",
-        REQUEST_LOOKUP_RATE,
-        REQUEST_LOOKUP_BURST,
-        REQUEST_REPLY_BYTE_RATE,
-        REQUEST_REPLY_BYTE_BURST,
-        None,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-    );
-    let before = budget.lookup_tokens();
-    assert_eq!(
-        budget.reserve_lookups(REQUEST_MISS_COST),
-        Some(Duration::ZERO)
-    );
-    assert!((before - budget.lookup_tokens() - 8.0).abs() < 1e-6);
+    assert_eq!(REQUEST_LOOKUP_RATE, 8_192);
+    assert_eq!(REQUEST_LOOKUP_BURST, 32_768);
+    assert_eq!(REQUEST_LOOKUP_MAX_DEBT, 32_768);
+    assert_eq!(REQUEST_MISS_COST, 8);
+    assert_eq!(REQUEST_REPLY_BYTE_RATE, 16 * 1024 * 1024);
+    assert_eq!(REQUEST_REPLY_BYTE_BURST, 64 * 1024 * 1024);
+    assert_eq!(REQUEST_REPLY_BYTE_MAX_DEBT, 64 * 1024 * 1024);
+    assert_eq!(MAX_PACE_WAIT, Duration::from_secs(4));
 
     let cfg = PipelineConfig::default();
     assert_eq!(cfg.header_windows, 4);

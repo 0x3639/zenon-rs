@@ -22,23 +22,22 @@ use zenon_common::sync::Mutex;
 /// Fixed number of cache-line-padded shards (`256`).
 pub const NUM_SHARDS: usize = 256;
 
-/// Candidate default total memory budget (`512 MiB`).
-pub const DEFAULT_HOT_CACHE_BYTES: usize = 512 * 1024 * 1024;
+/// Default total memory budget, as in go-zenon-v1 (`DefaultNodeHotCacheBytes`). A sync of the
+/// chain is no faster with more.
+pub const DEFAULT_HOT_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Conservative per-entry accounting overhead (bytes) so negative (`Absent`) entries remain
-/// strictly bounded under the shard byte budget.
-const ENTRY_OVERHEAD_BYTES: usize = 64;
+/// What the key and the value of an entry take together, on average, for which a shard has slots.
+/// When they take more, there are fewer entries than slots.
+const USUAL_PAYLOAD_BYTES: usize = 96;
 
-/// Computes the default cache budget `min(512 MiB, system_ram_bytes / 16)`.
-#[inline]
-#[must_use]
-pub const fn default_budget_for_ram(system_ram_bytes: usize) -> usize {
-    let sixteenth = system_ram_bytes / 16;
-    if sixteenth < DEFAULT_HOT_CACHE_BYTES {
-        sixteenth
-    } else {
-        DEFAULT_HOT_CACHE_BYTES
-    }
+/// The most slots of a shard, 16.7 million in all: twice as many as the state of the main network has
+/// mutable keys. A larger budget is for the keys and values.
+const MAX_SHARD_SLOTS: usize = 1 << 16;
+
+/// What an `Arc<[u8]>` of `len` bytes takes on the heap: two counters before it, and what the
+/// allocator adds (glibc 8 bytes) and rounds up to (16).
+const fn allocated(len: usize) -> usize {
+    (16 + len + 8).next_multiple_of(16)
 }
 
 /// Cached logical `NomState` entry: positive payload or explicit negative absence.
@@ -51,10 +50,11 @@ pub enum CachedValue {
 }
 
 impl CachedValue {
+    /// What it takes on the heap.
     #[inline]
-    fn value_bytes(&self) -> usize {
+    fn allocated(&self) -> usize {
         match self {
-            Self::Present(b) => b.len(),
+            Self::Present(b) => allocated(b.len()),
             Self::Absent => 0,
         }
     }
@@ -90,76 +90,87 @@ pub struct HotCacheStats {
     pub prefetch_discarded_stale: u64,
 }
 
-struct ShardEntry {
-    value: CachedValue,
-    cost_bytes: usize,
-}
+type Entries = LruMap<Arc<[u8]>, CachedValue, InternalBuildHasher>;
 
 struct CacheShard {
     committed_tx_id: u64,
-    budget_bytes: usize,
-    used_bytes: usize,
-    entries: LruMap<Arc<[u8]>, ShardEntry, InternalBuildHasher>,
+    entries: Entries,
+    /// What `entries` allocated for its slots, all at once.
+    slot_bytes: usize,
+    /// What the keys and values take.
+    payload_bytes: usize,
+    /// The rest of the budget.
+    max_payload_bytes: usize,
 }
 
 impl CacheShard {
+    /// A shard that takes `budget_bytes` at most, with everything that belongs to it.
     fn new(initial_tx_id: u64, budget_bytes: usize) -> Self {
-        // Bound entry cap conservatively by byte budget so LruMap never over-preallocates in tiny tests.
-        let entry_cap = if budget_bytes == 0 {
-            0
-        } else {
-            (budget_bytes / ENTRY_OVERHEAD_BYTES).clamp(1, (u32::MAX as usize) - 1)
-        };
+        let slots = Self::slots_for(budget_bytes);
+        let slot_bytes = Entries::bytes_for_slots(slots);
         Self {
             committed_tx_id: initial_tx_id,
-            budget_bytes,
-            used_bytes: 0,
-            entries: LruMap::with_hasher(entry_cap, InternalBuildHasher::new()),
+            entries: LruMap::with_all_slots(slots, InternalBuildHasher::new()),
+            slot_bytes,
+            payload_bytes: 0,
+            max_payload_bytes: if slots == 0 {
+                0
+            } else {
+                budget_bytes - slot_bytes
+            },
         }
     }
 
-    #[inline]
-    fn entry_cost(key_len: usize, val: &CachedValue) -> usize {
-        key_len
-            .saturating_add(val.value_bytes())
-            .saturating_add(ENTRY_OVERHEAD_BYTES)
+    /// The most entries with [`USUAL_PAYLOAD_BYTES`] that fit in `budget_bytes`, up to
+    /// [`MAX_SHARD_SLOTS`].
+    fn slots_for(budget_bytes: usize) -> usize {
+        let fits = |slots: usize| {
+            Entries::bytes_for_slots(slots) + slots * USUAL_PAYLOAD_BYTES <= budget_bytes
+        };
+        let most = (budget_bytes / USUAL_PAYLOAD_BYTES).min(MAX_SHARD_SLOTS);
+        let (mut fit, mut too_many) = (0, most + 1);
+        while too_many - fit > 1 {
+            let slots = fit + (too_many - fit) / 2;
+            if fits(slots) {
+                fit = slots;
+            } else {
+                too_many = slots;
+            }
+        }
+        fit
     }
 
-    /// Upserts `(key, val)` while strictly maintaining `self.used_bytes <= self.budget_bytes`.
-    /// If `key` already exists and the new entry exceeds `budget_bytes`, removes the old entry
-    /// so stale bytes can NEVER remain resident after a commit/rollback.
+    /// Puts `val` under `key`, and drops what was used least recently to make room. When it does
+    /// not fit alone nothing stays under `key`, so that no reader finds what was there before.
     fn upsert(&mut self, key: &[u8], val: CachedValue) -> bool {
-        if let Some(old) = self.entries.pop(key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.cost_bytes);
-        }
-        let cost = Self::entry_cost(key.len(), &val);
-        if self.budget_bytes == 0 || cost > self.budget_bytes {
+        let key_bytes = allocated(key.len());
+        if key_bytes + val.allocated() > self.max_payload_bytes {
+            if let Some(old) = self.entries.pop(key) {
+                self.payload_bytes -= key_bytes + old.allocated();
+            }
             return false;
         }
-        while self.used_bytes.saturating_add(cost) > self.budget_bytes {
-            let Some((_, evicted)) = self.entries.pop_lru() else {
+        self.payload_bytes += val.allocated();
+        if let Some(old) = self.entries.get_mut(key) {
+            self.payload_bytes -= std::mem::replace(old, val).allocated();
+        } else {
+            self.payload_bytes += key_bytes;
+            if let Some((key, val)) = self.entries.push(Arc::from(key), val) {
+                self.payload_bytes -= allocated(key.len()) + val.allocated();
+            }
+        }
+        while self.payload_bytes > self.max_payload_bytes {
+            let Some((key, val)) = self.entries.pop_lru() else {
                 break;
             };
-            self.used_bytes = self.used_bytes.saturating_sub(evicted.cost_bytes);
+            self.payload_bytes -= allocated(key.len()) + val.allocated();
         }
-        let key_arc: Arc<[u8]> = Arc::from(key);
-        let evicted = self.entries.push(
-            key_arc,
-            ShardEntry {
-                value: val,
-                cost_bytes: cost,
-            },
-        );
-        if let Some((_, ev)) = evicted {
-            self.used_bytes = self.used_bytes.saturating_sub(ev.cost_bytes);
-        }
-        self.used_bytes = self.used_bytes.saturating_add(cost);
         true
     }
 
     fn clear_at_tx(&mut self, tx_id: u64) {
         self.entries.clear();
-        self.used_bytes = 0;
+        self.payload_bytes = 0;
         self.committed_tx_id = tx_id;
     }
 }
@@ -203,7 +214,7 @@ impl HotStateCache {
         }
     }
 
-    /// Creates a new [`HotStateCache`] sized at [`DEFAULT_HOT_CACHE_BYTES`] (`512 MiB`).
+    /// Creates a new [`HotStateCache`] sized at [`DEFAULT_HOT_CACHE_BYTES`].
     #[must_use]
     pub fn new(initial_tx_id: u64) -> Self {
         Self::with_capacity_bytes(DEFAULT_HOT_CACHE_BYTES, initial_tx_id)
@@ -231,10 +242,9 @@ impl HotStateCache {
             return CacheLookup::StaleTx;
         }
         let lookup = match shard.entries.get(key) {
-            Some(entry) => {
-                let is_present = matches!(entry.value, CachedValue::Present(_));
-                let val = entry.value.to_option_arc();
-                (CacheLookup::Hit(val), Some(is_present))
+            Some(value) => {
+                let is_present = matches!(value, CachedValue::Present(_));
+                (CacheLookup::Hit(value.to_option_arc()), Some(is_present))
             }
             None => (CacheLookup::Miss, None),
         };
@@ -369,10 +379,11 @@ impl HotStateCache {
         self.total_budget_bytes
     }
 
-    /// Returns total currently accounted byte usage across all 256 shards.
+    /// What all 256 shards take on the heap, the slots without an entry included.
     #[must_use]
     pub fn used_bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.0.lock().used_bytes).sum()
+        let shards = self.shards.iter().map(|s| s.0.lock());
+        shards.map(|s| s.slot_bytes + s.payload_bytes).sum()
     }
 
     /// Returns total resident entries (positive + negative) across all 256 shards.
@@ -451,22 +462,78 @@ mod tests {
         );
     }
 
+    /// Slots and payload of each shard are within its budget, and what it says of its payload is
+    /// the sum of what it holds.
+    #[track_caller]
+    fn check_bytes(cache: &HotStateCache) {
+        let per_shard = cache.capacity_bytes() / NUM_SHARDS;
+        let mut used = 0;
+        for shard in cache.shards.iter() {
+            let shard = shard.0.lock();
+            let entries = shard.entries.iter();
+            let payload: usize = entries
+                .map(|(k, v)| allocated(k.len()) + v.allocated())
+                .sum();
+            assert_eq!(shard.payload_bytes, payload);
+            assert_eq!(
+                shard.slot_bytes,
+                Entries::bytes_for_slots(shard.entries.cap())
+            );
+            assert!(shard.slot_bytes + payload <= per_shard);
+            used += shard.slot_bytes + payload;
+        }
+        assert_eq!(cache.used_bytes(), used);
+    }
+
+    /// Whatever the size of what comes in, the cache stays within its budget with its tables, and
+    /// uses most of it when entries have their usual size.
+    #[test]
+    fn budget_covers_slots_and_payload() {
+        for (value_len, least_percent) in [(0, 60), (24, 85), (48, 85), (1_000, 85)] {
+            let cache = HotStateCache::with_capacity_bytes(16 * 1024 * 1024, 0);
+            for i in 0u32..250_000 {
+                let key = [i.to_be_bytes().as_slice(), &[7; 18]].concat();
+                let val = (value_len > 0).then(|| vec![3; value_len]);
+                assert!(cache.try_prefetch_fill(0, &key, val.as_deref()));
+            }
+            check_bytes(&cache);
+            let percent = cache.used_bytes() * 100 / cache.capacity_bytes();
+            assert!(percent >= least_percent, "{value_len}: {percent}");
+            if value_len == 24 {
+                // Key and value take what a slot has room for.
+                let caps = cache.shards.iter().map(|s| s.0.lock().entries.cap());
+                assert!(cache.len() * 100 >= caps.sum::<usize>() * 98);
+            }
+            cache.clear_at_tx(1);
+            check_bytes(&cache);
+        }
+    }
+
+    /// The largest `HotCacheBytes` that go-zenon-v1 takes does not allocate slots for all of it.
+    #[test]
+    fn slots_have_a_limit() {
+        let cache = HotStateCache::with_capacity_bytes(i64::MAX as usize, 0);
+        assert!(cache.used_bytes() < 4 << 30);
+        assert!(cache.try_prefetch_fill(0, b"k", Some(&[7; 100_000])));
+        check_bytes(&cache);
+    }
+
     #[test]
     fn oversize_commit_evicts_stale_resident_entry() {
-        // 256 bytes per shard.
-        let cache = HotStateCache::with_capacity_bytes(NUM_SHARDS * 256, 0);
+        // 1 KiB per shard.
+        let cache = HotStateCache::with_capacity_bytes(NUM_SHARDS * 1024, 0);
         cache.apply_commit(1, [(b"k".as_slice(), Some(b"small".as_slice()))]);
         assert_eq!(
             cache.get_for_tx(1, b"k"),
             CacheLookup::Hit(Some(Arc::from(b"small".as_slice())))
         );
 
-        // Commit updates `k` to a 512-byte value (> 256-byte shard budget).
+        // Commit updates `k` to a 1 KiB value, which leaves no room for the slots of its shard.
         // Old value MUST be evicted rather than left stale!
-        let big = vec![0xab; 512];
+        let big = vec![0xab; 1024];
         cache.apply_commit(2, [(b"k".as_slice(), Some(big.as_slice()))]);
         assert_eq!(cache.get_for_tx(2, b"k"), CacheLookup::Miss);
-        assert!(cache.used_bytes() <= cache.capacity_bytes());
+        check_bytes(&cache);
     }
 
     #[test]
@@ -480,14 +547,19 @@ mod tests {
         assert_eq!(disabled.get_for_tx(6, b"a"), CacheLookup::Miss);
 
         // Tight shard budget: verify LRU eviction keeps used_bytes <= capacity_bytes.
-        let tight = HotStateCache::with_capacity_bytes(NUM_SHARDS * 200, 1);
-        for i in 0u32..500 {
+        let tight = HotStateCache::with_capacity_bytes(NUM_SHARDS * 512, 1);
+        for i in 0u32..5_000 {
             let k = i.to_be_bytes();
             let v = [i as u8; 32];
             let _ = tight.try_prefetch_fill(1, &k, Some(&v));
         }
-        assert!(tight.used_bytes() <= tight.capacity_bytes());
-        assert!(!tight.is_empty());
+        check_bytes(&tight);
+        assert!((NUM_SHARDS..5_000).contains(&tight.len()));
+
+        // Too little for a single slot.
+        let nothing = HotStateCache::with_capacity_bytes(NUM_SHARDS * 200, 1);
+        assert!(!nothing.try_prefetch_fill(1, b"a", None));
+        assert_eq!((nothing.len(), nothing.used_bytes()), (0, 0));
     }
 
     #[test]
@@ -604,7 +676,7 @@ mod tests {
     #[test]
     fn prop_c1_hot_cache_matches_reference_model() {
         check_prop("c1_hot_cache_model_equivalence", |g| {
-            let shard_budget = g.range_usize(128..=1024);
+            let shard_budget = g.range_usize(300..=2048);
             let cache = HotStateCache::with_capacity_bytes(NUM_SHARDS * shard_budget, 0);
             let mut history: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = vec![BTreeMap::new()];
             let key_pool: Vec<Vec<u8>> = (0u8..12).map(|i| vec![0x03, i]).collect();
@@ -690,7 +762,7 @@ mod tests {
                         }
                     }
                 }
-                prop_assert!(cache.used_bytes() <= cache.capacity_bytes());
+                check_bytes(&cache);
             }
             Ok(())
         });

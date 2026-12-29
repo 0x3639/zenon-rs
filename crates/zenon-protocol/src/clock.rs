@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 use zenon_common::logs::targets;
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::zerror;
+use zenon_common::zcrit;
 
 use crate::error::ProtocolError;
 
@@ -55,17 +55,18 @@ impl SteppedClock {
 }
 
 /// Invoked when the node cannot continue safely: canonical chain state is
-/// uncertain after a failed momentum insertion, a branch restore failed, or a
-/// cache rollback failed. Go calls `log.Crit(...)` then `os.Exit(2)`.
+/// uncertain after a failed momentum insertion, a branch restore failed, a
+/// cache rollback failed, or a momentum needs a spork that this node does not
+/// know (go-zenon-v1 `OnFatalError`).
 ///
-/// `znnd` installs [`process_exit_fatal_handler`]; tests and `libznn` install a
-/// handler that records the failure instead.
+/// The node installs a handler that records the failure and stops it.
 pub type FatalHandler = Arc<dyn Fn(&str, &ProtocolError) + Send + Sync>;
 
-/// The production fatal handler: logs at error level and exits with status 2.
+/// A fatal handler that logs the failure and exits with status 2.
 pub fn process_exit_fatal_handler() -> FatalHandler {
     Arc::new(|msg: &str, err: &ProtocolError| {
-        zerror!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");
+        // Waits until it is written, with everything before it.
+        zcrit!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");
         std::process::exit(2);
     })
 }
@@ -181,5 +182,34 @@ impl LocalTaskTracker {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.inner.lock().active == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use zenon_chain::ChainError;
+
+    use super::*;
+
+    /// In a process of its own, which ends, and which has not set up a log.
+    #[test]
+    fn the_end_of_the_process_is_explained() {
+        const CHILD: &str = "ZENON_TEST_FATAL_HANDLER";
+        if std::env::var_os(CHILD).is_some() {
+            let err = ProtocolError::from(ChainError::Halted("before".into()));
+            process_exit_fatal_handler()("gone", &err);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "clock::tests::the_end_of_the_process_is_explained",
+        ]);
+        let out = child.env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        let line = " level=crit msg=\"fatal protocol error\" fatal=gone reason=";
+        assert!(stderr.contains(line), "{stderr}");
     }
 }

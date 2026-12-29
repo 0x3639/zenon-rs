@@ -1,17 +1,15 @@
-//! Phases 7–10:
-//! - Phase 7: Chain Halt, SIGKILL Crash Recovery, Staggered Restart (S-5 spork persistence),
-//!   and Minority-Below-Quorum Stall & Rejoin.
-//! - Phase 8: Intentional 3-Go vs 3-Rust Network Partition & Competing Fork Reorg (with
-//!   conflicting double-spends on both islands, testing BOTH rollback directions!).
-//! - Phase 9: Cold 7th-Node Cross-Implementation Sync from Genesis (`rs-cold` syncing ONLY from
-//!   `go1` AND `go-cold` syncing ONLY from `rs1`, verifying 100% momentum & state parity!).
-//! - Phase 10: Unknown Spork Creation + Activation Emergency Halt & Post-Halt Restart Refusal
-//!   (S-4 / X-4) across all 6 validators.
+//! Phases 7, 8 and 11:
+//! - Phase 7: SIGKILL crash recovery, halt of the whole net with a staggered restart (S-5 spork
+//!   persistence), a net of two nodes, and `znnd rollback` of one node of each kind.
+//! - Phase 8: a fork of the three Go nodes against one of the three Rust nodes, with contract
+//!   receives on both sides, and a deep reorg in each direction.
+//! - Phase 11: creation and activation of an unknown spork: emergency halt, and refusal to start
+//!   after it (S-4 / X-4) on all six validators.
 
 use std::time::{Duration, Instant};
 
-use crate::shim::Result;
-use serde_json::Value;
+use crate::shim::{Result, StdRng};
+use serde_json::{json, Value};
 use tokio::time::sleep;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::definition::{ABI_SPORK, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME};
@@ -19,7 +17,11 @@ use zenon_common::math::I512;
 use zenon_common::types::SPORK_CONTRACT;
 
 use crate::cluster::{MixedCluster, NodeImpl};
-use crate::rpc_client::{coins, znn};
+use crate::compare::same_frontier;
+use crate::nets::{roll_back, stop_nodes};
+use crate::phases_same_chain::check_rollback_texts;
+use crate::rpc_client::{coins, znn, RpcClient};
+use crate::traffic;
 
 const ALL_SIX: [usize; 6] = [0, 1, 2, 3, 4, 5];
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(75);
@@ -62,9 +64,7 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
     // Restart crashed nodes and verify LevelDB / zenon-store (redb + HeightLog) recovery + convergence!
     cluster.nodes[1].start()?;
     cluster.nodes[4].start()?;
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-        .await?;
+    cluster.wait_whole().await?;
     let target_h = cluster.go1().frontier_momentum().await?.height + 2;
     cluster
         .wait_all_height(&ALL_SIX, target_h, Duration::from_secs(90))
@@ -83,8 +83,8 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
 
     // --- 7B. Full 6-Node Chain Halt & Staggered Cold Restart (Rust-first, then Go) ---
     println!("  [7B] Halting ALL 6 nodes cleanly for 25s (skipping election slots)...");
-    let halt_height = cluster.go1().frontier_momentum().await?.height;
-    cluster.stop_all();
+    let halt_height = cluster.stop_in_step(phase).await?;
+    cluster.assert_validators_same_state(phase, "halt")?;
     sleep(Duration::from_secs(25)).await;
 
     // Start Rust nodes FIRST, wait 5s, then start Go nodes!
@@ -92,12 +92,8 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
         cluster.nodes[idx].start()?;
     }
     sleep(Duration::from_secs(5)).await;
-    for idx in [0usize, 1, 2] {
-        cluster.nodes[idx].start()?;
-    }
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-        .await?;
+    cluster.start_all()?;
+    cluster.wait_whole().await?;
     cluster
         .wait_all_height(&ALL_SIX, halt_height + 4, Duration::from_secs(90))
         .await?;
@@ -119,613 +115,454 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
         "  [OK] 7B Full 6-node halt & staggered restart succeeded (S-5 spork table preserved, resumed cleanly past h={halt_height})."
     );
 
-    // --- 7C. Minority-Below-Quorum Stall & Recovery (stop 4 of 6 -> only go1 + rs1 left, < MinConnectedPeers=3) ---
-    println!("  [7C] Stopping 4 validators (leaving only go1 + rs1 < MinConnectedPeers=3) to test stall & recovery...");
-    for idx in [1usize, 2, 4, 5] {
-        cluster.nodes[idx].stop_graceful();
-    }
-    sleep(Duration::from_secs(18)).await;
-    let h_go_stall = cluster.go1().frontier_momentum().await?.height;
-    let h_rs_stall = cluster.rs1().frontier_momentum().await?.height;
-    println!(
-        "  During 2-node stall: go1 h={h_go_stall}, rs1 h={h_rs_stall} (restarting remaining 4 validators...)."
-    );
-    for idx in [1usize, 2, 4, 5] {
+    // --- 7C. Only go1 and rs1 are left. With MinPeers 0 they go on: the number of peers that a node
+    // looks for (MinConnectedPeers) does not decide whether it produces. ---
+    println!("  [7C] Stopping 4 validators, only go1 and rs1 go on...");
+    let others = [1usize, 2, 4, 5];
+    cluster.stop_some(&others);
+    let before = cluster.go1().frontier_momentum().await?.height;
+    cluster
+        .wait_all_height(&[0, 3], before + 2, Duration::from_secs(180))
+        .await?;
+    for idx in others {
         cluster.nodes[idx].start()?;
     }
-    cluster
-        .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
+    let resumed = cluster.converge(phase, before + 5).await?;
+    println!("  [OK] 7C Two nodes went on from h={before}, and all six converged at h={resumed}.");
+
+    // --- 7D. `znnd rollback` of one node of each kind, which then take the chain again. ---
+    let m = cluster
+        .wait_between_momentums(&cluster.clients(&ALL_SIX))
         .await?;
-    let resume_target = h_go_stall.max(h_rs_stall) + 3;
-    cluster
-        .wait_all_height(&ALL_SIX, resume_target, Duration::from_secs(90))
-        .await?;
-    cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
-    cluster.assert_embedded_state_parity(phase).await?;
-    println!("  [OK] 7C Quorum loss & recovery converged cleanly at h={resume_target}.");
+    cluster.stop_some(&[2, 5]);
+    let mut texts = Vec::new();
+    let mut rolled_back = Vec::new();
+    for i in [2usize, 5] {
+        let n = &cluster.nodes[i];
+        texts.push(roll_back(&n.binary, &n.data_dir, &["--blocks", "20"])?);
+        rolled_back.push((n.name.clone(), n.kind, n.data_dir.clone()));
+    }
+    check_rollback_texts(cluster, phase, &texts[0], &texts[1]);
+    cluster.assert_same_state(phase, "rolled-back", &rolled_back)?;
+    println!("  [7D] go3 and rs3 rolled back from h={} by 20:", m.height);
+    for line in texts[0].lines().chain(texts[1].lines()) {
+        println!("      {line}");
+    }
+    for i in [2usize, 5] {
+        cluster.nodes[i].start()?;
+    }
+    let h = cluster.converge(phase, m.height + 3).await?;
+    println!("  [OK] 7D Both rolled back nodes have the chain again at h={h}.");
     Ok(())
 }
 
-/// Phase 8: Intentional 3-Go vs 3-Rust Network Partition & Competing Fork Reorg!
+/// One round of phase 8.
+struct Fork {
+    label: &'static str,
+    losers: [usize; 3],
+    winners: [usize; 3],
+    /// Momentums of the losing fork, which have to be undone.
+    depth: u64,
+}
+
+/// Contract receives in the momentums `from..=to` of `rpc`.
+async fn contract_receives(rpc: &RpcClient, from: u64, to: u64) -> Result<usize> {
+    let page: Value = rpc
+        .call(
+            "ledger.getDetailedMomentumsByHeight",
+            json!([from, to - from + 1]),
+        )
+        .await?;
+    Ok(page
+        .get("list")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("blocks").and_then(Value::as_array))
+        .flatten()
+        .filter(|b| b.get("blockType").and_then(Value::as_u64) == Some(5))
+        .count())
+}
+
+/// Phase 8: two forks of the same chain, one made by the Go nodes and one by the Rust nodes, and a
+/// reorg of more than a few momentums in each direction.
 ///
-/// Splits the 6-node network into Island A (`go1,go2,go3`) vs Island B (`rs1,rs2,rs3`),
-/// injects conflicting double-spend transactions onto both islands, lets BOTH islands build
-/// competing forks of different lengths (within the 30-momentum rollback cap), then HEALS the
-/// partition and verifies all 6 nodes reorg & converge bit-for-bit!
-///
-/// Runs TWO rounds:
-///   - Round 8A: Island A (Go) stays up slightly longer -> Go fork is LONGER -> **Rust MUST roll back & reorg onto Go!**
-///   - Round 8B: Island B (Rust) stays up slightly longer -> Rust fork is LONGER -> **Go MUST roll back & reorg onto Rust!**
-pub async fn run_phase_8(cluster: &mut MixedCluster) -> Result<()> {
+/// The two islands get different contract calls from the same accounts, so both forks hold contract
+/// receives that the other does not have. When the losing fork is deep enough, two of its nodes
+/// end and the third goes on alone until the other island is well ahead. Then a node that knows
+/// both islands joins: the third node has to change to the longer chain while it runs. The other
+/// two change to it when they start again with the full mesh.
+pub async fn run_phase_8(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
     let phase = "Phase8-3v3-Partition-Reorg";
     println!("\n=== {phase} ===");
+    let rounds = [
+        Fork {
+            label: "8A: the Go fork wins, Rust nodes undo theirs",
+            losers: [3, 4, 5],
+            winners: [0, 1, 2],
+            depth: 12,
+        },
+        Fork {
+            label: "8B: the Rust fork wins, Go nodes undo theirs",
+            losers: [0, 1, 2],
+            winners: [3, 4, 5],
+            depth: 16,
+        },
+    ];
+    for (round, fork) in rounds.iter().enumerate() {
+        run_fork(cluster, phase, seed, round, fork).await?;
+    }
+    Ok(())
+}
 
-    for (round_idx, rust_wins) in [(1, false), (2, true)] {
-        let dir_label = if rust_wins {
-            "8B: Rust-longer -> Go reorgs onto Rust"
-        } else {
-            "8A: Go-longer -> Rust reorgs onto Go"
-        };
-        println!("  [{dir_label}] Partitioning into Island A (go1..3) vs Island B (rs1..3)...");
-
-        let fork_base_h = cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
-
-        // 1. Stop all 6, isolate configs into 2 independent 3-node islands with MinConnectedPeers=2.
-        cluster.stop_all();
-        cluster.configure_3v3_partition(2)?;
-
-        // Start BOTH islands!
-        for idx in ALL_SIX {
-            cluster.nodes[idx].start()?;
-        }
-        cluster
-            .wait_ready(&[0, 1, 2], 2, Duration::from_secs(60))
-            .await?;
-        cluster
-            .wait_ready(&[3, 4, 5], 2, Duration::from_secs(60))
-            .await?;
-
-        // Confirm islands are truly isolated (each node has exactly 2 peers, not 5!).
-        let go_peers = cluster.go1().network_info().await?.num_peers;
-        let rs_peers = cluster.rs1().network_info().await?.num_peers;
-        println!("    Partition active at base h={fork_base_h}: go1 peers={go_peers}, rs1 peers={rs_peers}.");
-
-        // 2. Inject CONFLICTING double-spend transactions from the SAME account onto Island A vs Island B!
-        let split_acct = cluster.users[13 + round_idx].clone();
-        let go_target = cluster.users[1].address;
-        let rs_target = cluster.users[2].address;
-        let go1 = cluster.go1();
-        let rs1 = cluster.rs1();
-
-        let tx_go_fork = split_acct
-            .send(
-                &go1,
-                go_target,
-                znn(),
-                coins(7),
-                format!("fork-go-round-{round_idx}").into_bytes(),
-            )
-            .await?;
-        let tx_rs_fork = split_acct
-            .send(
-                &rs1,
-                rs_target,
-                znn(),
-                coins(9),
-                format!("fork-rs-round-{round_idx}").into_bytes(),
-            )
-            .await?;
-        assert_eq!(tx_go_fork.height, tx_rs_fork.height);
-        assert_ne!(tx_go_fork.hash, tx_rs_fork.hash);
-
-        // 3. Require BOTH islands to advance and confirm their conflicting tx so a genuine competing fork forms!
-        cluster
-            .wait_all_height(&[0, 1, 2], fork_base_h + 2, Duration::from_secs(150))
-            .await
-            .map_err(|e| anyhow!("{phase} ({dir_label}): Go island failed to advance: {e}"))?;
-        cluster
-            .wait_all_height(&[3, 4, 5], fork_base_h + 2, Duration::from_secs(150))
-            .await
-            .map_err(|e| anyhow!("{phase} ({dir_label}): Rust island failed to advance: {e}"))?;
-        go1.wait_confirmed(tx_go_fork.hash, Duration::from_secs(45))
-            .await
-            .map_err(|e| {
-                anyhow!("{phase} ({dir_label}): tx_go_fork not confirmed on Go island: {e}")
-            })?;
-        rs1.wait_confirmed(tx_rs_fork.hash, Duration::from_secs(45))
-            .await
-            .map_err(|e| {
-                anyhow!("{phase} ({dir_label}): tx_rs_fork not confirmed on Rust island: {e}")
-            })?;
-
-        // Pause the LOSING island briefly while the WINNING island gets +3..4 momentums ahead
-        // (guaranteed strictly longer fork AND safely inside the 30-momentum rollback cap!).
-        let (loser_indices, winner_indices) = if rust_wins {
-            ([0usize, 1, 2], [3usize, 4, 5])
-        } else {
-            ([3usize, 4, 5], [0usize, 1, 2])
-        };
-        // Sample loser frontier across all 3 loser nodes, send SIGTERM to all 3 concurrently so
-        // they cannot keep producing during sequential waits, then give winner a +6 lead margin.
-        let mut loser_h = 0u64;
-        let mut loser_hash = String::new();
-        for &i in &loser_indices {
-            let fm = cluster.nodes[i].rpc.frontier_momentum().await?;
-            if fm.height >= loser_h {
-                loser_h = fm.height;
-                loser_hash = fm.hash;
-            }
-        }
-        // Signal SIGTERM to all 3 loser validators simultaneously before waiting for exit.
-        for &i in &loser_indices {
-            if let Some(pid) = cluster.nodes[i].pid() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
-            }
-        }
-        for &i in &loser_indices {
-            cluster.nodes[i].stop_graceful();
-        }
-
-        let winner_target = loser_h + 6;
-        let winner_h = cluster
-            .wait_all_height(&winner_indices, winner_target, Duration::from_secs(210))
-            .await?;
-        let winner_hash = cluster.nodes[winner_indices[0]]
-            .rpc
-            .frontier_momentum()
-            .await?
-            .hash;
-        println!(
-            "    Competing forks built! Loser stopped at h={loser_h} ({}..), Winner reached h={winner_h} ({}..).",
-            &loser_hash[..12],
-            &winner_hash[..12]
-        );
-
-        // Require the two islands to have genuinely forked (different hashes at height loser_h)!
-        let winner_at_loser_h = cluster.nodes[winner_indices[0]]
-            .rpc
-            .momentum_at(loser_h)
-            .await?
-            .hash;
-        if winner_at_loser_h == loser_hash {
+async fn run_fork(
+    cluster: &mut MixedCluster,
+    phase: &str,
+    seed: u64,
+    round: usize,
+    fork: &Fork,
+) -> Result<()> {
+    println!("  [{}]", fork.label);
+    let base = cluster.stop_in_step(phase).await?;
+    cluster.assert_validators_same_state(phase, &format!("before-fork-{round}"))?;
+    cluster.configure_3v3_partition(2)?;
+    cluster.start_all()?;
+    cluster
+        .wait_ready(&ALL_SIX, 2, Duration::from_secs(90))
+        .await?;
+    for i in ALL_SIX {
+        let peers = cluster.nodes[i].rpc.network_info().await?.num_peers;
+        if peers != 2 {
             bail!(
-                "{phase} ({dir_label}): competing fork was not established at h={loser_h} (both islands share hash {loser_hash})"
+                "{phase}: {} has {peers} peers and not 2: the islands are not apart",
+                cluster.nodes[i].name
             );
         }
-        println!(
-            "    Confirmed TRUE COMPETING FORK at h={loser_h}: loser={}.. vs winner={}..!",
-            &loser_hash[..12],
-            &winner_at_loser_h[..12]
-        );
+    }
+    let loser = cluster.nodes[fork.losers[0]].rpc.clone();
+    let winner = cluster.nodes[fork.winners[0]].rpc.clone();
+    let islands = [
+        cluster.clients(&fork.losers),
+        cluster.clients(&fork.winners),
+    ];
 
-        // 4. HEAL THE PARTITION! Rewrite full 6-node mesh config on all nodes and restart!
-        cluster.stop_all();
-        cluster.configure_full_mesh(3, "")?;
-        cluster.start_all()?;
-        cluster
-            .wait_ready(&ALL_SIX, 3, Duration::from_secs(90))
-            .await?;
-
-        // Give fork-choice & rollback time to reconcile all 6 nodes onto the winning chain!
-        let heal_target = winner_h + 3;
-        cluster
-            .wait_all_height(&ALL_SIX, heal_target, Duration::from_secs(120))
-            .await?;
-
-        // Assert FULL chain parity from height 1..heal_target across ALL 6 nodes!
-        cluster
-            .assert_no_chain_split(phase, &ALL_SIX, Some(1))
-            .await?;
-        cluster.assert_embedded_state_parity(phase).await?;
-
-        // Verify winner's fork hash survived at `winner_h` (or winning tx won, loser tx rolled back)!
-        let canon_at_winner_h = cluster.go1().momentum_at(winner_h).await?.hash;
-        let rs_at_winner_h = cluster.rs1().momentum_at(winner_h).await?.hash;
-        assert_eq!(canon_at_winner_h, rs_at_winner_h);
-        let go_has_go_tx = cluster
-            .go1()
-            .block_by_hash(tx_go_fork.hash)
-            .await?
-            .is_some();
-        let go_has_rs_tx = cluster
-            .go1()
-            .block_by_hash(tx_rs_fork.hash)
-            .await?
-            .is_some();
-        let rs_has_go_tx = cluster
-            .rs1()
-            .block_by_hash(tx_go_fork.hash)
-            .await?
-            .is_some();
-        let rs_has_rs_tx = cluster
-            .rs1()
-            .block_by_hash(tx_rs_fork.hash)
-            .await?
-            .is_some();
-        let (expect_go_tx, expect_rs_tx) = (!rust_wins, rust_wins);
-        let winner_hash_preserved = canon_at_winner_h == winner_hash;
-        if go_has_go_tx != expect_go_tx
-            || rs_has_go_tx != expect_go_tx
-            || go_has_rs_tx != expect_rs_tx
-            || rs_has_rs_tx != expect_rs_tx
-            || !winner_hash_preserved
-        {
-            cluster.record_finding(
-                "CRITICAL",
-                phase,
-                format!("Post-reorg winner mismatch ({dir_label})"),
-                format!(
-                    "expected=(go_tx:{expect_go_tx},rs_tx:{expect_rs_tx},winner_hash:{winner_hash}) got go=({go_has_go_tx},{go_has_rs_tx}) rs=({rs_has_go_tx},{rs_has_rs_tx}) canon={canon_at_winner_h}"
-                ),
-            );
-            bail!("Post-reorg winner mismatch in {dir_label}!");
-        }
-        println!(
-            "  [OK] {dir_label}: ALL 6 nodes reorged & converged onto the expected winning fork at h={heal_target} (winner_hash_preserved=true, go_tx={go_has_go_tx}, rs_tx={go_has_rs_tx})."
+    // The same account sends its next block to one address on one island and to another address on
+    // the other.
+    let split = cluster.users[14 + round].clone();
+    let lost = split
+        .send(
+            &loser,
+            cluster.users[1].address,
+            znn(),
+            coins(7),
+            b"lost".to_vec(),
+        )
+        .await?;
+    let kept = split
+        .send(
+            &winner,
+            cluster.users[2].address,
+            znn(),
+            coins(9),
+            b"kept".to_vec(),
+        )
+        .await?;
+    if lost.height != kept.height || lost.hash == kept.hash {
+        bail!(
+            "{phase}: the two blocks of {} do not exclude each other",
+            split.label
         );
     }
 
-    Ok(())
-}
-
-/// Phase 9: Cold 7th-Node Cross-Implementation Sync from Genesis (`rs-cold` from `go1`, `go-cold` from `rs1`).
-pub async fn run_phase_9(cluster: &mut MixedCluster, base_port: u16) -> Result<()> {
-    let phase = "Phase9-ColdCrossSync";
-    println!("\n=== {phase} ===");
-
-    let tip = cluster.go1().frontier_momentum().await?.height;
-    println!("  Launching rs-cold (syncing ONLY from go1) and go-cold (syncing ONLY from rs1) from genesis -> h={tip}...");
-
-    let rs_cold = cluster.spawn_cold_sync_node(
-        "rs-cold",
-        NodeImpl::Rust,
-        0, // go1
-        base_port + 70,
-        base_port + 71,
-        base_port + 72,
-    )?;
-    let go_cold = cluster.spawn_cold_sync_node(
-        "go-cold",
-        NodeImpl::Go,
-        3, // rs1
-        base_port + 80,
-        base_port + 81,
-        base_port + 82,
-    )?;
-
-    // Wait for BOTH cold nodes to catch up to >= tip!
-    let rs_m = rs_cold.wait_height(tip, Duration::from_secs(120)).await?;
-    let go_m = go_cold.wait_height(tip, Duration::from_secs(120)).await?;
-    println!(
-        "  Cold nodes caught up: rs-cold h={}, go-cold h={}. Verifying EVERY momentum 1..{tip}...",
-        rs_m.height, go_m.height
-    );
-
-    // Compare EVERY momentum from 1..tip against go1!
-    let go1 = cluster.go1();
-    let mut h = 1u64;
-    while h <= tip {
-        let count = (tip - h + 1).min(100);
-        let (ref_list, rs_list, go_list) = tokio::try_join!(
-            go1.momentums_by_height(h, count),
-            rs_cold.momentums_by_height(h, count),
-            go_cold.momentums_by_height(h, count),
-        )?;
-        for i in 0..ref_list.len() {
-            if ref_list[i] != rs_list[i] {
-                cluster.record_finding(
-                    "CRITICAL",
-                    phase,
-                    format!("rs-cold diverged from go1 at h={}", ref_list[i].height),
-                    format!("go1={} vs rs-cold={}", ref_list[i].hash, rs_list[i].hash),
-                );
-                bail!("{phase}: rs-cold mismatch at h={}", ref_list[i].height);
+    // Both islands work until the losing fork is deep enough.
+    let accounts = cluster.users[0..13].to_vec();
+    let mut rngs = [
+        StdRng::seed_from_u64(seed ^ (0xF0 + round as u64)),
+        StdRng::seed_from_u64(seed ^ (0x0F00 + round as u64)),
+    ];
+    let mut last = [base, base];
+    let started = Instant::now();
+    while last[0] < base + fork.depth {
+        for (i, island) in islands.iter().enumerate() {
+            let Some(m) = same_frontier(island).await else {
+                continue;
+            };
+            if m.height == last[i] {
+                continue;
             }
-            if ref_list[i] != go_list[i] {
-                cluster.record_finding(
-                    "CRITICAL",
-                    phase,
-                    format!("go-cold diverged from go1 at h={}", ref_list[i].height),
-                    format!("go1={} vs go-cold={}", ref_list[i].hash, go_list[i].hash),
-                );
-                bail!("{phase}: go-cold mismatch at h={}", ref_list[i].height);
+            last[i] = m.height;
+            for block in traffic::blocks(&island[0], &mut rngs[i], &accounts, m.height).await? {
+                // A refusal is fine: the calls are chosen blindly.
+                let _ = island[0].publish_block(&block).await?;
             }
         }
-        h += count;
+        if started.elapsed() > Duration::from_secs(900) {
+            bail!("{phase}: an island stands still at {last:?}");
+        }
+        sleep(Duration::from_millis(400)).await;
     }
 
-    // Also compare embedded spork, token, and static pillar registry state on both cold nodes vs go1!
-    // Strip live ticking `currentStats` and `weight` from `embedded.pillar.getAll` AND sort entries
-    // by `name` so weight-order swaps between live momentum ticks cannot cause false mismatches.
-    let strip_live_pillar_fields = |mut v: Value| -> Value {
-        if let Some(arr) = v.get_mut("list").and_then(Value::as_array_mut) {
-            for entry in arr.iter_mut() {
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.remove("currentStats");
-                    obj.remove("weight");
-                }
-            }
-            arr.sort_by(|a, b| {
-                let na = a.get("name").and_then(Value::as_str).unwrap_or("");
-                let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
-                na.cmp(nb)
-            });
-        }
-        v
-    };
-    for method in [
-        "embedded.spork.getAll",
-        "embedded.pillar.getAll",
-        "embedded.token.getAll",
-    ] {
-        let params = serde_json::json!([0, 100]);
-        let (mut v_ref, mut v_rs, mut v_go) = tokio::try_join!(
-            go1.call::<Value>(method, params.clone()),
-            rs_cold.call::<Value>(method, params.clone()),
-            go_cold.call::<Value>(method, params),
-        )?;
-        if method == "embedded.pillar.getAll" {
-            v_ref = strip_live_pillar_fields(v_ref);
-            v_rs = strip_live_pillar_fields(v_rs);
-            v_go = strip_live_pillar_fields(v_go);
-        }
-        if v_ref != v_rs || v_ref != v_go {
-            cluster.record_finding(
-                "CRITICAL",
-                phase,
-                format!("Cold sync embedded state mismatch on {method}"),
-                format!("ref==rs: {}, ref==go: {}", v_ref == v_rs, v_ref == v_go),
-            );
-            bail!("{phase}: cold sync state mismatch on {method}");
-        }
+    // Each island agrees with itself on everything.
+    for island in &islands {
+        cluster.compare_answers(phase, island).await?;
     }
-
-    // Terminate cold nodes cleanly before Phase 10.
-    for (_, mut child) in cluster.cold_children.drain(..) {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    println!(
-        "  [OK] BOTH cold cross-impl nodes (rs-cold<-go1 and go-cold<-rs1) synced 100% bit-for-bit across 1..{tip} (all 8 sporks + reorged history)!"
-    );
-    Ok(())
-}
-
-/// Phase 10: Unknown Spork Creation + Activation Emergency Halt & Post-Halt Restart Refusal (S-4 / X-4).
-pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
-    let phase = "Phase10-UnknownSporkHalt";
-    println!("\n=== {phase} ===");
-    let rs1 = cluster.rs1();
-    let go1 = cluster.go1();
-    let spork_acct = cluster.spork_account.clone();
-
-    // 1. Create a brand-new unknown spork via Spork.CreateSpork!
-    let create_data = ABI_SPORK
-        .pack_method(
-            SPORK_CREATE_METHOD_NAME,
-            &[
-                AbiValue::from("adversarial-unknown"),
-                AbiValue::from(
-                    "Unimplemented spork to verify identical emergency halt across Go and Rust",
-                ),
-            ],
-        )
-        .map_err(|e| anyhow!("pack CreateSpork: {e}"))?;
-    let (create_blk, create_h) = spork_acct
-        .send_and_confirm_both(
-            &rs1,
-            &go1,
-            SPORK_CONTRACT,
-            znn(),
-            I512::ZERO,
-            create_data,
-            CONFIRM_TIMEOUT,
-        )
-        .await?;
-    let unknown_spork_id = create_blk.hash;
-    println!("  Created unknown spork {unknown_spork_id} at h={create_h}.");
-
-    // 2. Activate the unknown spork via Spork.ActivateSpork!
-    let act_data = ABI_SPORK
-        .pack_method(
-            SPORK_ACTIVATE_METHOD_NAME,
-            &[AbiValue::Hash(unknown_spork_id)],
-        )
-        .map_err(|e| anyhow!("pack ActivateSpork: {e}"))?;
-    let (_, act_h) = spork_acct
-        .send_and_confirm_both(
-            &go1,
-            &rs1,
-            SPORK_CONTRACT,
-            znn(),
-            I512::ZERO,
-            act_data,
-            CONFIRM_TIMEOUT,
-        )
-        .await?;
-
-    // Read enforcement height before the nodes halt!
-    let mut halt_enf = 0u64;
-    for _ in 0..20 {
-        if let Ok(sporks) = go1.sporks().await {
-            for s in sporks {
-                if s.get("id").and_then(Value::as_str) == Some(&unknown_spork_id.to_string())
-                    && s.get("activated").and_then(Value::as_bool) == Some(true)
-                {
-                    halt_enf = s
-                        .get("enforcementHeight")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    break;
-                }
-            }
-        }
-        if halt_enf > 0 {
+    cluster.stop_some(&fork.losers[1..]);
+    loop {
+        let (l, w) = (
+            loser.frontier_momentum().await?.height,
+            winner.frontier_momentum().await?.height,
+        );
+        if w >= l + 6 {
             break;
+        }
+        if started.elapsed() > Duration::from_secs(1_500) {
+            bail!("{phase}: the winning fork is not ahead: {w} against {l}");
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    let loser_tip = loser.frontier_momentum().await?;
+    let winner_tip = winner.frontier_momentum().await?;
+    if winner.momentum_at(base).await?.hash != loser.momentum_at(base).await?.hash
+        || winner.momentum_at(base + 1).await?.hash == loser.momentum_at(base + 1).await?.hash
+    {
+        bail!("{phase}: the forks do not part right after h={base}");
+    }
+    let receives = [
+        contract_receives(&loser, base + 1, loser_tip.height).await?,
+        contract_receives(&winner, base + 1, winner_tip.height).await?,
+    ];
+    println!(
+        "    Forked after h={base}: {} is at h={} ({} contract receives of its own), {} at h={} ({}).",
+        loser.name, loser_tip.height, receives[0], winner.name, winner_tip.height, receives[1]
+    );
+    if receives.iter().any(|&n| n < 5) {
+        bail!("{phase}: too few contract receives in the forks: {receives:?}");
+    }
+
+    // A node that knows both islands joins, and the last node of the losing fork changes chains.
+    let kind = cluster.nodes[fork.winners[0]].kind;
+    let mut bridge = cluster.side_node(&format!("bridge{round}"), kind, 0, None)?;
+    let ends: Vec<_> = [fork.winners[0], fork.losers[0]]
+        .iter()
+        .map(|&i| {
+            (
+                cluster.nodes[i].enode.clone(),
+                cluster.nodes[i].multiaddr.clone(),
+            )
+        })
+        .collect();
+    let (enodes, addresses): (Vec<_>, Vec<_>) = ends.into_iter().unzip();
+    // Its chain begins at genesis, where the spork of libp2p does not count yet, and the validators
+    // have left the legacy stack for good.
+    bridge.configure_with(&enodes, &addresses, "libp2p")?;
+    bridge.start()?;
+    let joined = Instant::now();
+    loop {
+        if let Ok(m) = loser.momentum_at(winner_tip.height).await {
+            if m.hash == winner_tip.hash {
+                break;
+            }
+        }
+        if joined.elapsed() > Duration::from_secs(240) {
+            bail!(
+                "{phase}: {} still has its own fork 240 s after a peer with the longer chain joined",
+                loser.name
+            );
         }
         sleep(Duration::from_millis(500)).await;
     }
     println!(
-        "  Activated unknown spork at h={act_h} -> scheduled emergency halt at h={halt_enf}. Waiting for all 6 nodes to reach & halt..."
+        "    {} undid {} momentums while it ran, {:.0}s after the islands met.",
+        loser.name,
+        loser_tip.height - base,
+        joined.elapsed().as_secs_f64()
     );
+    let mut together = islands[1].clone();
+    together.push(loser.clone());
+    together.push(bridge.rpc.clone());
+    cluster.compare_answers(phase, &together).await?;
+    cluster.wait_between_momentums(&together).await?;
+    let end: Vec<usize> = fork
+        .winners
+        .iter()
+        .copied()
+        .chain([fork.losers[0]])
+        .collect();
+    cluster.stop_some(&end);
+    stop_nodes([&mut bridge]);
+    let mut stopped: Vec<_> = end
+        .iter()
+        .map(|&i| {
+            let n = &cluster.nodes[i];
+            (n.name.clone(), n.kind, n.data_dir.clone())
+        })
+        .collect();
+    stopped.push(bridge.stopped());
+    cluster.assert_same_state(phase, &format!("after-live-reorg-{round}"), &stopped)?;
 
-    // Wait up to 90s for all 6 nodes to reach halt_enf and exit/halt!
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut max_seen_heights = [0u64; 6];
-    let mut exited = [false; 6];
-    while Instant::now() < deadline {
-        for i in ALL_SIX {
-            if !cluster.nodes[i].is_running() {
-                exited[i] = true;
-            } else if let Ok(fm) = cluster.nodes[i].rpc.frontier_momentum().await {
-                max_seen_heights[i] = max_seen_heights[i].max(fm.height);
-            }
+    // All six with the full mesh: the two that ended on the losing fork change chains now.
+    cluster.configure_full_mesh(3, "")?;
+    cluster.start_all()?;
+    let h = cluster.converge(phase, winner_tip.height + 3).await?;
+    for n in &cluster.nodes {
+        if n.rpc.momentum_at(winner_tip.height).await?.hash != winner_tip.hash {
+            bail!("{phase}: {} does not have the winning fork", n.name);
         }
-        if exited.iter().all(|&e| e) {
-            break;
+        let (has_lost, has_kept) = (
+            n.rpc.block_by_hash(lost.hash).await?.is_some(),
+            n.rpc.block_by_hash(kept.hash).await?.is_some(),
+        );
+        if has_lost || !has_kept {
+            bail!(
+                "{phase}: {} has the lost block: {has_lost}, the kept one: {has_kept}",
+                n.name
+            );
         }
-        sleep(Duration::from_secs(1)).await;
     }
-
     println!(
-        "  Post-enforcement status (halt_enf={halt_enf}): exited={exited:?}, max_heights={max_seen_heights:?}"
+        "  [OK] {}: all six nodes have the winning fork at h={h}.",
+        fork.label
     );
+    Ok(())
+}
 
-    // Verify NO node advanced past `halt_enf`, EVERY node reached at least `halt_enf - 1`,
-    // and all 6 nodes genuinely halted (either exited or stayed frozen for 15s across election slots).
-    let expected_pre_halt = halt_enf.saturating_sub(1);
-    for i in ALL_SIX {
-        if max_seen_heights[i] > halt_enf {
-            cluster.record_finding(
-                "CRITICAL",
-                phase,
-                format!(
-                    "Node {} advanced PAST unknown spork enforcement height!",
-                    cluster.nodes[i].name
-                ),
-                format!("halt_enf={halt_enf}, max_seen={}", max_seen_heights[i]),
-            );
-            bail!(
-                "{phase}: {} passed unknown spork enforcement height {halt_enf}!",
-                cluster.nodes[i].name
-            );
-        }
-        if max_seen_heights[i] < expected_pre_halt {
-            bail!(
-                "{phase}: {} never reached unknown spork halt boundary (max_seen={}, expected >= {expected_pre_halt})",
-                cluster.nodes[i].name,
-                max_seen_heights[i]
-            );
-        }
-    }
-    // Positive halt evidence: if any nodes stayed alive (because no upgraded node produced `halt_enf`),
-    // sleep 15s (> 1 momentum slot) and verify ZERO alive nodes advance past `max_seen_heights`.
-    if exited.iter().any(|&e| !e) {
-        sleep(Duration::from_secs(15)).await;
+/// Waits until each of the six validators has ended by itself. None may have a momentum at
+/// `enforced`, and each has to say why it ended, with the exit code of a chain that cannot go on.
+///
+/// A node ends when the momentum at `enforced` is before it, which nobody can make: so each pillar
+/// ends in its own next slot. All have several slots in the 300 s of a tick.
+async fn wait_for_the_end(
+    cluster: &mut MixedCluster,
+    phase: &str,
+    enforced: u64,
+    spork: &str,
+) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(660);
+    let mut order = Vec::new();
+    while order.len() < ALL_SIX.len() {
         for i in ALL_SIX {
-            if !cluster.nodes[i].is_running() {
-                exited[i] = true;
+            if order.contains(&i) {
                 continue;
             }
-            match cluster.nodes[i].rpc.frontier_momentum().await {
-                Ok(fm) => {
-                    let h_now = fm.height;
-                    if h_now > max_seen_heights[i] || h_now > halt_enf {
-                        cluster.record_finding(
-                            "CRITICAL",
-                            phase,
-                            format!(
-                                "Node {} failed to halt at unknown spork boundary",
-                                cluster.nodes[i].name
-                            ),
-                            format!(
-                                "before={:?} after={h_now} halt_enf={halt_enf}",
-                                max_seen_heights[i]
-                            ),
-                        );
-                        bail!(
-                            "{phase}: {} kept advancing past halt window",
-                            cluster.nodes[i].name
-                        );
-                    }
-                }
-                Err(err) => {
-                    if !cluster.nodes[i].is_running() {
-                        exited[i] = true;
-                    } else {
-                        bail!(
-                            "{phase}: post-halt frontier RPC failed on running node {}: {err}",
-                            cluster.nodes[i].name
-                        );
-                    }
+            if !cluster.nodes[i].is_running() {
+                order.push(i);
+            } else if let Ok(m) = cluster.nodes[i].rpc.frontier_momentum().await {
+                if m.height >= enforced {
+                    cluster.record_finding(
+                        "CRITICAL",
+                        phase,
+                        format!("{} went over an unknown spork", cluster.nodes[i].name),
+                        format!(
+                            "it is at h={}, the spork counts from h={enforced} on",
+                            m.height
+                        ),
+                    );
+                    bail!("{phase}: a node does not halt");
                 }
             }
         }
+        if Instant::now() > until {
+            let left: Vec<_> = ALL_SIX
+                .iter()
+                .filter(|i| !order.contains(i))
+                .map(|&i| cluster.nodes[i].name.as_str())
+                .collect();
+            bail!("{phase}: {} still run", left.join(", "));
+        }
+        sleep(Duration::from_millis(500)).await;
     }
-    let all_heights_equal = max_seen_heights.iter().all(|&h| h == max_seen_heights[0]);
-    if !all_heights_equal || exited[0..3] != exited[3..6] {
-        cluster.record_finding(
-            "HIGH",
-            phase,
-            "Unknown spork halt behavior diverged across validators",
-            format!("heights={max_seen_heights:?} exited={exited:?}"),
-        );
-        bail!("{phase}: unknown spork halt diverged across validators");
-    }
-    println!(
-        "  [OK] All 6 validators halted identically at h={} (refusing to cross unknown spork h={halt_enf}).",
-        max_seen_heights[0]
+    let reason = format!(
+        "chain: unknown active spork enforced at momentum height: height={enforced} spork={spork}"
     );
-
-    // 3. Post-halt restart check (S-4c): restart go1 and rs1 on the halted DB.
-    //    - If the DB persisted `halt_enf` (or nodes exited on enforcement), both must exit immediately.
-    //    - If the network halted at `halt_enf - 1`, both must refuse to advance past `halt_enf - 1`.
-    let persisted_enforced_height = max_seen_heights[0] >= halt_enf || exited[0] || exited[3];
-    cluster.stop_all();
-    cluster.nodes[0].start()?;
-    cluster.nodes[3].start()?;
-    sleep(Duration::from_secs(12)).await;
-    let go_restarted_alive = cluster.nodes[0].is_running();
-    let rs_restarted_alive = cluster.nodes[3].is_running();
-    let go_h_after = cluster.nodes[0]
-        .rpc
-        .frontier_momentum()
-        .await
-        .map(|m| m.height)
-        .unwrap_or(0);
-    let rs_h_after = cluster.nodes[3]
-        .rpc
-        .frontier_momentum()
-        .await
-        .map(|m| m.height)
-        .unwrap_or(0);
-    println!(
-        "  [S-4c] Post-halt restart check (persisted_enforced={persisted_enforced_height}): go1 alive={go_restarted_alive} (h={go_h_after}), rs1 alive={rs_restarted_alive} (h={rs_h_after})."
-    );
-    let restart_failed = if persisted_enforced_height {
-        // DB already contains enforcementHeight -> both processes must fail-closed & exit.
-        go_restarted_alive || rs_restarted_alive
-    } else {
-        // Halted at halt_enf - 1 -> neither may advance past halt_enf - 1, and behavior must match.
-        go_restarted_alive != rs_restarted_alive
-            || go_h_after != max_seen_heights[0]
-            || rs_h_after != max_seen_heights[3]
-    };
-    if restart_failed {
-        cluster.record_finding(
-            "HIGH",
-            phase,
-            "S-4c Post-halt restart check failed",
-            format!(
-                "persisted_enforced={persisted_enforced_height} go1(alive={go_restarted_alive},h={go_h_after}) vs rs1(alive={rs_restarted_alive},h={rs_h_after})"
+    for i in ALL_SIX {
+        let n = &mut cluster.nodes[i];
+        // The Rust node says in front of the reason what it means for the node
+        // (`UNIMPLEMENTED_SPORK_MSG` in zenon-protocol).
+        let expected = match n.kind {
+            NodeImpl::Go => format!("fatal runtime error: {reason}"),
+            NodeImpl::Rust => format!(
+                "fatal runtime error: the chain enforces an unimplemented spork, can't continue: {reason}"
             ),
-        );
-        bail!("{phase}: S-4c post-halt restart check failed");
+        };
+        let (code, log) = (n.exit_code(), std::fs::read_to_string(&n.log_path)?);
+        let last = log.lines().last().unwrap_or_default().to_owned();
+        if code != Some(2) || last != expected {
+            let title = format!("{} ended in another way at an unknown spork", n.name);
+            cluster.record_finding(
+                "HIGH",
+                phase,
+                title,
+                format!("exit code {code:?}, last line {last:?}, expected 2 and {expected:?}"),
+            );
+        }
     }
-    println!("  [OK] Unknown spork emergency halt & S-4c post-halt refusal verified identically across Go & Rust!");
+    let names: Vec<_> = order
+        .iter()
+        .map(|&i| cluster.nodes[i].name.as_str())
+        .collect();
+    println!(
+        "    All six ended with exit code 2, in the order {}.",
+        names.join(", ")
+    );
+    Ok(())
+}
 
+/// Phase 11: an unknown spork is created and activated. Every node has to end at the momentum
+/// before the one from which on the spork counts, and again when it is started anew (S-4 / X-4).
+pub async fn run_phase_11(cluster: &mut MixedCluster) -> Result<()> {
+    let phase = "Phase11-UnknownSporkHalt";
+    println!("\n=== {phase} ===");
+    let (go1, rs1) = (cluster.go1(), cluster.rs1());
+    let sporks = cluster.spork_account.clone();
+    let create = ABI_SPORK
+        .pack_method(
+            SPORK_CREATE_METHOD_NAME,
+            &[
+                AbiValue::from("nobody-has-it"),
+                AbiValue::from("A spork that no node implements"),
+            ],
+        )
+        .map_err(|e| anyhow!("pack CreateSpork: {e}"))?;
+    let (created, _) = sporks
+        .send_and_confirm_both(
+            &rs1,
+            &go1,
+            SPORK_CONTRACT,
+            znn(),
+            I512::ZERO,
+            create,
+            CONFIRM_TIMEOUT,
+        )
+        .await?;
+    let id = created.hash.to_string();
+    cluster.wait_spork(&id, false).await?;
+    // Nobody can make the slots after the last momentum.
+    cluster.halts = true;
+    let activate = ABI_SPORK
+        .pack_method(SPORK_ACTIVATE_METHOD_NAME, &[AbiValue::Hash(created.hash)])
+        .map_err(|e| anyhow!("pack ActivateSpork: {e}"))?;
+    sporks
+        .send_and_confirm_both(
+            &go1,
+            &rs1,
+            SPORK_CONTRACT,
+            znn(),
+            I512::ZERO,
+            activate,
+            CONFIRM_TIMEOUT,
+        )
+        .await?;
+    let enforced = cluster.wait_spork(&id, true).await?;
+    println!("  The spork {id} counts from h={enforced} on.");
+    wait_for_the_end(cluster, phase, enforced, &id).await?;
+    cluster.assert_validators_same_state(phase, "halted")?;
+
+    println!("  All six are started again...");
+    cluster.stop_all();
+    cluster.start_all()?;
+    wait_for_the_end(cluster, phase, enforced, &id).await?;
+    cluster.assert_validators_same_state(phase, "halted-again")?;
+    println!("  [OK] All six halted at h={}, twice.", enforced - 1);
     cluster.stop_all();
     Ok(())
 }

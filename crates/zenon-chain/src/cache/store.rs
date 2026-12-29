@@ -233,7 +233,7 @@ impl<'a> CacheView<'a> {
         detailed: &DetailedMomentum,
         nom_patch: &Patch,
     ) -> Result<Patch, ChainError> {
-        if detailed.account_blocks.is_empty() {
+        if detailed.account_blocks.is_empty() && nom_patch.is_empty() {
             return Ok(Patch::new());
         }
         let view = self.view;
@@ -372,7 +372,7 @@ impl CacheStore {
         detailed: &DetailedMomentum,
         changes: &Patch,
     ) -> Result<Patch, ChainError> {
-        if detailed.account_blocks.is_empty() {
+        if detailed.account_blocks.is_empty() && changes.is_empty() {
             return Ok(Patch::new());
         }
         let mut extractor = CacheExtractor::from_reader(self, detailed.momentum.height);
@@ -491,8 +491,10 @@ mod tests {
     use zenon_common::encoding::hex::{decode_hex, encode_hex};
     use zenon_common::errors::expect_string;
     use zenon_common::storage::{KvError, KvIter as StorageKvIter, KvWrite, MemKv};
-    use zenon_common::types::{Hash, SPORK_CONTRACT};
-    use zenon_nom::{AccountBlock, Momentum};
+    use zenon_common::types::{Hash, SPORK_CONTRACT, TOKEN_CONTRACT};
+    use zenon_nom::{
+        AccountBlock, Momentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+    };
     use zenon_store::{MomentumCommitInput, StoreConfig, VersionedStore};
 
     use super::*;
@@ -947,6 +949,33 @@ mod tests {
         ext3.extract_patch(&p3).unwrap();
         commit_cache_patch(&mut store, mock_identifier(3), ext3.patch);
 
+        let cs3 = CacheStore::try_open_frontier(mock_identifier(3), store.frontier_view())
+            .unwrap()
+            .unwrap();
+        // A send in a contract receive that names Alice prunes nothing (`extractAccountAcks` of
+        // go-zenon-v1 gives no account for these blocks): Alice may still acknowledge h=1.
+        let send = AccountBlock {
+            block_type: BLOCK_TYPE_CONTRACT_SEND,
+            address: alice,
+            momentum_acknowledged: mock_identifier(3),
+            ..Default::default()
+        };
+        let receive = AccountBlock {
+            block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+            address: TOKEN_CONTRACT,
+            momentum_acknowledged: mock_identifier(3),
+            descendant_blocks: vec![send].into(),
+            ..Default::default()
+        };
+        let at_height_4 = Momentum {
+            height: 4,
+            hash: mock_identifier(4).hash,
+            ..Default::default()
+        };
+        let detailed = DetailedMomentum::new(at_height_4, vec![receive]);
+        let patch = cs3.extract_momentum(&detailed, &Patch::new()).unwrap();
+        assert!(patch.is_empty());
+
         // h=4: Alice submits block acknowledging h=3 -> prunes h=1 and h=2, MUST keep h=3 zero-shadow!
         let detailed4 = DetailedMomentum::new(
             Momentum {
@@ -960,9 +989,6 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let cs3 = CacheStore::try_open_frontier(mock_identifier(3), store.frontier_view())
-            .unwrap()
-            .unwrap();
         let patch4 = cs3.extract_momentum(&detailed4, &Patch::new()).unwrap();
         commit_cache_patch(&mut store, mock_identifier(4), patch4);
 

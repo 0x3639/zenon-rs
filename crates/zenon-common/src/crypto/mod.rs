@@ -17,13 +17,13 @@ use k256::ecdsa::{
     RecoveryId, Signature as SecpSignature, SigningKey as SecpSigningKey,
     VerifyingKey as SecpVerifyingKey,
 };
+use k256::elliptic_curve::group::prime::PrimeCurveAffine;
+use k256::elliptic_curve::ops::{LinearCombination, Reduce};
+use k256::elliptic_curve::point::AffineCoordinates;
 use k256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use k256::elliptic_curve::PrimeField;
-use k256::schnorr::{
-    Signature as SchnorrSignature, SigningKey as SchnorrSigningKey,
-    VerifyingKey as SchnorrVerifyingKey,
-};
-use k256::{AffinePoint, EncodedPoint, ProjectivePoint, Scalar};
+use k256::schnorr::{SigningKey as SchnorrSigningKey, VerifyingKey as SchnorrVerifyingKey};
+use k256::{AffinePoint, EncodedPoint, FieldBytes, ProjectivePoint, Scalar, U256};
 use sha2::{Digest as _, Sha256};
 use sha3::{Keccak256, Sha3_256};
 
@@ -492,12 +492,33 @@ pub fn bip340_parse_pubkey(x_only_32: &[u8]) -> Result<SchnorrVerifyingKey, Cryp
     SchnorrVerifyingKey::from_bytes(x_only_32).map_err(|_| CryptoError::InvalidBip340PubKey)
 }
 
+/// What to do with a BIP-340 challenge hash that is not below the secp256k1 group order `n`.
+///
+/// The two rules differ for about one signature in 2^128.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bip340Challenge {
+    /// Refuse the signature, as `btcec/v2/schnorr` does.
+    RejectOversized,
+    /// Reduce the hash modulo `n`, as BIP-340 specifies.
+    ReduceModN,
+}
+
 /// Verifies a 64-byte BIP-340 Schnorr signature over a **raw 32-byte message digest**
-/// without double-hashing (`VerifyingKey::verify_raw`), matching `btcec/v2/schnorr` (T2).
+/// without double-hashing, reducing the challenge hash modulo `n`.
 pub fn bip340_verify_raw(
     msg_32: &[u8],
     pub_key_32: &[u8],
     sig_64: &[u8],
+) -> Result<(), CryptoError> {
+    bip340_verify_raw_with_mode(msg_32, pub_key_32, sig_64, Bip340Challenge::ReduceModN)
+}
+
+/// [`bip340_verify_raw`] with an explicit rule for challenge hashes `>= n`.
+pub fn bip340_verify_raw_with_mode(
+    msg_32: &[u8],
+    pub_key_32: &[u8],
+    sig_64: &[u8],
+    mode: Bip340Challenge,
 ) -> Result<(), CryptoError> {
     if msg_32.len() != 32 {
         return Err(CryptoError::InvalidMessageLength {
@@ -511,11 +532,60 @@ pub fn bip340_verify_raw(
             got: sig_64.len(),
         });
     }
-    let sig =
-        SchnorrSignature::try_from(sig_64).map_err(|_| CryptoError::InvalidBip340Signature)?;
-    let vk = bip340_parse_pubkey(pub_key_32)?;
-    vk.verify_raw(msg_32, &sig)
-        .map_err(|_| CryptoError::InvalidBip340Signature)
+    let tag = Sha256::digest(b"BIP0340/challenge");
+    let challenge = Sha256::new()
+        .chain_update(tag)
+        .chain_update(tag)
+        .chain_update(&sig_64[..32])
+        .chain_update(pub_key_32)
+        .chain_update(msg_32)
+        .finalize();
+    bip340_verify_with_challenge(pub_key_32, sig_64, &challenge.into(), mode)
+}
+
+/// Verifies a BIP-340 signature against an explicit challenge hash.
+///
+/// Separate from [`bip340_verify_raw_with_mode`] because no known message hashes to a challenge
+/// `>= n`, so the two rules can only be tested by supplying one.
+pub fn bip340_verify_with_challenge(
+    pub_key_32: &[u8],
+    sig_64: &[u8],
+    challenge: &[u8; 32],
+    mode: Bip340Challenge,
+) -> Result<(), CryptoError> {
+    if sig_64.len() != 64 {
+        return Err(CryptoError::InvalidSignatureLength {
+            expected: 64,
+            got: sig_64.len(),
+        });
+    }
+    let mut s_bytes = [0u8; 32];
+    s_bytes.copy_from_slice(&sig_64[32..]);
+    let s = Option::<Scalar>::from(Scalar::from_repr(s_bytes.into()))
+        .ok_or(CryptoError::InvalidBip340Signature)?;
+    let pub_key = bip340_parse_pubkey(pub_key_32)?;
+    let challenge = FieldBytes::from(*challenge);
+    let e = match mode {
+        Bip340Challenge::RejectOversized => Option::<Scalar>::from(Scalar::from_repr(challenge))
+            .ok_or(CryptoError::InvalidBip340Signature)?,
+        Bip340Challenge::ReduceModN => <Scalar as Reduce<U256>>::reduce_bytes(&challenge),
+    };
+
+    let nonce = ProjectivePoint::lincomb(
+        &ProjectivePoint::GENERATOR,
+        &s,
+        &ProjectivePoint::from(*pub_key.as_affine()),
+        &-e,
+    )
+    .to_affine();
+    // `x()` is canonical, so an `r` at or above the field prime never matches.
+    if bool::from(nonce.is_identity())
+        || bool::from(nonce.y_is_odd())
+        || nonce.x()[..] != sig_64[..32]
+    {
+        return Err(CryptoError::InvalidBip340Signature);
+    }
+    Ok(())
 }
 
 /// Alias for [`bip340_verify_raw`] matching v2 naming (`crypto::schnorr_verify_raw`).

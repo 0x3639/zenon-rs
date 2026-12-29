@@ -7,7 +7,7 @@
 //! - `PillarEpochHistory` (LE epoch keys)
 //! - Legacy secp256k1 swap signature verification & key-id derivation (`RegisterLegacy`)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{
@@ -17,7 +17,7 @@ use zenon_abi::constants::{
 use zenon_abi::definition::{
     self, DefinitionError, DelegationInfo, LegacyRegisterParam, PillarEpochHistory,
     PillarEpochTerms, PillarInfo, ProducingPillar, RegisterParam, RewardDeposit, ABI_PILLARS,
-    ABI_TOKEN, ANY_PILLAR_TYPE, BURN_METHOD_NAME, LEGACY_PILLAR_TYPE, NORMAL_PILLAR_TYPE,
+    ABI_TOKEN, BURN_METHOD_NAME, LEGACY_PILLAR_TYPE, NORMAL_PILLAR_TYPE,
 };
 use zenon_abi::GoString;
 use zenon_common::ascii::is_valid_pillar_name;
@@ -37,6 +37,7 @@ use zenon_nom::{AccountBlock, Momentum as NomMomentum, BLOCK_TYPE_CONTRACT_SEND}
 
 use crate::embedded::implementation::common::{
     add_reward, check_and_consume_qsr, check_and_perform_update, check_and_perform_update_epoch,
+    fits_u256,
 };
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
@@ -368,7 +369,12 @@ impl EmbeddedMethod for LegacyRegisterMethod {
             Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
-        legacy_entry.pillar_count = legacy_entry.pillar_count.saturating_sub(1);
+        if legacy_entry.pillar_count == 0 && ctx.is_dynamic_plasma_spork_enforced()? {
+            return Err(VmError::NotEnoughSlots.into());
+        }
+
+        // Before the spork an empty entry wraps to 255 slots, as in Go (go-zenon-v1 #161).
+        legacy_entry.pillar_count = legacy_entry.pillar_count.wrapping_sub(1);
         if legacy_entry.pillar_count == 0 {
             legacy_entry
                 .delete(&mut ctx.storage_mut())
@@ -554,27 +560,49 @@ fn epoch_reward_split(
     })
 }
 
+/// Settles `epoch` for every pillar in its consensus statistics (`pillar.settlePillarEpoch` in
+/// go-zenon-v1).
 fn compute_detailed_pillar_reward(ctx: &mut EmbeddedVmCtx<'_>, epoch: u64) -> ExecResult<()> {
-    let pillar_reward = compute_pillars_reward_for_epoch(ctx, epoch)?;
-
-    let mut to_give: HashMap<String, I512> = HashMap::new();
-    let pillar_infos = definition::get_pillars_list(&ctx.storage(), false, ANY_PILLAR_TYPE)
-        .map_err(ExecError::from_dwe_def)?;
+    let Some(stats) = ctx.epoch_stats(epoch)? else {
+        // Missing statistics abort the block before DynamicPlasmaSpork and revert the call after
+        // it (go-zenon-v1 #165).
+        const MISSING: &str = "pillar: nil epoch stats";
+        return Err(if ctx.is_dynamic_plasma_spork_enforced()? {
+            ExecError::revert_msg(MISSING)
+        } else {
+            ExecError::vm_panic(MISSING)
+        });
+    };
+    let details = ctx.get_pillar_delegations_by_epoch(epoch)?;
+    let unknown = details
+        .keys()
+        .filter(|name| !stats.pillars.contains_key(*name))
+        .min();
+    if let Some(name) = unknown {
+        return Err(ExecError::revert_msg(format!(
+            "pillar {name} in delegations missing from epoch stats"
+        )));
+    }
 
     let terms_enforced = ctx.is_epoch_reward_terms_spork_enforced()?;
-    let mut splits: HashMap<String, RewardSplit> = HashMap::with_capacity(pillar_infos.len());
-
-    // Record pillar percentages in DB for historic reasons.
-    for pillar in &pillar_infos {
-        let name_str = String::from_utf8_lossy(pillar.name.as_bytes()).into_owned();
-        let Some(reward) = pillar_reward.get(&name_str) else {
-            // Pillar registered in later epochs.
-            continue;
+    let i512_100 = I512::from_u64(100);
+    // Settle in name order so that the first failure is the same on every node.
+    let mut names: Vec<&String> = stats.pillars.keys().collect();
+    names.sort();
+    for name in names {
+        let pillar = match definition::get_pillar_info(&ctx.storage(), name) {
+            Ok(pillar) => pillar,
+            Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
+                return Err(ExecError::revert_msg(format!(
+                    "pillar {name} missing from storage"
+                )));
+            }
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
+        let reward = compute_pillar_reward_for_epoch(&stats, name, ctx.params())?;
+        let split = epoch_reward_split(ctx, terms_enforced, &pillar, epoch)?;
 
-        let split = epoch_reward_split(ctx, terms_enforced, pillar, epoch)?;
-        splits.insert(name_str, split);
-
+        // Record pillar percentages in DB for historic reasons.
         PillarEpochHistory {
             name: pillar.name.clone(),
             epoch,
@@ -586,17 +614,7 @@ fn compute_detailed_pillar_reward(ctx: &mut EmbeddedVmCtx<'_>, epoch: u64) -> Ex
         }
         .save(&mut ctx.storage_mut())
         .map_err(ExecError::from_dwe_def)?;
-    }
 
-    let i512_100 = I512::from_u64(100);
-    for pillar in &pillar_infos {
-        let name_str = String::from_utf8_lossy(pillar.name.as_bytes()).into_owned();
-        let Some(reward) = pillar_reward.get(&name_str) else {
-            // Pillar registered in later epochs.
-            continue;
-        };
-
-        let split = splits[&name_str];
         // toGive = (split.giveBlock * reward.BlockReward + split.giveDelegate * reward.DelegationReward) / 100
         let block_part = I512::from_u64(u64::from(split.give_block))
             .checked_mul(reward.block_reward)
@@ -604,79 +622,44 @@ fn compute_detailed_pillar_reward(ctx: &mut EmbeddedVmCtx<'_>, epoch: u64) -> Ex
         let del_part = I512::from_u64(u64::from(split.give_delegate))
             .checked_mul(reward.delegation_reward)
             .ok_or_else(|| ExecError::vm_panic("pillar delegation reward split overflow"))?;
-        let to_give_n = block_part
+        let to_backers = block_part
             .checked_add(del_part)
             .ok_or_else(|| ExecError::vm_panic("pillar reward split sum overflow"))?
             .trunc_div(i512_100)
             .ok_or_else(|| ExecError::vm_panic("pillar reward split division by zero"))?;
-
         // Rewards to pillar: total - toGive.
         let pillar_znn = reward
             .total_reward
-            .checked_sub(to_give_n)
+            .checked_sub(to_backers)
             .ok_or_else(|| ExecError::vm_panic("pillar reward remainder underflow"))?;
-        add_reward(
-            ctx,
-            epoch,
-            &RewardDeposit {
-                address: pillar.reward_withdraw_address,
-                znn: pillar_znn,
-                qsr: I512::ZERO,
-            },
-        )?;
-        to_give.insert(name_str, to_give_n);
-    }
 
-    if to_give.len() != pillar_reward.len() {
-        return Err(ExecError::revert_msg(format!(
-            "some pillar rewards were not distributed. toGive {} all {} registered pillars {}",
-            to_give.len(),
-            pillar_reward.len(),
-            pillar_infos.len()
-        )));
-    }
-
-    // Add rewards to backers (iterate deterministically by pillar name & backer address).
-    let details = ctx.get_pillar_delegations_by_epoch(epoch)?;
-    let ordered_details: BTreeMap<_, _> = details.into_iter().collect();
-    for pillar_detail in ordered_details.values() {
-        let Some(&to_backers) = to_give.get(&pillar_detail.delegation.name) else {
-            return Err(ExecError::revert_msg(format!(
-                "can't find amount to backers for pillar {}",
-                pillar_detail.delegation.name
-            )));
-        };
-
+        let detail = details.get(name);
         let mut backers_amount = I512::ZERO;
-        for &amount in pillar_detail.backers.values() {
+        for &amount in detail.iter().flat_map(|d| d.backers.values()) {
             backers_amount = backers_amount
                 .checked_add(amount)
                 .ok_or_else(|| ExecError::vm_panic("pillar backers_amount sum overflow"))?;
         }
 
-        // No weight: all rewards go to pillar reward address.
+        // No weight: all rewards go to the pillar reward address. Before DynamicPlasmaSpork a
+        // pillar without any delegation entry loses the backers' part (go-zenon-v1 #165).
         if backers_amount.is_zero() {
-            for pillar in &pillar_infos {
-                if pillar.name.as_bytes() == pillar_detail.delegation.name.as_bytes() {
-                    add_reward(
-                        ctx,
-                        epoch,
-                        &RewardDeposit {
-                            address: pillar.reward_withdraw_address,
-                            znn: to_backers,
-                            qsr: I512::ZERO,
-                        },
-                    )?;
-                    break;
-                }
-            }
+            let znn = if detail.is_some() || ctx.is_dynamic_plasma_spork_enforced()? {
+                pillar_znn
+                    .checked_add(to_backers)
+                    .ok_or_else(|| ExecError::vm_panic("pillar total reward overflow"))?
+            } else {
+                pillar_znn
+            };
+            pay_pillar_share(ctx, epoch, pillar.reward_withdraw_address, znn)?;
             continue;
         }
+        pay_pillar_share(ctx, epoch, pillar.reward_withdraw_address, pillar_znn)?;
 
         // Distribute proportionally to backers using exact U768 product (`to_backers * amount`
         // can reach up to 512 bits per `docs/NUMERIC_BOUNDS.md` rows #148–#151).
         let denom_u768: U768 = backers_amount.mag.widen::<12>();
-        let ordered_backers: BTreeMap<_, _> = pillar_detail.backers.iter().collect();
+        let ordered_backers: BTreeMap<_, _> = detail.iter().flat_map(|d| &d.backers).collect();
         for (&address, &amount) in ordered_backers {
             let num_u768 = to_backers
                 .mag
@@ -691,38 +674,33 @@ fn compute_detailed_pillar_reward(ctx: &mut EmbeddedVmCtx<'_>, epoch: u64) -> Ex
                 .ok_or_else(|| ExecError::vm_panic("pillar backer reward exceeds U512"))?;
             let to_backer =
                 I512::from_parts(to_backers.neg ^ amount.neg ^ backers_amount.neg, q_u512);
-            add_reward(
-                ctx,
-                epoch,
-                &RewardDeposit {
-                    address,
-                    znn: to_backer,
-                    qsr: I512::ZERO,
-                },
-            )?;
+            pay_pillar_share(ctx, epoch, address, to_backer)?;
         }
     }
 
     Ok(())
 }
 
-fn compute_pillars_reward_for_epoch(
-    ctx: &EmbeddedVmCtx<'_>,
+/// Credits one ZNN share of a pillar settlement, reverting the call when the share does not fit
+/// in 256 bits (`common.FromBigInt`, on both sides of DynamicPlasmaSpork).
+fn pay_pillar_share(
+    ctx: &mut EmbeddedVmCtx<'_>,
     epoch: u64,
-) -> ExecResult<HashMap<String, PillarEpochReward>> {
-    let detail_list = ctx
-        .epoch_stats(epoch)?
-        .ok_or_else(|| ExecError::vm_panic(format!("epoch stats missing for epoch {epoch}")))?;
-
-    let mut pillar_names: Vec<&String> = detail_list.pillars.keys().collect();
-    pillar_names.sort();
-
-    let mut reward_map = HashMap::with_capacity(detail_list.pillars.len());
-    for name in pillar_names {
-        let reward = compute_pillar_reward_for_epoch(&detail_list, name, ctx.params())?;
-        reward_map.insert(name.clone(), reward);
+    address: Address,
+    znn: I512,
+) -> ExecResult<()> {
+    if !fits_u256(&znn) {
+        return Err(ExecError::revert_msg("uint256 overflow"));
     }
-    Ok(reward_map)
+    add_reward(
+        ctx,
+        epoch,
+        &RewardDeposit {
+            address,
+            znn,
+            qsr: I512::ZERO,
+        },
+    )
 }
 
 fn compute_pillar_reward_for_epoch(
@@ -742,6 +720,8 @@ fn compute_pillar_reward_for_epoch(
         return Ok(reward);
     };
     reward.weight = self_detail.weight;
+    reward.produced_block_num = self_detail.block_num as i32;
+    reward.expected_block_num = self_detail.expected_block_num as i32;
     if self_detail.expected_block_num == 0 {
         return Ok(reward);
     }
@@ -783,8 +763,6 @@ fn compute_pillar_reward_for_epoch(
         .block_reward
         .checked_add(reward.delegation_reward)
         .ok_or_else(|| ExecError::vm_panic("pillar total reward overflow"))?;
-    reward.produced_block_num = self_detail.block_num as i32;
-    reward.expected_block_num = self_detail.expected_block_num as i32;
 
     zdebug!(target: targets::EMBEDDED, &format!("computed pillar-reward: contract=pillar epoch={} pillar_name={} block_reward={} delegation_reward={} total_weight={} self_weight={}", detail.epoch, name, reward.block_reward, reward.delegation_reward, detail.total_weight, self_detail.weight));
     Ok(reward)
@@ -1173,7 +1151,7 @@ mod tests {
         pillar_reward_per_momentum, MAX_REWARD_EPOCHS_PER_CALL, REWARD_TIME_LIMIT,
     };
     use zenon_abi::definition::{
-        LastEpochUpdate, LegacyPillarEntry, QsrDeposit, DELEGATE_METHOD_NAME,
+        LastEpochUpdate, LegacyPillarEntry, QsrDeposit, ANY_PILLAR_TYPE, DELEGATE_METHOD_NAME,
         LEGACY_REGISTER_METHOD_NAME, REGISTER_METHOD_NAME, REVOKE_METHOD_NAME,
         UNDELEGATE_METHOD_NAME, UPDATE_PILLAR_METHOD_NAME,
     };
@@ -2342,5 +2320,34 @@ mod tests {
             .receive_block(&mut h.ctx, &del_blk)
             .unwrap_err()
             .is_vm_error(VmError::NotActive));
+    }
+
+    /// The history shows the statistics as they are, also for a pillar no slot was given to
+    /// (`settlePillarEpoch`, go-zenon-v1 `pillar/update.go`).
+    #[test]
+    fn a_pillar_without_an_expected_block_keeps_its_statistics() {
+        let stats = EpochStats {
+            epoch: 0,
+            pillars: HashMap::from([(
+                "P1".to_owned(),
+                EpochPillarStats {
+                    epoch: 0,
+                    block_num: 7,
+                    expected_block_num: 0,
+                    weight: I512::from_u64(400),
+                    name: "P1".to_owned(),
+                },
+            )]),
+            total_weight: I512::from_u64(500),
+            total_blocks: 7,
+        };
+        let reward =
+            compute_pillar_reward_for_epoch(&stats, "P1", &ProtocolParams::default()).unwrap();
+        assert_eq!(
+            (reward.produced_block_num, reward.expected_block_num),
+            (7, 0)
+        );
+        assert_eq!(reward.weight, I512::from_u64(400));
+        assert!(reward.total_reward.is_zero());
     }
 }

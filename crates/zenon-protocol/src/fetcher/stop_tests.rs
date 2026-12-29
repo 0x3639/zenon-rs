@@ -1,356 +1,165 @@
-//! 1:1 port of Go `protocol/fetcher/fetcher_stop_test.go`.
+//! `Fetcher::stop` waits for the work in progress: the owner tears the chain down
+//! right after it.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{oneshot, Notify};
-use tokio::time::Instant;
-use zenon_common::types::ZERO_HASH;
-use zenon_nom::DetailedMomentum;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 
-use super::test_util::{detailed, new_test_momentum, noop_requester};
-use super::Fetcher;
+use super::test_util::{eventually, hash, peer, Env};
+use super::{EXPIRY_INTERVAL, FETCH_TIMEOUT};
 use crate::error::ProtocolError;
 
-/// A blocking gate for synchronous callbacks: records entry (notifying async
-/// waiters) and blocks the callback thread until `release` is called.
+/// Holds a callback until the test releases it.
+#[derive(Default)]
 struct Gate {
     entered: AtomicBool,
-    notify: Notify,
-    released: (Mutex<bool>, Condvar),
+    released: Mutex<bool>,
+    changed: Condvar,
 }
 
 impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: AtomicBool::new(false),
-            notify: Notify::new(),
-            released: (Mutex::new(false), Condvar::new()),
-        })
-    }
-
-    fn enter_and_wait(&self) {
-        if !self.entered.swap(true, Ordering::AcqRel) {
-            self.notify.notify_waiters();
-        }
-        let mut released = self.released.0.lock().unwrap();
+    fn pass(&self) {
+        self.entered.store(true, Ordering::SeqCst);
+        let mut released = self.released.lock().unwrap();
         while !*released {
-            released = self.released.1.wait(released).unwrap();
+            released = self.changed.wait(released).unwrap();
         }
     }
 
     fn release(&self) {
-        *self.released.0.lock().unwrap() = true;
-        self.released.1.notify_all();
+        *self.released.lock().unwrap() = true;
+        self.changed.notify_all();
     }
 
-    async fn wait_entered(&self, what: &str) {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let notified = self.notify.notified();
-                if self.entered.load(Ordering::Acquire) {
-                    return;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{what} was not reached"));
+    async fn entered(&self) {
+        eventually("the callback", || self.entered.load(Ordering::SeqCst)).await;
     }
 }
 
-/// Drives a started `Fetcher` through the public API with gated callbacks, so
-/// a test can hold an import at a chosen point and watch what `stop` does
-/// meanwhile.
-struct StopHarness {
-    f: Arc<Fetcher>,
-    child: Arc<DetailedMomentum>,
-    get_block: Arc<Gate>,
-    verify: Arc<Gate>,
-    height: Arc<Gate>,
-    insert: Arc<Gate>,
-    broadcast: Arc<Gate>,
-    inserted: Arc<AtomicI32>,
-    broadcasted: Arc<AtomicI32>,
-}
-
-impl Drop for StopHarness {
-    fn drop(&mut self) {
-        // Release every gate so a failed test cannot leave the fetcher's tasks
-        // parked.
-        self.release_all();
-    }
-}
-
-impl StopHarness {
-    fn new(parent_known: bool, gate_height: bool) -> Self {
-        let parent_m = new_test_momentum(1, ZERO_HASH);
-        let child_m = new_test_momentum(2, parent_m.hash);
-        let parent_hash = parent_m.hash;
-        let parent = detailed(parent_m);
-        let child = detailed(child_m);
-
-        let get_block = Gate::new();
-        let verify = Gate::new();
-        let height = Gate::new();
-        let insert = Gate::new();
-        let broadcast = Gate::new();
-        let inserted = Arc::new(AtomicI32::new(0));
-        let broadcasted = Arc::new(AtomicI32::new(0));
-
-        let g_get = Arc::clone(&get_block);
-        let g_verify = Arc::clone(&verify);
-        let g_height = Arc::clone(&height);
-        let g_insert = Arc::clone(&insert);
-        let g_bcast = Arc::clone(&broadcast);
-        let parent_cb = Arc::clone(&parent);
-        let inserted_cb = Arc::clone(&inserted);
-        let broadcasted_cb = Arc::clone(&broadcasted);
-
-        let f = Arc::new(Fetcher::new(
-            Arc::new(move |hash| {
-                if hash == parent_hash {
-                    g_get.enter_and_wait();
-                    if parent_known {
-                        return Some(Arc::clone(&parent_cb));
-                    }
-                }
-                None
-            }),
-            Arc::new(move |_| {
-                g_verify.enter_and_wait();
-                Ok(())
-            }),
-            Arc::new(move |_, _| {
-                g_bcast.enter_and_wait();
-                broadcasted_cb.store(1, Ordering::SeqCst);
-            }),
-            Arc::new(move || {
-                if gate_height {
-                    g_height.enter_and_wait();
-                }
-                1
-            }),
-            Arc::new(move |momentums| {
-                g_insert.enter_and_wait();
-                inserted_cb.store(1, Ordering::SeqCst);
-                (momentums.len(), None)
-            }),
-            Arc::new(|_| {}),
-            None,
-        ));
-
-        Self {
-            f,
-            child,
-            get_block,
-            verify,
-            height,
-            insert,
-            broadcast,
-            inserted,
-            broadcasted,
-        }
-    }
-
-    fn release_all(&self) {
-        self.verify.release();
-        self.get_block.release();
-        self.height.release();
-        self.insert.release();
-        self.broadcast.release();
-    }
-}
-
-/// Calls `stop` on another task and returns a receiver resolved when it has
-/// returned.
-fn stop_async(f: &Arc<Fetcher>) -> oneshot::Receiver<()> {
-    let (tx, rx) = oneshot::channel();
-    let f = Arc::clone(f);
-    tokio::spawn(async move {
-        f.stop().await;
-        let _ = tx.send(());
+/// Requires a concurrent `stop` to wait until `gate` is released.
+async fn stop_waits(e: &Env, gate: &Gate) {
+    gate.entered().await;
+    let mut stopped: JoinHandle<()> = tokio::spawn({
+        let f = Arc::clone(&e.f);
+        async move { f.stop().await }
     });
-    rx
+    let early = timeout(Duration::from_millis(150), &mut stopped).await;
+    gate.release();
+    assert!(early.is_err(), "stop returned while work was in progress");
+    timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("stop did not return after the release")
+        .unwrap();
 }
 
-async fn must_not_return(stopped: &mut oneshot::Receiver<()>, what: &str) {
-    tokio::select! {
-        _ = &mut *stopped => panic!("Stop returned while {what}"),
-        () = tokio::time::sleep(Duration::from_millis(150)) => {}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_waits_for_an_import() {
+    let gate = Arc::new(Gate::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let e = Env::with_import({
+        let (gate, done) = (Arc::clone(&gate), Arc::clone(&done));
+        Arc::new(move |_, _| {
+            gate.pass();
+            done.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    e.f.start();
+    e.f.enqueue(&peer(1), e.child(hash(1))).unwrap();
+    stop_waits(&e, &gate).await;
+    assert!(done.load(Ordering::SeqCst));
+    // What follows the import is part of it.
+    assert_eq!(*e.imported.lock().unwrap(), [hash(1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_waits_for_an_import_that_fails() {
+    let gate = Arc::new(Gate::default());
+    let e = Env::with_import({
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_, _| {
+            gate.pass();
+            Err(ProtocolError::msg("unknown parent"))
+        })
+    });
+    e.f.start();
+    e.f.enqueue_requested(&peer(1), e.child(hash(1))).unwrap();
+    stop_waits(&e, &gate).await;
+    assert_eq!(e.failures.lock().unwrap().len(), 1);
+}
+
+/// Imports still queued when `stop` is called are not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_leaves_queued_momentums_alone() {
+    let gate = Arc::new(Gate::default());
+    let e = Env::with_import({
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_, _| {
+            gate.pass();
+            Ok(())
+        })
+    });
+    e.f.start();
+    let (_, dms) = e.chain(3, 1, 0);
+    for dm in dms {
+        e.f.enqueue(&peer(1), dm).unwrap();
     }
+    stop_waits(&e, &gate).await;
+    assert_eq!(*e.imported.lock().unwrap(), [hash(1)]);
+    assert_eq!(e.f.queued_len(), 2);
 }
 
-async fn must_return(stopped: oneshot::Receiver<()>, what: &str) {
-    tokio::time::timeout(Duration::from_secs(3), stopped)
-        .await
-        .unwrap_or_else(|_| panic!("Stop did not return after {what}"))
-        .expect("stop task dropped unexpectedly");
-}
-
-/// `stop` must not return while an import is still being verified: the import
-/// goes on to `insert_chain`, which must not run after the fetcher's owner has
-/// moved on to tearing the chain down.
+/// The expiry sweep reads the store, so it must end before the owner goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_waits_for_an_import_still_in_verification() {
-    let h = StopHarness::new(true, false);
-    h.get_block.release();
-    h.insert.release();
-    h.broadcast.release();
-    h.f.start();
-    h.f.enqueue("peer", Arc::clone(&h.child))
-        .await
-        .expect("enqueue failed");
-    h.verify.wait_entered("verifyBlock").await;
-
-    let mut stopped = stop_async(&h.f);
-    must_not_return(&mut stopped, "the import was still in verification").await;
-
-    h.verify.release();
-    must_return(stopped, "the verification was released").await;
-    assert_eq!(
-        h.inserted.load(Ordering::SeqCst),
-        1,
-        "the released import did not reach insertChain before Stop returned"
-    );
+async fn stop_waits_for_the_expiry_sweep() {
+    let gate = Arc::new(Gate::default());
+    let e = Env::new();
+    e.notify(&peer(1), &[hash(1)]).await;
+    e.notify(&peer(2), &[hash(1)]).await;
+    e.on_lookup({
+        let gate = Arc::clone(&gate);
+        move |_| gate.pass()
+    });
+    e.clock.advance(FETCH_TIMEOUT);
+    e.f.start();
+    sleep(EXPIRY_INTERVAL).await;
+    stop_waits(&e, &gate).await;
 }
 
-/// The same with the import held inside `insert_chain`, the call the owner
-/// most needs to see finished before it tears the chain down.
+/// A write stuck in the transport does not hold up `stop`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_waits_for_an_import_still_in_insert_chain() {
-    let h = StopHarness::new(true, false);
-    h.get_block.release();
-    h.verify.release();
-    h.broadcast.release();
-    h.f.start();
-    h.f.enqueue("peer", Arc::clone(&h.child))
+async fn stop_abandons_a_stuck_write() {
+    let e = Env::new();
+    let _held = e.rec.gate(&peer(1));
+    e.f.start();
+    e.f.notify(&peer(1), &[hash(1)]);
+    e.rec.entered().await;
+    timeout(Duration::from_secs(5), e.f.stop())
         .await
-        .expect("enqueue failed");
-    h.insert.wait_entered("insertChain").await;
-
-    let mut stopped = stop_async(&h.f);
-    must_not_return(&mut stopped, "the import was still in insertChain").await;
-
-    h.insert.release();
-    must_return(stopped, "the insert was released").await;
-    assert_eq!(
-        h.inserted.load(Ordering::SeqCst),
-        1,
-        "insertChain did not complete before Stop returned"
-    );
-}
-
-/// The broadcast that follows a successful import is part of the import's
-/// lifetime too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_waits_for_the_broadcast_of_an_imported_block() {
-    let h = StopHarness::new(true, false);
-    h.get_block.release();
-    h.verify.release();
-    h.insert.release();
-    h.f.start();
-    h.f.enqueue("peer", Arc::clone(&h.child))
-        .await
-        .expect("enqueue failed");
-    h.broadcast.wait_entered("broadcastBlock").await;
-
-    let mut stopped = stop_async(&h.f);
-    must_not_return(&mut stopped, "the imported block was still being broadcast").await;
-
-    h.broadcast.release();
-    must_return(stopped, "the broadcast was released").await;
-    assert_eq!(
-        h.broadcasted.load(Ordering::SeqCst),
-        1,
-        "the broadcast did not complete before Stop returned"
-    );
-}
-
-/// An import that aborts after `stop` (here: parent unknown) must still be
-/// able to finish: its completion notice has no receiver once the loop has
-/// exited, so it must not block on it, and `stop` must wait for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_releases_an_import_that_aborts_after_stop() {
-    let h = StopHarness::new(false, false);
-    h.f.start();
-    h.f.enqueue("peer", Arc::clone(&h.child))
-        .await
-        .expect("enqueue failed");
-    h.get_block.wait_entered("getBlock").await;
-
-    let mut stopped = stop_async(&h.f);
-    must_not_return(&mut stopped, "the import was still looking up its parent").await;
-
-    // Once released the import aborts (parent unknown) and must still be able
-    // to finish although the loop is gone: Stop returning is the evidence,
-    // since it joins the import.
-    h.get_block.release();
-    must_return(stopped, "the parent lookup was released").await;
-
-    // The public entry points refuse work after Stop.
-    let err =
-        h.f.enqueue("peer", Arc::clone(&h.child))
-            .await
-            .expect_err("Enqueue after Stop should fail");
-    assert!(
-        matches!(err, ProtocolError::Terminated),
-        "Enqueue after Stop: {err}, want Terminated"
-    );
-    let err =
-        h.f.notify(
-            "peer",
-            h.child.momentum.hash,
-            Instant::now(),
-            noop_requester(),
-        )
-        .await
-        .expect_err("Notify after Stop should fail");
-    assert!(
-        matches!(err, ProtocolError::Terminated),
-        "Notify after Stop: {err}, want Terminated"
-    );
-    let got = h.f.filter("peer", vec![Arc::clone(&h.child)]).await;
-    assert!(
-        got.is_empty(),
-        "Filter after Stop returned {} items",
-        got.len()
-    );
-}
-
-/// `stop` must join the event loop itself, not only the imports: a loop that
-/// is mid-iteration can still spawn an import after `stop` would otherwise
-/// have returned.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_joins_the_event_loop() {
-    let h = StopHarness::new(true, true);
-    h.f.start();
-    h.height.wait_entered("chainHeight").await;
-
-    let mut stopped = stop_async(&h.f);
-    must_not_return(&mut stopped, "the loop was still inside an iteration").await;
-
-    h.height.release();
-    must_return(stopped, "the loop iteration was released").await;
+        .expect("stop waited for the stuck write");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_idle_fetcher_stops_promptly() {
-    let h = StopHarness::new(true, false);
-    h.f.start();
-    must_return(stop_async(&h.f), "an idle start").await;
-}
+async fn stop_is_idempotent_and_prompt() {
+    timeout(Duration::from_secs(5), async {
+        let e = Env::new();
+        e.f.start();
+        e.f.start();
+        e.f.stop().await;
+        e.f.stop().await;
 
-/// Calling `stop` more than once (and even before `start`) is idempotent.
-#[tokio::test]
-async fn stop_is_idempotent() {
-    let h = StopHarness::new(true, false);
-    h.f.start();
-    h.f.stop().await;
-    h.f.stop().await;
-
-    let idle = StopHarness::new(true, false);
-    idle.f.stop().await;
-    idle.f.stop().await;
+        let idle = Env::new();
+        idle.f.stop().await;
+        idle.f.stop().await;
+        // A stopped fetcher stays stopped.
+        idle.f.start();
+        idle.f.enqueue(&peer(1), idle.child(hash(1))).unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert!(idle.imported.lock().unwrap().is_empty());
+    })
+    .await
+    .expect("stop hung");
 }

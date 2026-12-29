@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -14,16 +13,13 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
-use zenon_common::zdebug;
+use zenon_common::{zdebug, zerror};
 
-use super::server::{Conn, ConnFlag};
-use crate::discover::NodeId;
+use super::server::Conn;
+use crate::discover::{Node, NodeId};
 use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::{Peer, RemoteAddr};
-use crate::peer_error::{
-    decode_disc_reason_lenient, disc_reason_for_error, DiscReason, P2pError, PeerError,
-    PeerErrorCode,
-};
+use crate::peer_error::{decode_disc_reason_lenient, disc_reason_for_error, DiscReason, P2pError};
 pub(crate) use crate::protocol::count_matching_protocols;
 pub use crate::protocol::ProtoRw;
 use crate::protocol::{compute_matched_protocols, Cap, Protocol};
@@ -69,6 +65,7 @@ impl RlpEncode for ProtoHandshake {
     }
 }
 
+/// As go-zenon-v1 `DecodeProtoHandshake`.
 impl RlpDecode for ProtoHandshake {
     fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
         let mut payload = rlp::decode_list_payload(buf)?;
@@ -84,8 +81,14 @@ impl RlpDecode for ProtoHandshake {
         }
         let listen_port = rlp::decode_u64(&mut payload)?;
         let id = NodeId::rlp_decode(&mut payload)?;
-        if !payload.is_empty() {
-            return Err(RlpError::TrailingBytes);
+        // The error itself is not looked at: an ID that is no public key makes the hello malformed.
+        if id.pubkey().is_err() {
+            return Err(RlpError::NonCanonicalLength);
+        }
+        // Fields that a later version may add are ignored, but have to be there in full.
+        while !payload.is_empty() {
+            let extra = rlp::decode_header(&mut payload)?;
+            payload = &payload[extra.payload_len..];
         }
         Ok(Self {
             version,
@@ -97,19 +100,19 @@ impl RlpDecode for ProtoHandshake {
     }
 }
 
+/// Pongs that may wait for the writer. While there are more pings, nothing else is read.
+const PONG_QUEUE: usize = 64;
+
 /// Connected remote peer over legacy devp2p/RLPx (`OWNERSHIP.tsv` row 37, `legacy.Peer`).
 pub struct LegacyPeer {
     rw: Arc<Conn>,
     running: HashMap<String, Arc<ProtoRw>>,
     closed: CancellationToken,
-    disc_tx: mpsc::Sender<DiscReason>,
-    disc_rx: Mutex<Option<mpsc::Receiver<DiscReason>>>,
-    proto_err_tx: mpsc::Sender<P2pError>,
-    proto_err_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
-    werr_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
-    /// Coalesces multiple incoming pings into at most one pending pong reply (`cap = 1`).
-    pong_pending_tx: mpsc::Sender<()>,
-    pong_pending_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Why the session ends. There is room for one error, so the first one counts.
+    end_tx: mpsc::Sender<P2pError>,
+    end_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
+    pong_tx: mpsc::Sender<()>,
+    pong_rx: Mutex<Option<mpsc::Receiver<()>>>,
     /// Optional test channel driving periodic ping ticks instead of `PING_INTERVAL`.
     ping_rx: Mutex<Option<mpsc::Receiver<()>>>,
 }
@@ -136,16 +139,17 @@ impl fmt::Display for LegacyPeer {
 }
 
 impl LegacyPeer {
+    /// See [`Conn::listener`].
+    pub(super) fn listener(&self) -> Option<Node> {
+        self.rw.listener()
+    }
+
     pub(crate) fn new(conn: Arc<Conn>, protocols: &[Protocol]) -> Arc<Self> {
         let closed = CancellationToken::new();
-        let (werr_tx, werr_rx) = mpsc::channel(1);
-        let (disc_tx, disc_rx) = mpsc::channel(1);
-        let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
+        let (end_tx, end_rx) = mpsc::channel(1);
+        let (pong_tx, pong_rx) = mpsc::channel(PONG_QUEUE);
 
         let matched = compute_matched_protocols(protocols, &conn.caps, BASE_PROTOCOL_LENGTH);
-        let proto_err_cap = matched.len() + 2;
-        let (proto_err_tx, proto_err_rx) = mpsc::channel(proto_err_cap);
-
         let mut running = HashMap::with_capacity(matched.len());
         let writer: Arc<dyn MsgWriter> = Arc::clone(&conn.transport) as Arc<dyn MsgWriter>;
         for (name, mp) in matched {
@@ -155,7 +159,7 @@ impl LegacyPeer {
                     mp.protocol,
                     mp.offset,
                     closed.clone(),
-                    werr_tx.clone(),
+                    end_tx.clone(),
                     Arc::clone(&writer),
                 ),
             );
@@ -165,23 +169,17 @@ impl LegacyPeer {
             rw: conn,
             running,
             closed,
-            disc_tx,
-            disc_rx: Mutex::new(Some(disc_rx)),
-            proto_err_tx,
-            proto_err_rx: Mutex::new(Some(proto_err_rx)),
-            werr_rx: Mutex::new(Some(werr_rx)),
-            pong_pending_tx,
-            pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
+            end_tx,
+            end_rx: Mutex::new(Some(end_rx)),
+            pong_tx,
+            pong_rx: Mutex::new(Some(pong_rx)),
             ping_rx: Mutex::new(None),
         })
     }
 
-    pub(crate) fn is_flag(&self, flag: ConnFlag) -> bool {
-        self.rw.is(flag)
-    }
-
-    pub fn local_addr(&self) -> RemoteAddr {
-        self.rw.local_addr.clone()
+    /// Whether the peer dialed us.
+    pub fn is_inbound(&self) -> bool {
+        self.rw.inbound
     }
 
     #[cfg(test)]
@@ -189,139 +187,99 @@ impl LegacyPeer {
         *self.ping_rx.lock().await = Some(rx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_pending_pong(&self) -> bool {
-        self.pong_pending_tx.capacity() == 0
+    fn get_proto(&self, code: u64) -> Option<&Arc<ProtoRw>> {
+        self.running
+            .values()
+            .find(|p| (p.offset..p.offset + p.protocol.length).contains(&code))
     }
 
-    fn get_proto(&self, code: u64) -> Result<Arc<ProtoRw>, P2pError> {
-        for proto in self.running.values() {
-            if code >= proto.offset && code < proto.offset + proto.protocol.length {
-                return Ok(Arc::clone(proto));
-            }
-        }
-        Err(P2pError::Peer(PeerError::new(
-            PeerErrorCode::InvalidMsgCode,
-            code.to_string(),
-        )))
+    /// Ends the session with this error, unless something else has ended it.
+    fn end(&self, err: P2pError) {
+        let _ = self.end_tx.try_send(err);
     }
 
     /// Runs the peer's read loop, single-writer ping/pong loop, and matched subprotocols,
-    /// joining ALL tasks before returning the final [`DiscReason`] (`Peer.run`).
+    /// joining ALL tasks before returning the [`DiscReason`] either side gave (`legacyPeer.run`).
     pub async fn run(self: &Arc<Self>) -> DiscReason {
-        let mut disc_rx = self
-            .disc_rx
+        let mut end_rx = self
+            .end_rx
             .lock()
             .await
             .take()
             .expect("LegacyPeer::run called twice");
-        let mut proto_err_rx = self
-            .proto_err_rx
-            .lock()
-            .await
-            .take()
-            .expect("LegacyPeer::run called twice");
-        let mut werr_rx = self
-            .werr_rx
-            .lock()
-            .await
-            .take()
-            .expect("LegacyPeer::run called twice");
-        let pong_pending_rx = self
-            .pong_pending_rx
+        let pong_rx = self
+            .pong_rx
             .lock()
             .await
             .take()
             .expect("LegacyPeer::run called twice");
         let ping_rx = self.ping_rx.lock().await.take();
-
-        let (read_err_tx, mut read_err_rx) = mpsc::channel::<P2pError>(1);
         let mut tasks = JoinSet::new();
 
-        // Spawn readLoop
-        {
-            let me = Arc::clone(self);
-            tasks.spawn(async move {
-                me.read_loop(read_err_tx).await;
-            });
-        }
+        let me = Arc::clone(self);
+        tasks.spawn(async move {
+            let err = me.read_loop().await;
+            me.end(err);
+        });
 
-        // Spawn single-writer pingLoop
-        {
-            let me = Arc::clone(self);
-            tasks.spawn(async move {
-                me.ping_loop(pong_pending_rx, ping_rx).await;
-            });
-        }
+        let me = Arc::clone(self);
+        tasks.spawn(async move {
+            if let Err(err) = me.ping_loop(pong_rx, ping_rx).await {
+                me.end(err);
+            }
+        });
 
-        // Spawn matched protocol handlers
         for proto in self.running.values() {
             let me = Arc::clone(self);
-            let proto_rw = Arc::clone(proto);
-            let run_fn = Arc::clone(&proto.protocol.run);
-            let proto_err_tx = self.proto_err_tx.clone();
+            let run = Arc::clone(&proto.protocol.run);
+            let rw = Arc::clone(proto) as Arc<dyn MsgReadWriter>;
             tasks.spawn(async move {
-                let res = (run_fn)(
-                    Arc::clone(&me) as Arc<dyn Peer>,
-                    Arc::clone(&proto_rw) as Arc<dyn MsgReadWriter>,
-                )
-                .await;
-                let err = match res {
-                    Ok(()) => P2pError::other("protocol returned"),
-                    Err(e) => e,
+                let peer = Arc::clone(&me) as Arc<dyn Peer>;
+                let reason = match run(peer, rw).await {
+                    Ok(()) => DiscReason::REQUESTED,
+                    Err(err) => {
+                        zdebug!(target: targets::P2P, peer = %me, error = %err, "protocol error");
+                        disc_reason_for_error(&err)
+                    }
                 };
-                let _ = proto_err_tx.send(err).await;
+                me.end(P2pError::Disc(reason));
             });
         }
 
-        let mut requested = false;
-        let mut reason;
-
-        tokio::select! {
-            Some(err) = werr_rx.recv() => {
-                zdebug!(target: targets::P2P, peer = %self, error = %err, "write error");
-                reason = DiscReason::NETWORK_ERROR;
-            }
-            Some(err) = read_err_rx.recv() => {
-                match err {
-                    P2pError::Disc(r) => {
-                        zdebug!(target: targets::P2P, peer = %self, reason = %r, "remote requested disconnect");
-                        requested = true;
-                        reason = r;
-                    }
-                    other => {
-                        zdebug!(target: targets::P2P, peer = %self, error = %other, "read error");
-                        reason = DiscReason::NETWORK_ERROR;
-                    }
+        let err = loop {
+            tokio::select! {
+                biased;
+                err = end_rx.recv() => break err.expect("we hold a sender"),
+                Some(ended) = tasks.join_next() => {
+                    // A task that does not panic says itself why it ends, if that ends the session.
+                    let Err(panic) = ended else { continue };
+                    zerror!(target: targets::P2P, peer = %self, error = %panic, "peer task panicked");
+                    break P2pError::Disc(DiscReason::SUBPROTOCOL_ERROR);
                 }
             }
-            Some(err) = proto_err_rx.recv() => {
-                reason = disc_reason_for_error(&err);
-                zdebug!(target: targets::P2P, peer = %self, error = %err, reason = %reason, "protocol error");
+        };
+        zdebug!(target: targets::P2P, peer = %self, error = %err, "session ends");
+        let (reason, farewell) = match err {
+            P2pError::RemoteDisc(reason) => (reason, None),
+            P2pError::Disc(reason) => (reason, Some(P2pError::Disc(reason))),
+            _ => {
+                let reason = DiscReason::NETWORK_ERROR;
+                (reason, Some(P2pError::Disc(reason)))
             }
-            Some(r) = disc_rx.recv() => {
-                zdebug!(target: targets::P2P, peer = %self, reason = %r, "locally requested disconnect");
-                reason = r;
-            }
-        }
-
-        self.rw.transport.close(Some(P2pError::Disc(reason))).await;
+        };
         self.closed.cancel();
+        self.rw.transport.close(farewell).await;
 
         // Join readLoop, pingLoop, and EVERY subprotocol task before returning.
         while tasks.join_next().await.is_some() {}
-
-        if requested {
-            reason = DiscReason::REQUESTED;
-        }
         reason
     }
 
     async fn ping_loop(
         &self,
-        mut pong_pending_rx: mpsc::Receiver<()>,
+        mut pong_rx: mpsc::Receiver<()>,
         mut custom_ping_rx: Option<mpsc::Receiver<()>>,
-    ) {
+    ) -> Result<(), P2pError> {
         let mut interval = if custom_ping_rx.is_none() {
             let mut iv = tokio::time::interval(PING_INTERVAL);
             iv.tick().await; // consume immediate tick
@@ -353,74 +311,62 @@ impl LegacyPeer {
                 tokio::select! {
                     _ = self.closed.cancelled() => PingEvent::Closed,
                     fired = &mut tick_fut => PingEvent::PingTick(fired),
-                    Some(()) = pong_pending_rx.recv() => PingEvent::Pong,
+                    Some(()) = pong_rx.recv() => PingEvent::Pong,
                 }
             };
 
             match ev {
-                PingEvent::Closed => return,
+                PingEvent::Closed => return Ok(()),
                 PingEvent::PingTick(false) => {
                     // Custom test ping channel closed; wait only for pongs or close.
                     custom_ping_rx = None;
                 }
                 PingEvent::PingTick(true) => {
-                    if let Err(err) = send_empty_list(&*self.rw.transport, PING_MSG).await {
-                        let _ = self.proto_err_tx.send(err).await;
-                        return;
-                    }
+                    send_empty_list(&*self.rw.transport, PING_MSG).await?;
                 }
                 PingEvent::Pong => {
-                    if let Err(err) = send_empty_list(&*self.rw.transport, PONG_MSG).await {
-                        let _ = self.proto_err_tx.send(err).await;
-                        return;
-                    }
+                    send_empty_list(&*self.rw.transport, PONG_MSG).await?;
                 }
             }
         }
     }
 
-    async fn read_loop(&self, errc: mpsc::Sender<P2pError>) {
+    /// Reads until something is wrong, and returns that.
+    async fn read_loop(&self) -> P2pError {
         loop {
             let mut msg = match self.rw.transport.read_msg().await {
-                Ok(m) => m,
-                Err(err) => {
-                    let _ = errc.send(err).await;
-                    return;
-                }
+                Ok(msg) => msg,
+                Err(err) => return err,
             };
             msg.received_at = SystemTime::now();
-            if let Err(err) = self.handle(msg).await {
-                let _ = errc.send(err).await;
-                return;
+            let handled = tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return P2pError::other("shutting down"),
+                handled = self.handle(msg) => handled,
+            };
+            if let Err(err) = handled {
+                return err;
             }
         }
     }
 
     async fn handle(&self, mut msg: Msg) -> Result<(), P2pError> {
-        if msg.code == PING_MSG {
-            let _ = msg.discard();
-            // Coalesce into at most one pending pong reply.
-            let _ = self.pong_pending_tx.try_send(());
-            return Ok(());
-        }
-        if msg.code == DISC_MSG {
-            let raw = msg.read_all();
-            let reason = decode_disc_reason_lenient(&raw);
-            return Err(P2pError::Disc(reason));
-        }
-        if msg.code < BASE_PROTOCOL_LENGTH {
-            return msg.discard();
-        }
-        let proto = self
-            .get_proto(msg.code)
-            .map_err(|_| P2pError::other(format!("msg code out of range: {}", msg.code)))?;
-        tokio::select! {
-            biased;
-            _ = self.closed.cancelled() => {
-                Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
+        const PROTOCOL_ERROR: P2pError = P2pError::Disc(DiscReason::PROTOCOL_ERROR);
+        match msg.code {
+            PING_MSG => {
+                let _ = self.pong_tx.send(()).await;
+                Ok(())
             }
-            res = proto.in_tx.send(msg) => {
-                res.map_err(|_| P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
+            PONG_MSG => Ok(()),
+            DISC_MSG => {
+                let reason = decode_disc_reason_lenient(&msg.read_all());
+                Err(P2pError::RemoteDisc(reason))
+            }
+            0..BASE_PROTOCOL_LENGTH => Err(PROTOCOL_ERROR),
+            code => {
+                let proto = self.get_proto(code).ok_or(PROTOCOL_ERROR)?;
+                let _ = proto.in_tx.send(msg).await;
+                Ok(())
             }
         }
     }
@@ -445,24 +391,29 @@ impl Peer for LegacyPeer {
 
     fn disconnect(&self, reason: DiscReason) {
         if !self.closed.is_cancelled() {
-            let _ = self.disc_tx.try_send(reason);
+            self.end(P2pError::Disc(reason));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
     use k256::ecdsa::SigningKey;
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
     use tokio::sync::oneshot;
     use zenon_common::sync::Mutex as SyncMutex;
 
     use super::*;
-    use crate::discover::Node;
+    use crate::config::generate_key;
+    use crate::discover::{privkey_id, Node};
+    use crate::legacy::rlpx::Rlpx;
     use crate::legacy::server::Transport;
     use crate::message::{send, BoxFuture, MsgReader};
+    use crate::protocol::ProtocolRunFn;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -607,12 +558,12 @@ mod tests {
         id[0] = 1;
         let conn = Arc::new(Conn {
             transport: tr,
-            flags: ConnFlag::INBOUND,
+            inbound: true,
             id: NodeId(id),
             caps,
             name: "test".into(),
             remote_addr: RemoteAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303)),
-            local_addr: RemoteAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30304)),
+            listen_port: 0,
         });
         let peer = LegacyPeer::new(conn, &protocols);
         let (_, never_rx) = mpsc::channel(1);
@@ -634,45 +585,61 @@ mod tests {
         }
     }
 
-    /// Port of Go `TestPingsAreAnsweredByOneWriter` (`p2p/legacy/peer_test.go`).
+    /// The remote side is told the same as when a protocol fails.
+    #[tokio::test]
+    async fn a_protocol_that_panics_ends_the_session() {
+        let runs: [ProtocolRunFn; 2] = [
+            Arc::new(|_, _| Box::pin(async { panic!("while it runs") })),
+            Arc::new(|_, _| panic!("before it runs")),
+        ];
+        for run in runs {
+            let proto = Protocol {
+                name: "tst".into(),
+                version: 1,
+                length: 1,
+                run,
+            };
+            let caps = vec![Cap::new("tst", 1)];
+            let tr = HeldTransport::new();
+            let (_, done) = run_test_peer(tr, None, caps, vec![proto]).await;
+            let reason = tokio::time::timeout(TEST_TIMEOUT, done).await;
+            let reason = reason.expect("session goes on").expect("run panicked");
+            assert_eq!(reason, DiscReason::SUBPROTOCOL_ERROR);
+        }
+    }
+
+    /// Every ping is answered, by one writer. The pongs that wait for it are bounded.
     #[tokio::test]
     async fn pings_are_answered_by_one_writer() {
         let tr = HeldTransport::new();
         let (p, _done) =
             run_test_peer(Arc::clone(&tr) as Arc<dyn Transport>, None, vec![], vec![]).await;
 
-        tr.deliver(PING_MSG).await;
-        tr.expect_entry(PONG_MSG).await;
-
-        for _ in 0..200 {
+        // One pong is being written, the queue is full, and one more ping waits for it.
+        let pings = 1 + 64 + 1;
+        for _ in 0..pings {
             tr.deliver(PING_MSG).await;
         }
-        tr.deliver(GET_PEERS_MSG).await; // barrier
-        tr.deliver(GET_PEERS_MSG).await; // ensure previous handled
-
-        assert_eq!(tr.max_in.load(Ordering::Acquire), 1);
-        tr.expect_no_entry().await;
-        assert!(p.has_pending_pong());
-
-        tr.release().await;
         tr.expect_entry(PONG_MSG).await;
-        assert!(!p.has_pending_pong());
+        // The reader waits too, so just one more message fits into the channel to it.
+        tr.deliver(PONG_MSG).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tr.reads_tx.try_send(Msg::empty(PONG_MSG)).is_err());
+
+        for _ in 1..pings {
+            tr.release().await;
+            tr.expect_entry(PONG_MSG).await;
+        }
         tr.release().await;
         wait_for(|| tr.inside.load(Ordering::Acquire) == 0).await;
         tr.expect_no_entry().await;
-
-        tr.deliver(PING_MSG).await;
-        tr.expect_entry(PONG_MSG).await;
-        tr.release().await;
-        wait_for(|| tr.inside.load(Ordering::Acquire) == 0).await;
         assert_eq!(tr.max_in.load(Ordering::Acquire), 1);
 
         p.disconnect(DiscReason::QUITTING);
     }
 
-    /// Port of Go `TestPingTickWhilePongIsPending` (`p2p/legacy/peer_test.go`).
     #[tokio::test]
-    async fn ping_tick_while_pong_is_pending() {
+    async fn ping_tick_while_pongs_are_pending() {
         let tr = HeldTransport::new();
         let (ping_tx, ping_rx) = mpsc::channel(1);
         let (p, _done) = run_test_peer(
@@ -683,39 +650,28 @@ mod tests {
         )
         .await;
 
-        tr.deliver(PING_MSG).await;
+        for _ in 0..3 {
+            tr.deliver(PING_MSG).await;
+        }
         tr.expect_entry(PONG_MSG).await;
-        tr.deliver(PING_MSG).await;
-        tr.deliver(PING_MSG).await;
-        tr.deliver(GET_PEERS_MSG).await;
-        tr.deliver(GET_PEERS_MSG).await;
-        assert!(p.has_pending_pong());
-
         ping_tx.send(()).await.unwrap();
         tr.expect_no_entry().await;
 
-        tr.release().await;
         let mut wrote = Vec::new();
-        for _ in 0..2 {
-            let code = tokio::time::timeout(TEST_TIMEOUT, async {
-                tr.entered_rx.lock().await.recv().await.unwrap()
-            })
-            .await
-            .unwrap();
-            wrote.push(code);
+        for _ in 0..3 {
             tr.release().await;
+            let entry = async { tr.entered_rx.lock().await.recv().await.unwrap() };
+            wrote.push(tokio::time::timeout(TEST_TIMEOUT, entry).await.unwrap());
         }
-        assert!(
-            wrote == [PING_MSG, PONG_MSG] || wrote == [PONG_MSG, PING_MSG],
-            "wrote={wrote:?}"
-        );
+        tr.release().await;
+        wrote.sort_unstable();
+        assert_eq!(wrote, [PING_MSG, PONG_MSG, PONG_MSG]);
         wait_for(|| tr.inside.load(Ordering::Acquire) == 0).await;
         assert_eq!(tr.max_in.load(Ordering::Acquire), 1);
 
         p.disconnect(DiscReason::QUITTING);
     }
 
-    /// Port of Go `TestPongWriteErrorClosesPeer` and `TestDisconnectWithPendingPong`.
     #[tokio::test]
     async fn pong_write_error_and_disconnect_with_pending_pong() {
         {
@@ -729,7 +685,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(r, DiscReason::SUBPROTOCOL_ERROR);
+            assert_eq!(r, DiscReason::NETWORK_ERROR);
         }
 
         {
@@ -739,8 +695,9 @@ mod tests {
             tr.deliver(PING_MSG).await;
             tr.expect_entry(PONG_MSG).await;
             tr.deliver(PING_MSG).await;
-            tr.deliver(GET_PEERS_MSG).await;
             p.disconnect(DiscReason::QUITTING);
+            // The first reason counts.
+            p.disconnect(DiscReason::REQUESTED);
             let r = tokio::time::timeout(TEST_TIMEOUT, done)
                 .await
                 .unwrap()
@@ -839,7 +796,7 @@ mod tests {
             assert_eq!(r, DiscReason::QUITTING);
         }
 
-        // 3. Protocol write queues behind transport write lock before close.
+        // 3. A protocol write in progress does not hold up the end.
         {
             let tr = HeldTransport::new();
             let start_write = CancellationToken::new();
@@ -875,184 +832,80 @@ mod tests {
         }
     }
 
-    struct LockedTransport {
-        write_mu: Mutex<()>,
-        requested: std::sync::atomic::AtomicUsize,
-        in_tx: mpsc::Sender<Msg>,
-        in_rx: Mutex<mpsc::Receiver<Msg>>,
-        entered_tx: mpsc::UnboundedSender<u64>,
-        entered_rx: Mutex<mpsc::UnboundedReceiver<u64>>,
-        expire_tx: mpsc::Sender<()>,
-        expire_rx: Mutex<mpsc::Receiver<()>>,
-        closing: tokio::sync::Notify,
-        closed: CancellationToken,
+    type Pipe = Rlpx<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+
+    /// Two ends past the encryption handshake. Each may write `ahead` bytes the other has not read.
+    async fn connected(ahead: usize) -> (Arc<Pipe>, Arc<Pipe>) {
+        let (ours, theirs) = tokio::io::duplex(ahead);
+        let end = |stream| {
+            let (r, w) = tokio::io::split(stream);
+            Rlpx::new(r, w)
+        };
+        let (dialer, listener) = (end(ours), end(theirs));
+        let (dialer_key, key) = (generate_key(), generate_key());
+        let node = Node::new(privkey_id(&key), Ipv4Addr::LOCALHOST.into(), 0, 1);
+        let (dialed, accepted) = tokio::join!(
+            dialer.do_enc_handshake(&dialer_key, Some(&node)),
+            listener.do_enc_handshake(&key, None)
+        );
+        dialed.and(accepted).unwrap();
+        dialer.raise_frame_limit();
+        (dialer, listener)
     }
 
-    impl LockedTransport {
-        fn new() -> Arc<Self> {
-            let (in_tx, in_rx) = mpsc::channel(16);
-            let (entered_tx, entered_rx) = mpsc::unbounded_channel();
-            let (expire_tx, expire_rx) = mpsc::channel(16);
-            Arc::new(Self {
-                write_mu: Mutex::new(()),
-                requested: std::sync::atomic::AtomicUsize::new(0),
-                in_tx,
-                in_rx: Mutex::new(in_rx),
-                entered_tx,
-                entered_rx: Mutex::new(entered_rx),
-                expire_tx,
-                expire_rx: Mutex::new(expire_rx),
-                closing: tokio::sync::Notify::new(),
-                closed: CancellationToken::new(),
-            })
-        }
-    }
-
-    impl MsgReader for LockedTransport {
-        fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
-            Box::pin(async move {
-                let mut rx = self.in_rx.lock().await;
-                tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => Err(P2pError::Other("EOF".into())),
-                    m = rx.recv() => m.ok_or_else(|| P2pError::Other("EOF".into())),
-                }
-            })
-        }
-    }
-
-    impl MsgWriter for LockedTransport {
-        fn write_msg(&self, msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
-            Box::pin(async move {
-                self.requested.fetch_add(1, Ordering::AcqRel);
-                let _g = self.write_mu.lock().await;
-                if self.closed.is_cancelled() {
-                    return Err(P2pError::Other("closed".into()));
-                }
-                let _ = self.entered_tx.send(msg.code);
-                let _ = self.expire_rx.lock().await.recv().await;
-                Err(P2pError::Other("write expired".into()))
-            })
-        }
-    }
-
-    impl MsgReadWriter for LockedTransport {}
-
-    impl Transport for LockedTransport {
-        fn do_enc_handshake<'a>(
-            &'a self,
-            _prv: &'a k256::ecdsa::SigningKey,
-            _dial_dest: Option<&'a crate::discover::Node>,
-        ) -> BoxFuture<'a, Result<NodeId, P2pError>> {
-            Box::pin(async { Ok(NodeId::ZERO) })
-        }
-
-        fn do_proto_handshake<'a>(
-            &'a self,
-            our: &'a ProtoHandshake,
-        ) -> BoxFuture<'a, Result<ProtoHandshake, P2pError>> {
-            let h = our.clone();
-            Box::pin(async move { Ok(h) })
-        }
-
-        fn raise_frame_limit(&self) {}
-
-        fn close(&self, _err: Option<P2pError>) -> BoxFuture<'_, ()> {
-            Box::pin(async move {
-                self.closing.notify_waiters();
-                self.requested.fetch_add(1, Ordering::AcqRel);
-                let _g = self.write_mu.lock().await;
-                self.closed.cancel();
-            })
-        }
-    }
-
-    /// Port of Go `TestDisconnectWaitsForWritesAheadOfClose` (`p2p/legacy/peer_test.go`).
+    /// Port of Go `TestLegacyPeerDisconnectDoesNotStallBehindBlockedWrite`: the remote side stops
+    /// reading in the middle of a frame.
     #[tokio::test]
-    async fn disconnect_waits_for_writes_ahead_of_close() {
-        let tr = LockedTransport::new();
-        let start_write = CancellationToken::new();
-        let sw = start_write.clone();
+    async fn disconnect_does_not_stall_behind_a_blocked_write() {
+        let (transport, remote) = connected(1024).await;
+
+        let (writing_tx, mut writing_rx) = mpsc::channel(1);
         let proto = Protocol {
             name: "tst".into(),
             version: 1,
             length: 1,
-            run: Arc::new(move |_peer, rw| {
-                let sw = sw.clone();
+            run: Arc::new(move |_, rw| {
+                let writing_tx = writing_tx.clone();
                 Box::pin(async move {
-                    sw.cancelled().await;
-                    send(&*rw, 0, &"payload".to_string()).await
+                    writing_tx.send(()).await.unwrap();
+                    rw.write_msg(Msg::from_bytes(0, vec![0; 4096])).await
                 })
             }),
         };
-        let (p, mut done) = run_test_peer(
-            Arc::clone(&tr) as Arc<dyn Transport>,
-            None,
-            vec![proto.cap()],
-            vec![proto],
-        )
-        .await;
+        let (peer, done) =
+            run_test_peer(transport.clone(), None, vec![proto.cap()], vec![proto]).await;
+        writing_rx.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // 1. A pong holds the transport write lock.
-        tr.in_tx.send(Msg::empty(PING_MSG)).await.unwrap();
-        let code = tokio::time::timeout(TEST_TIMEOUT, tr.entered_rx.lock().await.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(code, PONG_MSG);
-
-        // 2. A protocol write queues behind it on the write lock.
-        start_write.cancel();
-        let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
-        while tr.requested.load(Ordering::Acquire) < 2 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        // 3. Disconnect triggers close(), queuing 3rd on the write lock.
-        let closing_fut = tr.closing.notified();
-        tokio::pin!(closing_fut);
-        closing_fut.as_mut().enable();
-        p.disconnect(DiscReason::QUITTING);
-        tokio::time::timeout(TEST_TIMEOUT, closing_fut)
-            .await
-            .expect("run did not call close after Disconnect");
-        let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
-        while tr.requested.load(Ordering::Acquire) < 3 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            done.try_recv().is_err(),
-            "run returned before writes expired"
-        );
-
-        // 4. Expire pong -> protocol write acquires lock; run still waiting.
-        tr.expire_tx.send(()).await.unwrap();
-        let code = tokio::time::timeout(TEST_TIMEOUT, tr.entered_rx.lock().await.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(code, BASE_PROTOCOL_LENGTH);
-        assert!(
-            done.try_recv().is_err(),
-            "run returned before protocol write expired"
-        );
-
-        // 5. Expire protocol write -> close takes lock, closes transport, run returns QUITTING.
-        tr.expire_tx.send(()).await.unwrap();
+        let start = tokio::time::Instant::now();
+        peer.disconnect(DiscReason::QUITTING);
         let reason = tokio::time::timeout(TEST_TIMEOUT, done)
             .await
-            .unwrap()
+            .expect("run waits for the write")
             .unwrap();
         assert_eq!(reason, DiscReason::QUITTING);
-        assert!(tr.closed.is_cancelled());
-        assert!(tr.entered_rx.lock().await.try_recv().is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // Both halves of the connection are gone.
+        drop(peer);
+        assert!(remote.write_msg(Msg::empty(PING_MSG)).await.is_err());
+    }
+
+    /// The reason is given only if the remote side takes it at once.
+    #[tokio::test]
+    async fn close_does_not_wait_long_for_the_remote_side() {
+        let (transport, _remote) = connected(600).await;
+        // This leaves room for less than a frame.
+        let filler = Msg::from_bytes(BASE_PROTOCOL_LENGTH, vec![0; 510]);
+        transport.write_msg(filler).await.unwrap();
+        let reason = P2pError::Disc(DiscReason::QUITTING);
+        tokio::time::timeout(Duration::from_secs(1), transport.close(Some(reason)))
+            .await
+            .expect("close waits for the remote side");
     }
 
     #[test]
     fn proto_handshake_decodes_non_utf8_name_and_cap_bytes() {
-        let id = NodeId([0x11u8; 64]);
+        let id = privkey_id(&generate_key());
         let bad_name: &[u8] = b"znn\xff\xfe";
         let cap_raw = [0xc4u8, 0x82, 0xff, 0xfe, 0x3d]; // [b"\xff\xfe", 61]
         let mut body = Vec::new();

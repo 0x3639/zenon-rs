@@ -6,21 +6,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::any::Any;
 use std::future::Future;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use tokio::task::JoinHandle;
 
 use crate::cancel::CancellationToken;
-use crate::errors::log_panic_payload;
+use crate::panics::{Catch, PanicPayload};
 use crate::sync::{Condvar, Mutex};
-
-type PanicPayload = Box<dyn Any + Send + 'static>;
 
 /// Action-side cooperative cancellation handle, matching Go's `common.TaskResolver`.
 #[derive(Debug, Clone)]
@@ -73,26 +68,11 @@ impl TaskShared {
     }
 
     fn record_panic(&self, payload: PanicPayload) {
-        log_panic_payload(&*payload);
         self.state.lock().panic_payload = Some(payload);
     }
 
     fn take_panic(&self) -> Option<PanicPayload> {
         self.state.lock().panic_payload.take()
-    }
-}
-
-struct CatchUnwindFuture<F>(Pin<Box<F>>);
-
-impl<F: Future<Output = ()>> Future for CatchUnwindFuture<F> {
-    type Output = Result<(), PanicPayload>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match catch_unwind(AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
-            Err(payload) => Poll::Ready(Err(payload)),
-        }
     }
 }
 
@@ -238,7 +218,7 @@ impl Task {
                     return;
                 }
             };
-            if let Err(payload) = CatchUnwindFuture(Box::pin(fut)).await {
+            if let Err(payload) = Catch(Box::pin(fut)).await {
                 shared_worker.record_panic(payload);
             }
         });
@@ -277,9 +257,7 @@ impl Task {
                 TaskHandle::Tokio(jh) => {
                     if let Err(join_err) = jh.await {
                         if join_err.is_panic() {
-                            let payload = join_err.into_panic();
-                            log_panic_payload(&*payload);
-                            collected = Some(payload);
+                            collected = Some(join_err.into_panic());
                         }
                     }
                 }
@@ -491,9 +469,9 @@ impl TaskGroup {
     }
 
     /// Cancels every task in the group, awaits deterministic completion of all handles,
-    /// and re-raises the first recorded worker panic (including any panicked task pruned
-    /// by subsequent spawns).
-    pub async fn cancel_and_join_all(&self) {
+    /// and returns the first recorded worker panic (including any panicked task pruned
+    /// by subsequent spawns). It is not raised again: that would leave the rest of a stop undone.
+    pub async fn cancel_and_join_all(&self) -> Result<(), PanicPayload> {
         self.root_cancel.cancel();
         let tasks = {
             let mut guard = self.tasks.lock();
@@ -504,15 +482,11 @@ impl TaskGroup {
                 self.save_panic(payload);
             }
         }
-        if let Some(payload) = self.first_panic.lock().take() {
-            resume_unwind(payload);
-        }
+        self.first_panic.lock().take().map_or(Ok(()), Err)
     }
 
-    /// Cancels every task in the group, synchronously joins all OS-thread tasks, and
-    /// re-raises the first recorded worker panic (including any panicked task pruned by
-    /// subsequent spawns).
-    pub fn cancel_and_join_all_blocking(&self) {
+    /// [`Self::cancel_and_join_all`] for a group of OS threads, without a runtime.
+    pub fn cancel_and_join_all_blocking(&self) -> Result<(), PanicPayload> {
         self.root_cancel.cancel();
         let tasks = {
             let mut guard = self.tasks.lock();
@@ -523,9 +497,7 @@ impl TaskGroup {
                 self.save_panic(payload);
             }
         }
-        if let Some(payload) = self.first_panic.lock().take() {
-            resume_unwind(payload);
-        }
+        self.first_panic.lock().take().map_or(Ok(()), Err)
     }
 }
 
@@ -695,7 +667,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(group.active_count(), 2);
-        group.cancel_and_join_all().await;
+        assert!(group.cancel_and_join_all().await.is_ok());
         assert_eq!(group.active_count(), 0);
         assert!(async_done.load(Ordering::Acquire));
         assert!(thread_done.load(Ordering::Acquire));
@@ -713,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn task_group_preserves_async_panic_across_subsequent_spawns() {
-        let group = Arc::new(TaskGroup::new());
+        let group = TaskGroup::new();
         let panicking = group.spawn_async(|_| async {
             panic!("async-pruned-boom");
         });
@@ -728,20 +700,14 @@ mod tests {
             sd.store(true, Ordering::Release);
         });
 
-        let g = Arc::clone(&group);
-        let join_err = tokio::spawn(async move {
-            g.cancel_and_join_all().await;
-        })
-        .await
-        .expect_err("cancel_and_join_all must re-raise panic from pruned async task");
-        assert!(join_err.is_panic());
-        assert_eq!(
-            format_panic_payload(&*join_err.into_panic()),
-            "async-pruned-boom"
-        );
+        let panic = group
+            .cancel_and_join_all()
+            .await
+            .expect_err("cancel_and_join_all must return the panic of a pruned async task");
+        assert_eq!(format_panic_payload(&*panic), "async-pruned-boom");
         assert!(
             survivor_done.load(Ordering::Acquire),
-            "remaining tasks must still be joined before unwinding"
+            "remaining tasks must still be joined"
         );
     }
 
@@ -770,14 +736,13 @@ mod tests {
             })
             .unwrap();
 
-        let err = catch_unwind(AssertUnwindSafe(|| {
-            group.cancel_and_join_all_blocking();
-        }))
-        .expect_err("cancel_and_join_all_blocking must re-raise panic from pruned OS thread");
-        assert_eq!(format_panic_payload(&*err), "thread-pruned-boom");
+        let panic = group
+            .cancel_and_join_all_blocking()
+            .expect_err("cancel_and_join_all_blocking must return the panic of a pruned OS thread");
+        assert_eq!(format_panic_payload(&*panic), "thread-pruned-boom");
         assert!(
             survivor_done.load(Ordering::Acquire),
-            "remaining OS thread must still be joined before unwinding"
+            "remaining OS thread must still be joined"
         );
     }
 
@@ -808,8 +773,8 @@ mod tests {
             "held-async-boom"
         );
 
-        // Once consumed by `held.wait()`, `cancel_and_join_all` MUST NOT re-raise it.
-        group.cancel_and_join_all().await;
+        // Once consumed by `held.wait()`, `cancel_and_join_all` MUST NOT return it.
+        assert!(group.cancel_and_join_all().await.is_ok());
     }
 
     #[test]
@@ -836,7 +801,7 @@ mod tests {
         .expect_err("held handle wait_blocking() must still panic");
         assert_eq!(format_panic_payload(&*err), "held-thread-boom");
 
-        // Once consumed by `held.wait_blocking()`, `cancel_and_join_all_blocking` MUST NOT re-raise it.
-        group.cancel_and_join_all_blocking();
+        // Once consumed by `held.wait_blocking()`, `cancel_and_join_all_blocking` MUST NOT return it.
+        assert!(group.cancel_and_join_all_blocking().is_ok());
     }
 }

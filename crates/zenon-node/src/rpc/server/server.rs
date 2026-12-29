@@ -2,27 +2,30 @@
 //!
 //! 1:1 port of Go `rpc/server/server.go`.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{
-    AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
+    AdmissionLimiter, AdmissionPermit, CallThreads, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
+    DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
 };
 use crate::rpc::server::client::Client;
+use crate::rpc::server::envelope::{encode_error, first_value, is_blank};
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::handler::Handler;
-use crate::rpc::server::json::{error_message, parse_message};
+use crate::rpc::server::handler::{ConnLimits, Handler};
 use crate::rpc::server::metrics::RpcMetrics;
+use crate::rpc::server::raw::NULL;
 use crate::rpc::server::service::{
-    check_max_args, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
-use crate::rpc::server::subscription::{
-    random_id_generator, IdGenerator, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
-};
-use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
+use crate::rpc::server::subscription::{random_id_generator, IdGenerator};
+use crate::rpc::server::types::{CodecOption, JsonWriter, ServerCodec};
+use crate::rpc::transport::conn::{ConnGuard, ConnTracker};
 use zenon_common::zdebug;
 
 /// Namespace exposing built-in server metadata methods (`rpc.modules`).
@@ -33,7 +36,11 @@ pub struct Server {
     services: Arc<ServiceRegistry>,
     idgen: IdGenerator,
     running: AtomicBool,
-    max_subscriptions_per_conn: AtomicUsize,
+    /// Ends with the server, and with it the contexts of its calls.
+    stopped: CancellationToken,
+    /// The codecs being served, each for as long as anything of its calls runs.
+    served: Arc<ConnTracker>,
+    limits: Mutex<ConnLimits>,
     http_requests: Mutex<AdmissionLimiter>,
     metrics: Arc<RpcMetrics>,
 
@@ -49,12 +56,19 @@ pub struct Server {
 impl Server {
     /// Creates a new RPC server with the built-in `"rpc"` (`rpc.modules`) metadata service registered.
     pub fn new() -> Arc<Self> {
-        let services = Arc::new(ServiceRegistry::new());
+        Self::with_threads(CallThreads::default())
+    }
+
+    /// Creates an RPC server like [`Self::new`] whose calls run on `threads`.
+    pub fn with_threads(threads: CallThreads) -> Arc<Self> {
+        let services = Arc::new(ServiceRegistry::with_threads(threads));
         let server = Arc::new(Self {
             services: Arc::clone(&services),
             idgen: random_id_generator(),
             running: AtomicBool::new(true),
-            max_subscriptions_per_conn: AtomicUsize::new(DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN),
+            stopped: CancellationToken::new(),
+            served: ConnTracker::new(),
+            limits: Mutex::new(ConnLimits::default()),
             http_requests: Mutex::new(AdmissionLimiter::new(DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS)),
             metrics: Arc::new(RpcMetrics::new()),
             mu: Mutex::new(()),
@@ -72,17 +86,43 @@ impl Server {
     /// Values `< 1` restore `DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN`.
     pub fn set_max_subscriptions_per_conn(&self, n: usize) {
         let effective = if n < 1 {
-            DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN
+            ConnLimits::default().subscriptions
         } else {
             n
         };
-        self.max_subscriptions_per_conn
-            .store(effective, Ordering::Release);
+        self.limits.lock().subscriptions = effective;
     }
 
     /// Reports the subscription budget given to each connection.
     pub fn max_subscriptions_per_conn(&self) -> usize {
-        self.max_subscriptions_per_conn.load(Ordering::Acquire)
+        self.limits.lock().subscriptions
+    }
+
+    /// Sets the size of the reply to a batch above which the rest of the batch is refused.
+    /// Values `< 1` restore `MAX_BATCH_RESPONSE_BYTES`.
+    pub fn set_max_batch_response_bytes(&self, n: usize) {
+        let effective = if n < 1 {
+            ConnLimits::default().batch_response_bytes
+        } else {
+            n
+        };
+        self.limits.lock().batch_response_bytes = effective;
+    }
+
+    /// Sets how long the calls of one payload may take together. Zero restores
+    /// `DEFAULT_REQUEST_TIMEOUT`.
+    pub fn set_request_timeout(&self, timeout: Duration) {
+        let effective = if timeout.is_zero() {
+            ConnLimits::default().request_timeout
+        } else {
+            timeout
+        };
+        self.limits.lock().request_timeout = effective;
+    }
+
+    /// Reports how long the calls of one payload may take together.
+    pub fn request_timeout(&self) -> Duration {
+        self.limits.lock().request_timeout
     }
 
     /// Sets the server-wide concurrent HTTP JSON-RPC request limit.
@@ -99,6 +139,27 @@ impl Server {
     /// Reports the configured concurrent HTTP request limit.
     pub fn max_concurrent_http_requests(&self) -> usize {
         self.http_requests.lock().limit()
+    }
+
+    /// Sets how many calls run at once on all WebSocket connections together. Values `< 1` restore
+    /// `DEFAULT_MAX_CONCURRENT_WS_REQUESTS`.
+    pub fn set_max_concurrent_ws_requests(&self, n: usize) {
+        let effective = if n < 1 {
+            DEFAULT_MAX_CONCURRENT_WS_REQUESTS
+        } else {
+            n
+        };
+        self.limits.lock().calls = AdmissionLimiter::new(effective);
+    }
+
+    /// Reports how many calls may run at once on all WebSocket connections together.
+    pub fn max_concurrent_ws_requests(&self) -> usize {
+        self.limits.lock().calls.limit()
+    }
+
+    /// Reports how many calls are running on WebSocket connections.
+    pub fn ws_requests_in_flight(&self) -> usize {
+        self.limits.lock().calls.in_flight()
     }
 
     /// Reports how many HTTP admission slots are currently in flight.
@@ -137,7 +198,7 @@ impl Server {
     }
 
     /// Returns registered modules (`name -> "1.0"`).
-    pub fn modules(&self) -> HashMap<String, String> {
+    pub fn modules(&self) -> BTreeMap<String, String> {
         self.services.modules()
     }
 
@@ -147,30 +208,43 @@ impl Server {
         *self.before_register.lock() = Some(Arc::new(f));
     }
 
-    /// Serves a persistent connection codec until the codec closes or the server is stopped.
+    /// Serves a persistent connection codec until the codec closes or the server is stopped. If this
+    /// is dropped before, the codec and its calls end as well.
     pub async fn serve_codec(&self, codec: Arc<dyn ServerCodec>, _options: CodecOption) {
-        if !self.track_codec(&codec) {
+        let Some(served) = self.track_codec(&codec) else {
             codec.close();
             return;
-        }
-        let closed = codec.closed();
-        let client = Client::init_server_side(
-            Arc::clone(&codec),
+        };
+        let serving = Serving {
+            server: self,
+            codec,
+            closing: self.stopped.child_token(),
+        };
+        let closed = serving.codec.closed();
+        let client = Client::serve(
+            Arc::clone(&serving.codec),
             Arc::clone(&self.idgen),
             Arc::clone(&self.services),
             Arc::clone(&self.metrics),
-            self.max_subscriptions_per_conn(),
+            self.limits.lock().clone(),
+            serving.closing.clone(),
+            Some(served),
         );
         closed.cancelled().await;
         client.close().await;
-        codec.close();
-        self.untrack_codec(&codec);
     }
 
-    fn track_codec(&self, codec: &Arc<dyn ServerCodec>) -> bool {
+    /// Waits until nothing runs anymore of the calls on the codecs of a stopped server (go-zenon-v1
+    /// `rpcLifecycle.wait`): it serves no more codecs, and each counts until its last call is over.
+    pub async fn finished(&self) {
+        self.served.wait_idle().await;
+    }
+
+    /// Counts a codec that is about to be served. `None` once the server is stopped.
+    fn track_codec(&self, codec: &Arc<dyn ServerCodec>) -> Option<ConnGuard> {
         let _guard = self.mu.lock();
         if !self.running.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         let hook = self.before_register.lock().clone();
         if let Some(f) = hook {
@@ -179,7 +253,7 @@ impl Server {
         self.codecs
             .lock()
             .insert(codec.codec_id(), Arc::clone(codec));
-        true
+        Some(self.served.track())
     }
 
     fn untrack_codec(&self, codec: &Arc<dyn ServerCodec>) {
@@ -190,75 +264,58 @@ impl Server {
     /// Processes a single HTTP JSON-RPC request body (single call or batch).
     /// Subscriptions are disabled in this mode.
     ///
-    /// Returns `Some(json_bytes)` for replies, or `None` when the server is stopped,
-    /// the body is empty (EOF), or the request consisted solely of notifications.
+    /// Returns `Some(json_bytes)` for replies, or `None` when the body is empty or the request
+    /// consisted solely of notifications and replies. On a stopped server a call answers
+    /// `context canceled` and a batch, which stops before its next call, may be left empty.
     pub async fn serve_single_request_bytes(
         &self,
         ctx: RpcContext,
         body: &[u8],
     ) -> Option<Vec<u8>> {
-        if !self.running.load(Ordering::Acquire) {
+        if is_blank(body) {
             return None;
         }
-        let trimmed = body
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-            .map(|i| &body[i..])
-            .unwrap_or(&[]);
-        if trimmed.is_empty() {
-            return None;
-        }
-
-        let (reqs, is_batch) = match parse_message(trimmed) {
-            Ok(parsed) => parsed,
-            Err(CodecReadError::BatchTooLarge) => {
-                let err = error_message(&RpcCallError::invalid_request("batch too large"));
-                let mut out = err.encode().into_bytes();
-                out.push(b'\n');
-                return Some(out);
-            }
-            Err(CodecReadError::Eof) => return None,
-            Err(_) => {
-                let err = error_message(&RpcCallError::invalid_message("parse error"));
-                let mut out = err.encode().into_bytes();
-                out.push(b'\n');
-                return Some(out);
-            }
+        let value = match first_value(body) {
+            Ok(value) => &body[value],
+            Err(err) => return Some(line(encode_error(NULL, &err.error()))),
         };
 
         let dummy_writer: Arc<dyn JsonWriter> = Arc::new(SingleRequestWriter {
             remote: ctx.remote_addr.clone().unwrap_or_default(),
             closed: ctx.cancel.clone(),
         });
+        let cancel = ctx.cancel.clone();
         let handler = Handler::new(
             ctx,
             dummy_writer,
             Arc::clone(&self.idgen),
             Arc::clone(&self.services),
             Arc::clone(&self.metrics),
-            self.max_subscriptions_per_conn(),
+            self.limits.lock().clone(),
             false,
         );
 
-        let reply_json = if is_batch {
-            handler.handle_batch_sync(reqs).await
-        } else {
-            let msg = reqs.into_iter().next()?;
-            handler.handle_msg_sync(msg).await.map(|m| m.encode())
+        let reply = {
+            let mut answer = std::pin::pin!(handler.answer_payload(value));
+            tokio::select! {
+                biased;
+                () = self.stopped.cancelled() => {
+                    cancel.cancel();
+                    answer.await
+                }
+                reply = &mut answer => reply,
+            }
         };
 
         handler
             .close(RpcCallError::Transport("EOF".to_owned()), None)
             .await;
 
-        reply_json.map(|s| {
-            let mut out = s.into_bytes();
-            out.push(b'\n');
-            out
-        })
+        reply.map(line)
     }
 
-    /// Stops admitting new codecs and closes every codec registered prior to the snapshot.
+    /// Stops admitting new codecs, closes every codec registered prior to the snapshot, and ends the
+    /// context of every call.
     ///
     /// Lock-free during `codec.close()` so re-entrant `Server::stop()` calls return immediately.
     pub fn stop(&self) {
@@ -275,10 +332,33 @@ impl Server {
         };
 
         zdebug!("RPC server shutting down");
+        // First, as a codec on which a write is cancelled ends without telling the client.
         for codec in codecs {
             codec.close();
         }
+        self.stopped.cancel();
     }
+}
+
+/// A codec that a server serves. When it does not anymore, it ends as in [`Server::stop`].
+struct Serving<'a> {
+    server: &'a Server,
+    codec: Arc<dyn ServerCodec>,
+    closing: CancellationToken,
+}
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        self.codec.close();
+        self.closing.cancel();
+        self.server.untrack_codec(&self.codec);
+    }
+}
+
+/// Ends an HTTP reply with a newline.
+fn line(mut reply: Vec<u8>) -> Vec<u8> {
+    reply.push(b'\n');
+    reply
 }
 
 /// Built-in `rpc` metadata service exposing `rpc.modules`.
@@ -289,10 +369,9 @@ struct RpcMetadataService {
 impl RpcService for RpcMetadataService {
     fn register(&self, builder: &mut ServiceBuilder) {
         let services = Arc::clone(&self.services);
-        builder.method("modules", move |_ctx, args| {
-            check_max_args(&args, 0)?;
-            let modules = services.modules();
-            Ok(serde_json::to_value(modules)?)
+        builder.method("modules", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
+            Ok(services.modules())
         });
     }
 }
@@ -301,20 +380,20 @@ impl RpcService for RpcMetadataService {
 /// responses are collected and returned directly rather than pushed asynchronously.
 struct SingleRequestWriter {
     remote: String,
-    closed: zenon_common::cancel::CancellationToken,
+    closed: CancellationToken,
 }
 
 impl JsonWriter for SingleRequestWriter {
     fn write_json(
         &self,
-        _cancel: zenon_common::cancel::CancellationToken,
+        _cancel: CancellationToken,
         _timeout: Option<std::time::Duration>,
-        _encoded: String,
+        _encoded: Vec<u8>,
     ) -> crate::BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async { Ok(()) })
     }
 
-    fn closed(&self) -> zenon_common::cancel::CancellationToken {
+    fn closed(&self) -> CancellationToken {
         self.closed.clone()
     }
 

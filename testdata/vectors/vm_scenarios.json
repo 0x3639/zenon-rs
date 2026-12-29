@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "vm_scenarios"
   },
   "scenarios": [
@@ -3184,11 +3184,11 @@
         "chain_identifier": 100,
         "epoch_duration_secs": 3600,
         "constants_overrides": {
-          "RewardTimeLimit": 0,
+          "RewardTimeLimit": 1,
           "StakeTimeMaxSec": 720,
           "StakeTimeMinSec": 60,
           "StakeTimeUnitSec": 60,
-          "UpdateMinNumMomentums": 360
+          "UpdateMinNumMomentums": 361
         }
       },
       "steps": [
@@ -3460,11 +3460,11 @@
         "chain_identifier": 100,
         "epoch_duration_secs": 3600,
         "constants_overrides": {
-          "RewardTimeLimit": 0,
+          "RewardTimeLimit": 1,
           "StakeTimeMaxSec": 720,
           "StakeTimeMinSec": 60,
           "StakeTimeUnitSec": 60,
-          "UpdateMinNumMomentums": 360
+          "UpdateMinNumMomentums": 361
         }
       },
       "steps": [
@@ -3852,7 +3852,7 @@
           },
           "details": {
             "verifier_account_block_err": "account-block nonce/difficulty is invalid",
-            "verifier_in_momentum_err": "account-block momentum-acknowledged predates a spork enforced at the frontier momentum - account-block momentum-acknowledged predates a spork enforced at the parent momentum: spork bc03ea402444dac8e3eb40c24b50c34fe3dba706ac1801add994ba3257de1360 is enforced at parent height 14 but not at acknowledged height 5"
+            "verifier_in_momentum_err": "account-block momentum-acknowledged predates a spork enforced at the frontier momentum"
           }
         }
       ]
@@ -4624,11 +4624,11 @@
         "chain_identifier": 100,
         "epoch_duration_secs": 3600,
         "constants_overrides": {
-          "RewardTimeLimit": 0,
+          "RewardTimeLimit": 1,
           "StakeTimeMaxSec": 720,
           "StakeTimeMinSec": 60,
           "StakeTimeUnitSec": 60,
-          "UpdateMinNumMomentums": 360
+          "UpdateMinNumMomentums": 361
         }
       },
       "steps": [
@@ -4780,7 +4780,7 @@
           "description": "Advanced to momentum height 365: automatic Update settles epoch 0 for Pillar, Stake, and Sentinel contracts",
           "frontier_momentum": {
             "height": 365,
-            "hash": "f31cb5b2c1ad8b8ec3b0d03c0f54fe07f02951e592f56934e64a020eb04982f4",
+            "hash": "422469fd36d694e7c020158d4cdc1d3c34e3f15e5a0dee86948d73de059f0144",
             "version": 1,
             "timestamp_unix": 1000003640,
             "next_fusion_price": 0,
@@ -4790,7 +4790,7 @@
             {
               "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
               "height": 5,
-              "frontier_hash": "7c8d07c996ccfca044126ed5362e0fab77c61fcb8a616e4abaa2f60c8bf7be06",
+              "frontier_hash": "aad528ab59d54d33c297fcc8d652d87234faebb6707bc78821ee220177c64c1b",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -4831,7 +4831,7 @@
             {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
               "height": 2,
-              "frontier_hash": "0e825eff77b63c713571b428affb11cbbc8197c90e63dcd744c610620a483b0d",
+              "frontier_hash": "385057a5be018a432a6bd8ecb35fd78edb7bd7c299220ff26363ee652cdb090b",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -4842,7 +4842,7 @@
             {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
               "height": 2,
-              "frontier_hash": "d1093b636157c43beb47b732d4a15a7037c9cf4009738b1262aad27b53ebd624",
+              "frontier_hash": "dbe4a3c47773b29a6d1fdd20b3cae51f3e8b589c5ac512c81f249244e24a926d",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -4853,7 +4853,7 @@
             {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
               "height": 3,
-              "frontier_hash": "2e66b5b956ba0800fe81f74896af6c92ee9d33ebb5b335cc9e4ca975b22ca3a3",
+              "frontier_hash": "df649fcb9bdb6f82aa060434b961263e42abf7374dfead487295171264b8c586",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -4868,7 +4868,7 @@
             {
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
               "height": 5,
-              "frontier_hash": "82210a025011154f2bd1c2bddd5b0159fca1cc36fc9dcfbe25fc4056f78b0f77",
+              "frontier_hash": "fed64fc564ce400785fa6bd07d0bc540cfa3246548cfde02e9e458a30e71656d",
               "balances": []
             }
           ],
@@ -4918,8 +4918,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "84000158b48383939b98ae2adb58e4c9f805830d7e0000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000002713d4b620000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10489776994"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003a9dbf14fd0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "251754648829"
               },
               {
                 "address": "z1qqc8hqalt8je538849rf78nhgek30axq8h0g69",
@@ -4927,8 +4927,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400307b83bf59e59a44e7a9469f1e77466d17f4c00000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000002767e58ed0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10577926381"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003b1bd85a010000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "253870234113"
               },
               {
                 "address": "z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09",
@@ -4936,8 +4936,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "84003b07316fcc718a437ef911620ba51f751c0cf90000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000011393a8a0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "288963210"
+                "value_hex": "000000000000000000000000000000000000000000000000000000019d5d7d000000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "6935117056"
               },
               {
                 "address": "z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju",
@@ -4945,8 +4945,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "84008ecf473d5308a18fe0f42d084d1c3e367dda720000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000002767e58ed0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10577926381"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003b1bd85a010000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "253870234113"
               },
               {
                 "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
@@ -4954,8 +4954,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400bbfd629028e53999aa179ac6de460ef72aa76e0000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "000000000000000000000000000000000000000000000000000000019712e5210000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "6829565217"
+                "value_hex": "0000000000000000000000000000000000000000000000000000002629c57b210000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "163909565217"
               },
               {
                 "address": "z1qrs2lpccnsneglhnnfwvlsj0qncnxjnwlfmjac",
@@ -4963,8 +4963,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400e0af87189c27947ef39a5ccfc24f04f1334a6e0000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000000227275150000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "577926421"
+                "value_hex": "000000000000000000000000000000000000000000000000000000033abafa010000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "13870234113"
               },
               {
                 "address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
@@ -4972,8 +4972,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400ea1c9a734f726000479c3129621d91297681360000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "000000000000000000000000000000000000000000000000000000011147c2fe0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "4584882942"
+                "value_hex": "000000000000000000000000000000000000000000000000000000199eba47eb0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "110037190635"
               },
               {
                 "address": "z1qraz4ermhhua89a0h0gxxan4lnzrfutgs6xxe2",
@@ -4981,17 +4981,17 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400fa2ae47bbdf9d397afbbd0637675fcc434f1680000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000011393a8a0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "288963210"
+                "value_hex": "000000000000000000000000000000000000000000000000000000019d5d7d000000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "6935117056"
               }
             ],
             "pillar_update_frontier": {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
-              "changes_hash": "a4258b497d8973824a9b5a568ebe83f35ca6134714850346da633ec6c7d7717f",
+              "changes_hash": "02c9190ed3bf3a96af52325420b317d9768cda043c1cd2e51faa4e25dd41e98e",
               "data_hex": "0000000000000001",
-              "hash": "0e825eff77b63c713571b428affb11cbbc8197c90e63dcd744c610620a483b0d",
+              "hash": "385057a5be018a432a6bd8ecb35fd78edb7bd7c299220ff26363ee652cdb090b",
               "height": 2,
-              "ma_height": 361
+              "ma_height": 362
             },
             "sentinel_reward_deposit_history_raw": [
               {
@@ -5006,11 +5006,11 @@
             ],
             "sentinel_update_frontier": {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
-              "changes_hash": "36c1d0a46902159ae9d8089de1477e52f46f3aca958ddd7a0cc8451f15bcbfae",
+              "changes_hash": "24a538698233ca559e8cf9b5e756e6440fc57d1918d44a1cb7ff7721ce24b48b",
               "data_hex": "0000000000000001",
-              "hash": "2e66b5b956ba0800fe81f74896af6c92ee9d33ebb5b335cc9e4ca975b22ca3a3",
+              "hash": "df649fcb9bdb6f82aa060434b961263e42abf7374dfead487295171264b8c586",
               "height": 3,
-              "ma_height": 361
+              "ma_height": 362
             },
             "stake_reward_deposit_history_raw": [
               {
@@ -5025,17 +5025,17 @@
             ],
             "stake_update_frontier": {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
-              "changes_hash": "dec7da9ab8935cbfb1158af3ea042a0ca7c3fd5a21a5633e781c2a729dcb74b6",
+              "changes_hash": "fe651c20aa56bff110da2d62ce881400b6f78fd2f3305c8dd662b5b4dedd5b62",
               "data_hex": "0000000000000001",
-              "hash": "d1093b636157c43beb47b732d4a15a7037c9cf4009738b1262aad27b53ebd624",
+              "hash": "dbe4a3c47773b29a6d1fdd20b3cae51f3e8b589c5ac512c81f249244e24a926d",
               "height": 2,
-              "ma_height": 361
+              "ma_height": 362
             },
             "uncollected_epoch0": {
-              "pillar1_pillar_znn": "10489776994",
+              "pillar1_pillar_znn": "251754648829",
               "pillar4_sentinel_qsr": "500000000000",
               "pillar4_sentinel_znn": "187200000000",
-              "user1_pillar_znn": "6829565217",
+              "user1_pillar_znn": "163909565217",
               "user1_stake_qsr": "1000000000000"
             }
           }
@@ -5046,11 +5046,11 @@
           "description": "User1 adds a second 200 ZNN stake (360s) in epoch 1; advancing to height 726 settles epoch 1 across Pillar, Stake, and Sentinel (creating le_u64(1)=0100000000000000 history keys)",
           "submitted_block": {
             "block_type": 2,
-            "hash": "cb7a6b37c458b9c3eee25c2c45974e6fc407d4cd972be3b493eca39c8e33a377",
+            "hash": "5bcb409f4e4b0d79ffd869718d50acbc73219cfd8de338e51f89e17c898edb67",
             "previous_hash": "9f64df31fbfd906a7d36212240fa54b71a0127b07206a044937ac949501bcf41",
             "height": 3,
             "momentum_acknowledged": {
-              "hash": "f31cb5b2c1ad8b8ec3b0d03c0f54fe07f02951e592f56934e64a020eb04982f4",
+              "hash": "422469fd36d694e7c020158d4cdc1d3c34e3f15e5a0dee86948d73de059f0144",
               "height": 365
             },
             "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
@@ -5065,25 +5065,25 @@
             "base_plasma": 52500,
             "total_plasma": 52500,
             "changes_hash": "8266e9d946e363a736496e1e14c925e5ef633b98898478c6477fc1e5b6edd04b",
-            "proto_hex": "08011064180222220a20cb7a6b37c458b9c3eee25c2c45974e6fc407d4cd972be3b493eca39c8e33a3772a220a209f64df31fbfd906a7d36212240fa54b71a0127b07206a044937ac949501bcf4130033a270a220a20f31cb5b2c1ad8b8ec3b0d03c0f54fe07f02951e592f56934e64a020eb04982f410ed0242160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1401b3b6e5adcb4d05f6d9318c6318c6318c6318c6522000000000000000000000000000000000000000000000000000000004a817c8005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000007224d802845a000000000000000000000000000000000000000000000000000000000000016878949a0392010800000000000000009801949a03a001949a03aa01220a208266e9d946e363a736496e1e14c925e5ef633b98898478c6477fc1e5b6edd04bb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba01409bb601ca2bbbbae855189b505fe01ff272deb4880d9fb40d4c60fe4cc27fbaeb87de7562136884a2665f62dba6b38b4839c399561b61b22c071f5e92d9793e0d"
+            "proto_hex": "08011064180222220a205bcb409f4e4b0d79ffd869718d50acbc73219cfd8de338e51f89e17c898edb672a220a209f64df31fbfd906a7d36212240fa54b71a0127b07206a044937ac949501bcf4130033a270a220a20422469fd36d694e7c020158d4cdc1d3c34e3f15e5a0dee86948d73de059f014410ed0242160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1401b3b6e5adcb4d05f6d9318c6318c6318c6318c6522000000000000000000000000000000000000000000000000000000004a817c8005a0a14e66318c6318c6318c662220a2000000000000000000000000000000000000000000000000000000000000000007224d802845a000000000000000000000000000000000000000000000000000000000000016878949a0392010800000000000000009801949a03a001949a03aa01220a208266e9d946e363a736496e1e14c925e5ef633b98898478c6477fc1e5b6edd04bb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba0140fb935507368857a44876572e7d825e8d8ea7b434daa293c268bc5e2888f1df46bc8789db70b738baf2903dc7a9eb325c11df67db3f15e61665b88f421ac9060b"
           },
           "contract_receive": {
-            "hash": "e1c16a5e7be98a16ecc613ff172ca277bcf94ad5231dab45bc2cf83e483430d8",
+            "hash": "68cc03809b072d37f33505e8c0cb77e135e92de3d2ea85f03a9b928d4467ed3c",
             "height": 3,
             "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
-            "from_block_hash": "cb7a6b37c458b9c3eee25c2c45974e6fc407d4cd972be3b493eca39c8e33a377",
+            "from_block_hash": "5bcb409f4e4b0d79ffd869718d50acbc73219cfd8de338e51f89e17c898edb67",
             "momentum_acknowledged": {
-              "hash": "0e40ac708e23d9b844a0bff89ca7a322c4ef3ec6f66de4a613e3ef2b14902ab6",
+              "hash": "1502e58d7179294c17689c815738300d452c4c1dc17e75b55a789a448be12230",
               "height": 366
             },
             "data_hex": "0000000000000001",
             "status_code": 1,
-            "changes_hash": "b434ba8959ab319d110662f5632a75203a949404d954260820127fe18fbf4943",
+            "changes_hash": "e6b69ebde32a0643442b7732d46d008698dac88103370d2d37924721b006ab4b",
             "descendant_blocks": []
           },
           "frontier_momentum": {
             "height": 726,
-            "hash": "9351f21937dba0affe27992c1c638a0149bdf479ab9bc00e3f75704775732436",
+            "hash": "b2b220014c34aca480f253caf5eb19c3c1463177d8b101e48af2e6f2c7da8c5a",
             "version": 1,
             "timestamp_unix": 1000007250,
             "next_fusion_price": 0,
@@ -5092,8 +5092,8 @@
           "tracked_accounts": [
             {
               "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
-              "height": 5,
-              "frontier_hash": "7c8d07c996ccfca044126ed5362e0fab77c61fcb8a616e4abaa2f60c8bf7be06",
+              "height": 9,
+              "frontier_hash": "75d76fa4df0047f1fc748eee2637777021c7d07d0ff0d40dcd16b4acad13b268",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5119,7 +5119,7 @@
             {
               "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
               "height": 3,
-              "frontier_hash": "cb7a6b37c458b9c3eee25c2c45974e6fc407d4cd972be3b493eca39c8e33a377",
+              "frontier_hash": "5bcb409f4e4b0d79ffd869718d50acbc73219cfd8de338e51f89e17c898edb67",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5134,7 +5134,7 @@
             {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
               "height": 3,
-              "frontier_hash": "8b1146c4594fb0ff6f36d496ea2a5dd3a7747fa82b1cf35951ba77cb834d38d3",
+              "frontier_hash": "37764dc096ce7ff9de6393aea679f9542cada13dcdb0dfdc45683de245ab14ac",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5145,7 +5145,7 @@
             {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
               "height": 4,
-              "frontier_hash": "dbd8332d5c3dc4d05004f01469e66bb79a7e2b8bc3721ca80ba53d254c776dbb",
+              "frontier_hash": "6dadebd13fcd474b2b91400a89e0e174fb69c9be554d0eda12b95bfbcdc7fe15",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5156,7 +5156,7 @@
             {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
               "height": 4,
-              "frontier_hash": "b28d62c87b75439ee6d00b5110036c41596f39337f9cbc38543bbf598a18f596",
+              "frontier_hash": "f05f7be8b32aebd68926e09c8b5a66d35c8845ee6cddbc797e4275dca3a14209",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5171,7 +5171,7 @@
             {
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
               "height": 9,
-              "frontier_hash": "dca9e9eaccf11b22e2fadd3d7c0becf58704f1a619bb62eb336959b1f8634ced",
+              "frontier_hash": "cba2a614499a18a41cd00e40ce0ea43c907b16cdaea7837a4ac6773973f98232",
               "balances": []
             }
           ],
@@ -5257,8 +5257,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "84000158b48383939b98ae2adb58e4c9f805830d7e0000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000002713d4b620000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10489776994"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003a9dbf14fd0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "251754648829"
               },
               {
                 "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
@@ -5266,8 +5266,8 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "84000158b48383939b98ae2adb58e4c9f805830d7e0100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000276bfb69a0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10582210202"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003b21f9223e0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "253973045822"
               },
               {
                 "address": "z1qqc8hqalt8je538849rf78nhgek30axq8h0g69",
@@ -5275,8 +5275,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400307b83bf59e59a44e7a9469f1e77466d17f4c00000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000002767e58ed0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10577926381"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003b1bd85a010000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "253870234113"
               },
               {
                 "address": "z1qqc8hqalt8je538849rf78nhgek30axq8h0g69",
@@ -5284,8 +5284,8 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "8400307b83bf59e59a44e7a9469f1e77466d17f4c00100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000276bfb69a0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10582210202"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003b21f9223e0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "253973045822"
               },
               {
                 "address": "z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09",
@@ -5293,8 +5293,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "84003b07316fcc718a437ef911620ba51f751c0cf90000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000011393a8a0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "288963210"
+                "value_hex": "000000000000000000000000000000000000000000000000000000019d5d7d000000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "6935117056"
               },
               {
                 "address": "z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09",
@@ -5302,8 +5302,8 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "84003b07316fcc718a437ef911620ba51f751c0cf90100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "000000000000000000000000000000000000000000000000000000001159e9610000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "291105121"
+                "value_hex": "00000000000000000000000000000000000000000000000000000001a06de11f0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "6986522911"
               },
               {
                 "address": "z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju",
@@ -5311,8 +5311,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "84008ecf473d5308a18fe0f42d084d1c3e367dda720000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000002767e58ed0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10577926381"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003b1bd85a010000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "253870234113"
               },
               {
                 "address": "z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju",
@@ -5320,8 +5320,8 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "84008ecf473d5308a18fe0f42d084d1c3e367dda720100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000276bfb69a0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "10582210202"
+                "value_hex": "0000000000000000000000000000000000000000000000000000003b21f9223e0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "253973045822"
               },
               {
                 "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
@@ -5329,8 +5329,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400bbfd629028e53999aa179ac6de460ef72aa76e0000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "000000000000000000000000000000000000000000000000000000019712e5210000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "6829565217"
+                "value_hex": "0000000000000000000000000000000000000000000000000000002629c57b210000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "163909565217"
               },
               {
                 "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
@@ -5338,8 +5338,8 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "8400bbfd629028e53999aa179ac6de460ef72aa76e0100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000001972cdc1d0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "6831266845"
+                "value_hex": "000000000000000000000000000000000000000000000000000000262c34a2d80000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "163950404312"
               },
               {
                 "address": "z1qrs2lpccnsneglhnnfwvlsj0qncnxjnwlfmjac",
@@ -5347,8 +5347,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400e0af87189c27947ef39a5ccfc24f04f1334a6e0000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000000227275150000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "577926421"
+                "value_hex": "000000000000000000000000000000000000000000000000000000033abafa010000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "13870234113"
               },
               {
                 "address": "z1qrs2lpccnsneglhnnfwvlsj0qncnxjnwlfmjac",
@@ -5356,8 +5356,8 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "8400e0af87189c27947ef39a5ccfc24f04f1334a6e0100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000022b3d2c20000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "582210242"
+                "value_hex": "0000000000000000000000000000000000000000000000000000000340dbc23e0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "13973045822"
               },
               {
                 "address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
@@ -5365,8 +5365,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400ea1c9a734f726000479c3129621d91297681360000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "000000000000000000000000000000000000000000000000000000011147c2fe0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "4584882942"
+                "value_hex": "000000000000000000000000000000000000000000000000000000199eba47eb0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "110037190635"
               },
               {
                 "address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
@@ -5374,8 +5374,8 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "8400ea1c9a734f726000479c3129621d91297681360100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "00000000000000000000000000000000000000000000000000000001159e96140000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "4657681940"
+                "value_hex": "0000000000000000000000000000000000000000000000000000001a06de11f00000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "111784366576"
               },
               {
                 "address": "z1qraz4ermhhua89a0h0gxxan4lnzrfutgs6xxe2",
@@ -5383,8 +5383,8 @@
                 "epoch_le_hex": "0000000000000000",
                 "key_hex": "8400fa2ae47bbdf9d397afbbd0637675fcc434f1680000000000000000",
                 "qsr_dec": "0",
-                "value_hex": "0000000000000000000000000000000000000000000000000000000011393a8a0000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "288963210"
+                "value_hex": "000000000000000000000000000000000000000000000000000000019d5d7d000000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "6935117056"
               },
               {
                 "address": "z1qraz4ermhhua89a0h0gxxan4lnzrfutgs6xxe2",
@@ -5392,17 +5392,17 @@
                 "epoch_le_hex": "0100000000000000",
                 "key_hex": "8400fa2ae47bbdf9d397afbbd0637675fcc434f1680100000000000000",
                 "qsr_dec": "0",
-                "value_hex": "000000000000000000000000000000000000000000000000000000001159e9610000000000000000000000000000000000000000000000000000000000000000",
-                "znn_dec": "291105121"
+                "value_hex": "00000000000000000000000000000000000000000000000000000001a06de11f0000000000000000000000000000000000000000000000000000000000000000",
+                "znn_dec": "6986522911"
               }
             ],
             "pillar_update_frontier": {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
-              "changes_hash": "1e7ae5a5630809371201c4f87b4c6ca2b051db9460d11da634b29e7b73cb2da7",
+              "changes_hash": "1264adaa564184d5272dc36b29c9f7eaa218fbac62a36cc22222b240c5ccecf2",
               "data_hex": "0000000000000001",
-              "hash": "8b1146c4594fb0ff6f36d496ea2a5dd3a7747fa82b1cf35951ba77cb834d38d3",
+              "hash": "37764dc096ce7ff9de6393aea679f9542cada13dcdb0dfdc45683de245ab14ac",
               "height": 3,
-              "ma_height": 722
+              "ma_height": 724
             },
             "sentinel_reward_deposit_history_raw": [
               {
@@ -5426,11 +5426,11 @@
             ],
             "sentinel_update_frontier": {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
-              "changes_hash": "5b24fde9d18dbb18c2b8f49f3f7f0535b5f7622806bc44ee7448d35aec7b07a3",
+              "changes_hash": "8151b0c70d0b3a411a353e4d11f3e767c1163870feabfa22a0ad8be6eaba699a",
               "data_hex": "0000000000000001",
-              "hash": "b28d62c87b75439ee6d00b5110036c41596f39337f9cbc38543bbf598a18f596",
+              "hash": "f05f7be8b32aebd68926e09c8b5a66d35c8845ee6cddbc797e4275dca3a14209",
               "height": 4,
-              "ma_height": 722
+              "ma_height": 724
             },
             "stake_reward_deposit_history_raw": [
               {
@@ -5454,17 +5454,17 @@
             ],
             "stake_update_frontier": {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
-              "changes_hash": "ee882bddb2c71851dff8fa6429631552d03a19b6d773953878bb46f35564d340",
+              "changes_hash": "a37c83dd34304a6c0b1e2953b2a14305d6a180a6cdd476f5ad8c62d9ebecdf9b",
               "data_hex": "0000000000000001",
-              "hash": "dbd8332d5c3dc4d05004f01469e66bb79a7e2b8bc3721ca80ba53d254c776dbb",
+              "hash": "6dadebd13fcd474b2b91400a89e0e174fb69c9be554d0eda12b95bfbcdc7fe15",
               "height": 4,
-              "ma_height": 722
+              "ma_height": 724
             },
             "uncollected_after_epoch1": {
-              "pillar1_pillar_znn": "21071987196",
+              "pillar1_pillar_znn": "505727694651",
               "pillar4_sentinel_qsr": "1000000000000",
               "pillar4_sentinel_znn": "374400000000",
-              "user1_pillar_znn": "13660832062",
+              "user1_pillar_znn": "327859969529",
               "user1_stake_qsr": "1999999999999"
             }
           }
@@ -5475,11 +5475,11 @@
           "description": "Pillar1 calls Pillar.CollectReward; Pillar emits Token.Mint(ZNN), Token mints \u0026 sends ZNN, Pillar1 receives and deposit zeroes",
           "submitted_block": {
             "block_type": 2,
-            "hash": "8deddb5b1f187f94e7a072ee38c8d23f5610e879faca4f74db04a679942eddf9",
-            "previous_hash": "7c8d07c996ccfca044126ed5362e0fab77c61fcb8a616e4abaa2f60c8bf7be06",
-            "height": 6,
+            "hash": "a7f5e20e65876cb6733939724078f719cfd3b8f4c18a5d480ddf035c1bb27ad7",
+            "previous_hash": "75d76fa4df0047f1fc748eee2637777021c7d07d0ff0d40dcd16b4acad13b268",
+            "height": 10,
             "momentum_acknowledged": {
-              "hash": "9351f21937dba0affe27992c1c638a0149bdf479ab9bc00e3f75704775732436",
+              "hash": "b2b220014c34aca480f253caf5eb19c3c1463177d8b101e48af2e6f2c7da8c5a",
               "height": 726
             },
             "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
@@ -5493,16 +5493,16 @@
             "nonce_hex": "0000000000000000",
             "base_plasma": 126000,
             "total_plasma": 126000,
-            "changes_hash": "96b83fe956edd5e1dc83c43ef6f04d122e6265b5bf2010af6d7f24ebbd928373",
-            "proto_hex": "08011064180222220a208deddb5b1f187f94e7a072ee38c8d23f5610e879faca4f74db04a679942eddf92a220a207c8d07c996ccfca044126ed5362e0fab77c61fcb8a616e4abaa2f60c8bf7be0630063a270a220a209351f21937dba0affe27992c1c638a0149bdf479ab9bc00e3f7570477573243610d60542160a14000158b48383939b98ae2adb58e4c9f805830d7e4a160a1401b3b6e5adcb4c127ffd198c6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a2096b83fe956edd5e1dc83c43ef6f04d122e6265b5bf2010af6d7f24ebbd928373b20120380013e0fce163ca72a02dd0a270cffac1817c9058ec9a9720e85ec704055098ba0140d59eeec7ebd149f4baa43a7f44e9f44946cb80adea2ca7ea3a08f321b55f32257422f17b3318cf769983f3aa581b6a3ac1888651fe065955e13a16b8edd30e06"
+            "changes_hash": "b9d93bb396b535e77035cc12a6fb0178301e387eb73f9d7ebe4ebbb03083a13c",
+            "proto_hex": "08011064180222220a20a7f5e20e65876cb6733939724078f719cfd3b8f4c18a5d480ddf035c1bb27ad72a220a2075d76fa4df0047f1fc748eee2637777021c7d07d0ff0d40dcd16b4acad13b268300a3a270a220a20b2b220014c34aca480f253caf5eb19c3c1463177d8b101e48af2e6f2c7da8c5a10d60542160a14000158b48383939b98ae2adb58e4c9f805830d7e4a160a1401b3b6e5adcb4c127ffd198c6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a20b9d93bb396b535e77035cc12a6fb0178301e387eb73f9d7ebe4ebbb03083a13cb20120380013e0fce163ca72a02dd0a270cffac1817c9058ec9a9720e85ec704055098ba01408fc162f30a9d3cac193a3614c0c8724a61f970cda3ff0210d58a42f6ce05adaf3081936ea6d94d64e34f0c47d9bee4e46559aa5b4318d1db79f28eda7dd41a04"
           },
           "contract_receive": {
-            "hash": "c176c88b5a8a79423b17725059965cabee8c4a2997f4f79e4fcd51981e6b145c",
+            "hash": "938bf3c401f0ea43a834b9861cf201742ae357fb63d77a3a4a28b80aaf5339ec",
             "height": 5,
             "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
-            "from_block_hash": "8deddb5b1f187f94e7a072ee38c8d23f5610e879faca4f74db04a679942eddf9",
+            "from_block_hash": "a7f5e20e65876cb6733939724078f719cfd3b8f4c18a5d480ddf035c1bb27ad7",
             "momentum_acknowledged": {
-              "hash": "40d996870449724bfcbde77e6b9a30816aee2cfc18f8e59b0f296535113734b2",
+              "hash": "a187d9d87a1d5fe8dddd2663fbff7ee26148b3415e0da2e1b2125c2d84f215fd",
               "height": 727
             },
             "data_hex": "0000000000000001",
@@ -5510,19 +5510,19 @@
             "changes_hash": "930d82ed32a1f46489b1c7ebae8534b14a5c968b52eb410936ef125dccafde84",
             "descendant_blocks": [
               {
-                "hash": "ac3ee907b720a34b9046d4f48b58208960ad85fc38cf7d83e769ee73397e0bf9",
+                "hash": "c4533a86ac0fd021958b2bfa3d5504699a9a30b2c62045f1d334bf8a2dfbe8dc",
                 "height": 4,
                 "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
                 "to_address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
                 "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
                 "amount_dec": "0",
-                "data_hex": "cd70f9bc0000000000000000000000000000000000000000000014e66318c6318c6318c600000000000000000000000000000000000000000000000000000004e7fd01fc000000000000000000000000000158b48383939b98ae2adb58e4c9f805830d7e"
+                "data_hex": "cd70f9bc0000000000000000000000000000000000000000000014e66318c6318c6318c600000000000000000000000000000000000000000000000000000075bfb8373b000000000000000000000000000158b48383939b98ae2adb58e4c9f805830d7e"
               }
             ]
           },
           "frontier_momentum": {
             "height": 731,
-            "hash": "961857eedb47b9c80baa086aa6f9a1d74c7b45329000836c8c95cd188375a4a3",
+            "hash": "b84aabcfe40a287c2ae79625a40116f835372ec69b40efd9c944f9640a837dfa",
             "version": 1,
             "timestamp_unix": 1000007300,
             "next_fusion_price": 0,
@@ -5531,12 +5531,12 @@
           "tracked_accounts": [
             {
               "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
-              "height": 7,
-              "frontier_hash": "dc4e55d54056977b6af68129b465346ce67a6119028d9606df8268b329f05bf6",
+              "height": 11,
+              "frontier_hash": "c10a7ea00a0aa60bf0de5d2fd1882cd9ec2da4ac659460b9a7fea3776a8d6672",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
-                  "amount_dec": "121071987196"
+                  "amount_dec": "605727694651"
                 }
               ]
             },
@@ -5558,7 +5558,7 @@
             {
               "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
               "height": 3,
-              "frontier_hash": "cb7a6b37c458b9c3eee25c2c45974e6fc407d4cd972be3b493eca39c8e33a377",
+              "frontier_hash": "5bcb409f4e4b0d79ffd869718d50acbc73219cfd8de338e51f89e17c898edb67",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5573,7 +5573,7 @@
             {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
               "height": 5,
-              "frontier_hash": "c176c88b5a8a79423b17725059965cabee8c4a2997f4f79e4fcd51981e6b145c",
+              "frontier_hash": "938bf3c401f0ea43a834b9861cf201742ae357fb63d77a3a4a28b80aaf5339ec",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5584,7 +5584,7 @@
             {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
               "height": 4,
-              "frontier_hash": "dbd8332d5c3dc4d05004f01469e66bb79a7e2b8bc3721ca80ba53d254c776dbb",
+              "frontier_hash": "6dadebd13fcd474b2b91400a89e0e174fb69c9be554d0eda12b95bfbcdc7fe15",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5595,7 +5595,7 @@
             {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
               "height": 4,
-              "frontier_hash": "b28d62c87b75439ee6d00b5110036c41596f39337f9cbc38543bbf598a18f596",
+              "frontier_hash": "f05f7be8b32aebd68926e09c8b5a66d35c8845ee6cddbc797e4275dca3a14209",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5610,7 +5610,7 @@
             {
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
               "height": 11,
-              "frontier_hash": "88bcae9bd267b86bf4d7cb065ff732f86aa1639983638473e8f32d8b4ca777e8",
+              "frontier_hash": "db84fc97958a585ada1d457ec92929b1505725082b5f4cd33e4bf849993099eb",
               "balances": []
             }
           ],
@@ -5620,32 +5620,32 @@
               "znn": "0"
             },
             "token_mint_receive": {
-              "hash": "88bcae9bd267b86bf4d7cb065ff732f86aa1639983638473e8f32d8b4ca777e8",
+              "hash": "db84fc97958a585ada1d457ec92929b1505725082b5f4cd33e4bf849993099eb",
               "height": 11,
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
-              "from_block_hash": "ac3ee907b720a34b9046d4f48b58208960ad85fc38cf7d83e769ee73397e0bf9",
+              "from_block_hash": "c4533a86ac0fd021958b2bfa3d5504699a9a30b2c62045f1d334bf8a2dfbe8dc",
               "momentum_acknowledged": {
-                "hash": "953376f1ede83dd6388bb545f8c9b1dfe16f5b0ee543e2adbbeac364167c8990",
+                "hash": "0688794ddf6c4ed8086ed4d4d8ed2d9fdeeab63f2f02faa667ccef2282aadc1a",
                 "height": 728
               },
               "data_hex": "0000000000000001",
               "status_code": 1,
-              "changes_hash": "1050858d4d1bd0376d96eff5ae68e6352615e302d3490398bc4c8d0bca082860",
+              "changes_hash": "6211e1dc18399f7df1fd16971828867841ac77454a37f36413107c5c2ca2a9f0",
               "descendant_blocks": [
                 {
-                  "hash": "566d74c2249f6c12e5520ee960505f7f081d3ccad98ac203b67234df6586b127",
+                  "hash": "3699abf4014a3efeeb8ca872f90bad6c76cb07075ca30ac9ca563363cfbff30b",
                   "height": 10,
                   "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
                   "to_address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
-                  "amount_dec": "21071987196",
+                  "amount_dec": "505727694651",
                   "data_hex": ""
                 }
               ]
             },
-            "user_receive_changes": "5ef1412c112cabda6a8b3364a86a45a85d754585a2ef933fa979193570798dee",
+            "user_receive_changes": "8aefe6d72773eafa25f3eb04acc09a14f83f9fc154e054dba2ec24777ac7892d",
             "user_receive_count": 1,
-            "user_receive_hash": "dc4e55d54056977b6af68129b465346ce67a6119028d9606df8268b329f05bf6"
+            "user_receive_hash": "c10a7ea00a0aa60bf0de5d2fd1882cd9ec2da4ac659460b9a7fea3776a8d6672"
           }
         },
         {
@@ -5654,11 +5654,11 @@
           "description": "User1 calls Stake.CollectReward; Stake emits Token.Mint(QSR), Token mints \u0026 sends QSR, User1 receives and deposit zeroes",
           "submitted_block": {
             "block_type": 2,
-            "hash": "31471704b6ae233df6dabe4a5d04f809ea842f50acdda86e5ca8a0c0f161bb42",
-            "previous_hash": "cb7a6b37c458b9c3eee25c2c45974e6fc407d4cd972be3b493eca39c8e33a377",
+            "hash": "55b1bcd0bb01fcb948bc0a2ab2741481065e9a86e28857bf5bef929e0d723bb5",
+            "previous_hash": "5bcb409f4e4b0d79ffd869718d50acbc73219cfd8de338e51f89e17c898edb67",
             "height": 4,
             "momentum_acknowledged": {
-              "hash": "961857eedb47b9c80baa086aa6f9a1d74c7b45329000836c8c95cd188375a4a3",
+              "hash": "b84aabcfe40a287c2ae79625a40116f835372ec69b40efd9c944f9640a837dfa",
               "height": 731
             },
             "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
@@ -5673,15 +5673,15 @@
             "base_plasma": 126000,
             "total_plasma": 126000,
             "changes_hash": "a166d910d3b6c811a532df8b4e1c2e3f776c99cd74d946c0836041529257045b",
-            "proto_hex": "08011064180222220a2031471704b6ae233df6dabe4a5d04f809ea842f50acdda86e5ca8a0c0f161bb422a220a20cb7a6b37c458b9c3eee25c2c45974e6fc407d4cd972be3b493eca39c8e33a37730043a270a220a20961857eedb47b9c80baa086aa6f9a1d74c7b45329000836c8c95cd188375a4a310db0542160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1401b3b6e5adcb4d05f6d9318c6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a20a166d910d3b6c811a532df8b4e1c2e3f776c99cd74d946c0836041529257045bb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba014064093ba5b8924556e2262e68344f16e8121f285f8629e915cd5f8ddb9fed19ca4eeb90a1552acc67ed37459b27d377817878341ec6dc96cf8e975180e2db7202"
+            "proto_hex": "08011064180222220a2055b1bcd0bb01fcb948bc0a2ab2741481065e9a86e28857bf5bef929e0d723bb52a220a205bcb409f4e4b0d79ffd869718d50acbc73219cfd8de338e51f89e17c898edb6730043a270a220a20b84aabcfe40a287c2ae79625a40116f835372ec69b40efd9c944f9640a837dfa10db0542160a1400bbfd629028e53999aa179ac6de460ef72aa76e4a160a1401b3b6e5adcb4d05f6d9318c6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a20a166d910d3b6c811a532df8b4e1c2e3f776c99cd74d946c0836041529257045bb20120198ca7efb3974cbdf5ccf6c30427bf78a8abf95085de1bfe2f188e505dd77096ba0140ee0c2017cc6b38e742a20fdd67ff002f3215d5aed82edbe546dc5e3e0724effdea8464c7640736c4af4b0392376ecb97ff587e854b55c8e0743b87d6562b9105"
           },
           "contract_receive": {
-            "hash": "22926997901d1bc76c8c3b823f0056f3221f390b52d6996229c0d75b3cf274d2",
+            "hash": "47d9249c7934ed86e5e7b9b9a58d6dee8ac962196c0e689e9e34ccce1eca12bc",
             "height": 6,
             "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
-            "from_block_hash": "31471704b6ae233df6dabe4a5d04f809ea842f50acdda86e5ca8a0c0f161bb42",
+            "from_block_hash": "55b1bcd0bb01fcb948bc0a2ab2741481065e9a86e28857bf5bef929e0d723bb5",
             "momentum_acknowledged": {
-              "hash": "72568185008827536e5c69833bebe3b1f2c3ab6f730f2ceda4276215b1faa2a6",
+              "hash": "b0edc46668d1cb084e64de65ab23b22bd80dcfe314b315a36b720935c6a1f410",
               "height": 732
             },
             "data_hex": "0000000000000001",
@@ -5689,7 +5689,7 @@
             "changes_hash": "07a989a9077fbd9a76199baf8eb8f9726252d5faded669b4d33b54509f1ed753",
             "descendant_blocks": [
               {
-                "hash": "9759d70e1a374390ca3d414a5f604f3bf36d1ea2922934ac8e6d46116d096db0",
+                "hash": "2af56b04fb33fd995dfdefa82fa55499e618b0974ecdccbc1864d0b746229edb",
                 "height": 5,
                 "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
                 "to_address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
@@ -5701,7 +5701,7 @@
           },
           "frontier_momentum": {
             "height": 736,
-            "hash": "a5ded64239a900c58d8efebad832cb0dd554d13fc89f907b221ca9c868098e5f",
+            "hash": "753357244ba73baa4f0de258d75ebb5537b48308ad0324f9607a70506f621206",
             "version": 1,
             "timestamp_unix": 1000007350,
             "next_fusion_price": 0,
@@ -5710,12 +5710,12 @@
           "tracked_accounts": [
             {
               "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
-              "height": 7,
-              "frontier_hash": "dc4e55d54056977b6af68129b465346ce67a6119028d9606df8268b329f05bf6",
+              "height": 11,
+              "frontier_hash": "c10a7ea00a0aa60bf0de5d2fd1882cd9ec2da4ac659460b9a7fea3776a8d6672",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
-                  "amount_dec": "121071987196"
+                  "amount_dec": "605727694651"
                 }
               ]
             },
@@ -5737,7 +5737,7 @@
             {
               "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
               "height": 5,
-              "frontier_hash": "875c7028b77f1e2eb828ae5aaf41604a7c7307277b1e1855bb5267b80b3d5377",
+              "frontier_hash": "30972b43c8d347d4932d8693da07b49b36cc6e0c4cbb4c1edb56c17d8aa084a5",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5752,7 +5752,7 @@
             {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
               "height": 5,
-              "frontier_hash": "c176c88b5a8a79423b17725059965cabee8c4a2997f4f79e4fcd51981e6b145c",
+              "frontier_hash": "938bf3c401f0ea43a834b9861cf201742ae357fb63d77a3a4a28b80aaf5339ec",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5763,7 +5763,7 @@
             {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
               "height": 6,
-              "frontier_hash": "22926997901d1bc76c8c3b823f0056f3221f390b52d6996229c0d75b3cf274d2",
+              "frontier_hash": "47d9249c7934ed86e5e7b9b9a58d6dee8ac962196c0e689e9e34ccce1eca12bc",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5774,7 +5774,7 @@
             {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
               "height": 4,
-              "frontier_hash": "b28d62c87b75439ee6d00b5110036c41596f39337f9cbc38543bbf598a18f596",
+              "frontier_hash": "f05f7be8b32aebd68926e09c8b5a66d35c8845ee6cddbc797e4275dca3a14209",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5789,7 +5789,7 @@
             {
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
               "height": 13,
-              "frontier_hash": "b8a4dbc7e5107ba5196c2a6afb36332386f4747e38796bda006263edb20ad22e",
+              "frontier_hash": "da26d2ed4230fc8c8e3fb27b2dfb207b6acb68f3899802541a80c97c2b021663",
               "balances": []
             }
           ],
@@ -5799,12 +5799,12 @@
               "znn": "0"
             },
             "token_mint_receive": {
-              "hash": "b8a4dbc7e5107ba5196c2a6afb36332386f4747e38796bda006263edb20ad22e",
+              "hash": "da26d2ed4230fc8c8e3fb27b2dfb207b6acb68f3899802541a80c97c2b021663",
               "height": 13,
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
-              "from_block_hash": "9759d70e1a374390ca3d414a5f604f3bf36d1ea2922934ac8e6d46116d096db0",
+              "from_block_hash": "2af56b04fb33fd995dfdefa82fa55499e618b0974ecdccbc1864d0b746229edb",
               "momentum_acknowledged": {
-                "hash": "25213856e0688ae767e6b908bcce8cbaf6bc0424092f16d7c53eb90e63af47c4",
+                "hash": "a10e9b4e364d03a5f688888280fd4b8831992ec848082b7f26df84544ebf0192",
                 "height": 733
               },
               "data_hex": "0000000000000001",
@@ -5812,7 +5812,7 @@
               "changes_hash": "aafb862808e2954a0f36e77c4320cbe371d56357c21483aebaf77b569da84c22",
               "descendant_blocks": [
                 {
-                  "hash": "6fc3f1c2f0b0662265230395e816d6bbe395c6fb21295134817242f06c9ee088",
+                  "hash": "7d3b1b772ffa96effdbce04751d4787da8836981f8be9aca243f8b62bdbed1cb",
                   "height": 12,
                   "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
                   "to_address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
@@ -5822,9 +5822,9 @@
                 }
               ]
             },
-            "user_receive_changes": "23bda62c091813da2f0a568ff3d2c4e1d565400b5a39ac7af91fa240deee51fe",
+            "user_receive_changes": "b60c52701f029108a0cbd90e088e97c0bcb36ec790a337eeabdba02530e42cce",
             "user_receive_count": 1,
-            "user_receive_hash": "875c7028b77f1e2eb828ae5aaf41604a7c7307277b1e1855bb5267b80b3d5377"
+            "user_receive_hash": "30972b43c8d347d4932d8693da07b49b36cc6e0c4cbb4c1edb56c17d8aa084a5"
           }
         },
         {
@@ -5833,11 +5833,11 @@
           "description": "Pillar4 calls Sentinel.CollectReward; Sentinel emits 2 Token.Mint descendants (ZNN then QSR), Token mints both, Pillar4 receives both and deposit zeroes",
           "submitted_block": {
             "block_type": 2,
-            "hash": "789b37797796b1f6889163f4c5a121be8ebb0d0137487e5851192c1682c2d707",
+            "hash": "fb057d4c5fc4fa44b7d373c19372ef107874e070293fbde35c685a9a311d450c",
             "previous_hash": "df91b7d49a514820e3026d5665ab71b9557b84f3f90aecdcf963f2f3eee60e64",
             "height": 4,
             "momentum_acknowledged": {
-              "hash": "a5ded64239a900c58d8efebad832cb0dd554d13fc89f907b221ca9c868098e5f",
+              "hash": "753357244ba73baa4f0de258d75ebb5537b48308ad0324f9607a70506f621206",
               "height": 736
             },
             "address": "z1qplpsv3wcm64js30jlumxlatgxxkqr6hgv30fg",
@@ -5852,15 +5852,15 @@
             "base_plasma": 126000,
             "total_plasma": 126000,
             "changes_hash": "a166d910d3b6c811a532df8b4e1c2e3f776c99cd74d946c0836041529257045b",
-            "proto_hex": "08011064180222220a20789b37797796b1f6889163f4c5a121be8ebb0d0137487e5851192c1682c2d7072a220a20df91b7d49a514820e3026d5665ab71b9557b84f3f90aecdcf963f2f3eee60e6430043a270a220a20a5ded64239a900c58d8efebad832cb0dd554d13fc89f907b221ca9c868098e5f10e00542160a14007e18322ec6f559422f97f9b37fab418d600f574a160a1401b3b6e5adcb4d0ccd649e7e6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a20a166d910d3b6c811a532df8b4e1c2e3f776c99cd74d946c0836041529257045bb2012099164e8dbab0c074ff759c39ffaa14ad1029a871b8b704844d0ce7799159c5a9ba0140bde988e4324e02134f55727221bfd7b2cf4338596a54b1d8b55bb603dd3507ff9f5344653e79d242dab11cf0a09dc8ff6c5b14db1e9f371cabea8b8dbe1a4800"
+            "proto_hex": "08011064180222220a20fb057d4c5fc4fa44b7d373c19372ef107874e070293fbde35c685a9a311d450c2a220a20df91b7d49a514820e3026d5665ab71b9557b84f3f90aecdcf963f2f3eee60e6430043a270a220a20753357244ba73baa4f0de258d75ebb5537b48308ad0324f9607a70506f62120610e00542160a14007e18322ec6f559422f97f9b37fab418d600f574a160a1401b3b6e5adcb4d0ccd649e7e6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a20a166d910d3b6c811a532df8b4e1c2e3f776c99cd74d946c0836041529257045bb2012099164e8dbab0c074ff759c39ffaa14ad1029a871b8b704844d0ce7799159c5a9ba0140032d6ce09a21f83b917b8a9e77c87fce070dd9e185bd3d4c0c593a77287a910369f36c66edfa967630d40c63cd906d1ecab6f14dfe704063d59459e402752404"
           },
           "contract_receive": {
-            "hash": "00548058bc89f314a80055c5ec5901fdb74bf33ec29cee80315b88d34f312087",
+            "hash": "9e21df832eef02731828d186ff3b58c132a04bcf458847b3c71bc94d0b3cfc37",
             "height": 7,
             "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
-            "from_block_hash": "789b37797796b1f6889163f4c5a121be8ebb0d0137487e5851192c1682c2d707",
+            "from_block_hash": "fb057d4c5fc4fa44b7d373c19372ef107874e070293fbde35c685a9a311d450c",
             "momentum_acknowledged": {
-              "hash": "48984c41be91f138b08c6b3d2e17a44cd28c75670aaca4ddff3dabe1f2206b98",
+              "hash": "ab7d039bcef69d7cdec1164b84f203679e65ab78e643e4faaa3cc19c0d8f72a0",
               "height": 737
             },
             "data_hex": "0000000000000001",
@@ -5868,7 +5868,7 @@
             "changes_hash": "df5697775ba580b6701667361aa3c7de1ddaa24818c80c5033927a64187d2866",
             "descendant_blocks": [
               {
-                "hash": "5f13877110fdf12223d2600876555df467156e4956ea4166aef0ce8c3ac70c1c",
+                "hash": "62d06c5fd43b30a62ca271e7da551da0a122f0b77144d89041df8370649482ba",
                 "height": 5,
                 "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
                 "to_address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
@@ -5877,7 +5877,7 @@
                 "data_hex": "cd70f9bc0000000000000000000000000000000000000000000014e66318c6318c6318c6000000000000000000000000000000000000000000000000000000572bfaa000000000000000000000000000007e18322ec6f559422f97f9b37fab418d600f57"
               },
               {
-                "hash": "111eeec9d083c64e956ca23b8fea99d64002e9be3f2fb63326a44d8d1edc45ec",
+                "hash": "a31701c27b1c94eb79bb0f38dc7a1d8f686b19b601a4953fab091c5cf08ff359",
                 "height": 6,
                 "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
                 "to_address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
@@ -5889,7 +5889,7 @@
           },
           "frontier_momentum": {
             "height": 743,
-            "hash": "4aa1629ab648b15ccdc409a3c03ecbf34cf729db198afd0abc60981e174c088e",
+            "hash": "0d84488c815724d9d9e96cb7f7a88bfc01d1f2dbe7618d41ede476e5afa661d3",
             "version": 1,
             "timestamp_unix": 1000007420,
             "next_fusion_price": 0,
@@ -5898,19 +5898,19 @@
           "tracked_accounts": [
             {
               "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
-              "height": 7,
-              "frontier_hash": "dc4e55d54056977b6af68129b465346ce67a6119028d9606df8268b329f05bf6",
+              "height": 11,
+              "frontier_hash": "c10a7ea00a0aa60bf0de5d2fd1882cd9ec2da4ac659460b9a7fea3776a8d6672",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
-                  "amount_dec": "121071987196"
+                  "amount_dec": "605727694651"
                 }
               ]
             },
             {
               "address": "z1qplpsv3wcm64js30jlumxlatgxxkqr6hgv30fg",
               "height": 6,
-              "frontier_hash": "d62ff72ae980365bb6f138c6746e166e6bfe076b241af52776e97cd452c74c55",
+              "frontier_hash": "bd1f9b0e14b45614b7754e1c881d7ff2e2a7eaf487c9e29d63c210441bd809ee",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5925,7 +5925,7 @@
             {
               "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
               "height": 5,
-              "frontier_hash": "875c7028b77f1e2eb828ae5aaf41604a7c7307277b1e1855bb5267b80b3d5377",
+              "frontier_hash": "30972b43c8d347d4932d8693da07b49b36cc6e0c4cbb4c1edb56c17d8aa084a5",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5940,7 +5940,7 @@
             {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
               "height": 5,
-              "frontier_hash": "c176c88b5a8a79423b17725059965cabee8c4a2997f4f79e4fcd51981e6b145c",
+              "frontier_hash": "938bf3c401f0ea43a834b9861cf201742ae357fb63d77a3a4a28b80aaf5339ec",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5951,7 +5951,7 @@
             {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
               "height": 6,
-              "frontier_hash": "22926997901d1bc76c8c3b823f0056f3221f390b52d6996229c0d75b3cf274d2",
+              "frontier_hash": "47d9249c7934ed86e5e7b9b9a58d6dee8ac962196c0e689e9e34ccce1eca12bc",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -5962,7 +5962,7 @@
             {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
               "height": 7,
-              "frontier_hash": "00548058bc89f314a80055c5ec5901fdb74bf33ec29cee80315b88d34f312087",
+              "frontier_hash": "9e21df832eef02731828d186ff3b58c132a04bcf458847b3c71bc94d0b3cfc37",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -5977,7 +5977,7 @@
             {
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
               "height": 17,
-              "frontier_hash": "9390a7b2cf433db02deec65042350baaf02eb5ef2f916beef62f74b01b2f18f6",
+              "frontier_hash": "d9d3bebbe50bcb7f46e13d0fee6d3bd6a0065e15df185f7fec3b1cea7c9e204f",
               "balances": []
             }
           ],
@@ -5987,12 +5987,12 @@
               "znn": "0"
             },
             "token_mint_qsr_receive": {
-              "hash": "9390a7b2cf433db02deec65042350baaf02eb5ef2f916beef62f74b01b2f18f6",
+              "hash": "d9d3bebbe50bcb7f46e13d0fee6d3bd6a0065e15df185f7fec3b1cea7c9e204f",
               "height": 17,
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
-              "from_block_hash": "111eeec9d083c64e956ca23b8fea99d64002e9be3f2fb63326a44d8d1edc45ec",
+              "from_block_hash": "a31701c27b1c94eb79bb0f38dc7a1d8f686b19b601a4953fab091c5cf08ff359",
               "momentum_acknowledged": {
-                "hash": "551096ce1ad35861fe96d7932d5c00cc904b08a6567c24e05acb2d76d5ac8f6f",
+                "hash": "d427d783a29e9f312324f15695a80f3e828fa38cdf0b23ade2f8f36867cf6b03",
                 "height": 738
               },
               "data_hex": "0000000000000001",
@@ -6000,7 +6000,7 @@
               "changes_hash": "71e82184eb7f3131c5386dae4f12df10b44b747f852b139cdd0810e4a68685aa",
               "descendant_blocks": [
                 {
-                  "hash": "1368a47711b59dfec8ccde2b13a0225abb2e84316f9118c21484a3bd2ae08b15",
+                  "hash": "edc97a8b340d4137425f6f02755b4b6b4f16997f88452c3ed8d17963898d36ae",
                   "height": 16,
                   "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
                   "to_address": "z1qplpsv3wcm64js30jlumxlatgxxkqr6hgv30fg",
@@ -6011,20 +6011,20 @@
               ]
             },
             "token_mint_znn_receive": {
-              "hash": "f45b68f518649ce5bb9bc8224b1113d79ee85cd753c3ff8ea8188a2307946f2a",
+              "hash": "1b90b8455689d949560777098d51aead638ee211c0ab52951c28c85e2a7bdd32",
               "height": 15,
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
-              "from_block_hash": "5f13877110fdf12223d2600876555df467156e4956ea4166aef0ce8c3ac70c1c",
+              "from_block_hash": "62d06c5fd43b30a62ca271e7da551da0a122f0b77144d89041df8370649482ba",
               "momentum_acknowledged": {
-                "hash": "551096ce1ad35861fe96d7932d5c00cc904b08a6567c24e05acb2d76d5ac8f6f",
+                "hash": "d427d783a29e9f312324f15695a80f3e828fa38cdf0b23ade2f8f36867cf6b03",
                 "height": 738
               },
               "data_hex": "0000000000000001",
               "status_code": 1,
-              "changes_hash": "6909d39bed3b23a1661048a8515daf7c957b7a767b292f1ba4f3317f5192c88e",
+              "changes_hash": "d7f7c7a8b40120a85384d22801c4f9ee376c54d8dcd4a6864b13ca2ccf4e948c",
               "descendant_blocks": [
                 {
-                  "hash": "4c2ebcc0606ae878a4faf94a1cd398720c15e011a26143c499facb18165cabbc",
+                  "hash": "24a5e8f0ad560301464a42f72293e5aa3b5d32f289c9429c37dff586212202bb",
                   "height": 14,
                   "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
                   "to_address": "z1qplpsv3wcm64js30jlumxlatgxxkqr6hgv30fg",
@@ -6035,12 +6035,12 @@
               ]
             },
             "user_receive_changes": [
-              "b1fa392b2c4a2671b42e6995cf9236d773c22f0e8a9ac67be0aabd0adb0260ea",
-              "fb8ca838df89150e97ba52f611d663dfcca5327351f17df8fe4c37b7d01c28d1"
+              "acd8b250c2cbd9d0ca350e8bdf383dd0ed6a4f24e597aaf57392656aed7a6945",
+              "b1f516e09191e84f1f2701cf54349e1329118bf4f984b314435d33ddd1be3dba"
             ],
             "user_receive_hashes": [
-              "3e8c695532132ac98f61ca8517004779a7b5422ac60652986f3965898ff582cc",
-              "d62ff72ae980365bb6f138c6746e166e6bfe076b241af52776e97cd452c74c55"
+              "57487ec50e973589d90b272cd1842ad9f0f78e2cbd731cd77f4a3600affbb46b",
+              "bd1f9b0e14b45614b7754e1c881d7ff2e2a7eaf487c9e29d63c210441bd809ee"
             ]
           }
         },
@@ -6050,11 +6050,11 @@
           "description": "Second Sentinel.CollectReward after deposit is drained fails (status=2, ErrNothingToWithdraw)",
           "submitted_block": {
             "block_type": 2,
-            "hash": "d6a079258208ed35226997a59b915ee492142ba5a18d26699932c1311d171920",
-            "previous_hash": "d62ff72ae980365bb6f138c6746e166e6bfe076b241af52776e97cd452c74c55",
+            "hash": "172628853aabe6faa8b4901a4b816f71d7c954bef0cec40e891f4f3da85408b1",
+            "previous_hash": "bd1f9b0e14b45614b7754e1c881d7ff2e2a7eaf487c9e29d63c210441bd809ee",
             "height": 7,
             "momentum_acknowledged": {
-              "hash": "4aa1629ab648b15ccdc409a3c03ecbf34cf729db198afd0abc60981e174c088e",
+              "hash": "0d84488c815724d9d9e96cb7f7a88bfc01d1f2dbe7618d41ede476e5afa661d3",
               "height": 743
             },
             "address": "z1qplpsv3wcm64js30jlumxlatgxxkqr6hgv30fg",
@@ -6069,15 +6069,15 @@
             "base_plasma": 126000,
             "total_plasma": 126000,
             "changes_hash": "2dbccd8c83bd4af659914d7d8e4acf343d08caa3175281a050e2321779c3ec62",
-            "proto_hex": "08011064180222220a20d6a079258208ed35226997a59b915ee492142ba5a18d26699932c1311d1719202a220a20d62ff72ae980365bb6f138c6746e166e6bfe076b241af52776e97cd452c74c5530073a270a220a204aa1629ab648b15ccdc409a3c03ecbf34cf729db198afd0abc60981e174c088e10e70542160a14007e18322ec6f559422f97f9b37fab418d600f574a160a1401b3b6e5adcb4d0ccd649e7e6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a202dbccd8c83bd4af659914d7d8e4acf343d08caa3175281a050e2321779c3ec62b2012099164e8dbab0c074ff759c39ffaa14ad1029a871b8b704844d0ce7799159c5a9ba01409d45a73771caf896e7237b71e8c23de9ea905c2fd4fd08f5506ee7af4b9b3d1cc061a2fe8745310068a488687b517672f81934ea0af1bc2ddc5c53716236a604"
+            "proto_hex": "08011064180222220a20172628853aabe6faa8b4901a4b816f71d7c954bef0cec40e891f4f3da85408b12a220a20bd1f9b0e14b45614b7754e1c881d7ff2e2a7eaf487c9e29d63c210441bd809ee30073a270a220a200d84488c815724d9d9e96cb7f7a88bfc01d1f2dbe7618d41ede476e5afa661d310e70542160a14007e18322ec6f559422f97f9b37fab418d600f574a160a1401b3b6e5adcb4d0ccd649e7e6318c6318c6318c6522000000000000000000000000000000000000000000000000000000000000000005a0a0000000000000000000062220a2000000000000000000000000000000000000000000000000000000000000000007204af43d3f078b0d80792010800000000000000009801b0d807a001b0d807aa01220a202dbccd8c83bd4af659914d7d8e4acf343d08caa3175281a050e2321779c3ec62b2012099164e8dbab0c074ff759c39ffaa14ad1029a871b8b704844d0ce7799159c5a9ba014028db01dfbbf6c9127ca3339507dea80718154b989a191a235eafb4b7d13e72f36652eb55e0035f651f52f05a3f3e4676e85015c089440a0e8aa38652793fc60c"
           },
           "contract_receive": {
-            "hash": "4daca27a995e826322b8c89cc02628362e3336ced95cc5fc389041919809dc1b",
+            "hash": "f328665ce3eebb4e50159e52503302606d70f42039f116a6615090e6000924fb",
             "height": 8,
             "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
-            "from_block_hash": "d6a079258208ed35226997a59b915ee492142ba5a18d26699932c1311d171920",
+            "from_block_hash": "172628853aabe6faa8b4901a4b816f71d7c954bef0cec40e891f4f3da85408b1",
             "momentum_acknowledged": {
-              "hash": "e798b3af3f9f6a955211eb2099639a46af37346b2c0975bbc35337998a173f5a",
+              "hash": "92f78092aefaceecff03532fd2e9e817a0302ebe97705eada4d53205a420853e",
               "height": 744
             },
             "data_hex": "0000000000000002",
@@ -6088,7 +6088,7 @@
           },
           "frontier_momentum": {
             "height": 745,
-            "hash": "747547dc7df40b4e45645927f96c817de5811d85a2666159cbc593c955bd8892",
+            "hash": "3d70495264144ee8521e32050224d920835a14786ab5c7353044411f5264b45b",
             "version": 1,
             "timestamp_unix": 1000007440,
             "next_fusion_price": 0,
@@ -6097,19 +6097,19 @@
           "tracked_accounts": [
             {
               "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
-              "height": 7,
-              "frontier_hash": "dc4e55d54056977b6af68129b465346ce67a6119028d9606df8268b329f05bf6",
+              "height": 11,
+              "frontier_hash": "c10a7ea00a0aa60bf0de5d2fd1882cd9ec2da4ac659460b9a7fea3776a8d6672",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
-                  "amount_dec": "121071987196"
+                  "amount_dec": "605727694651"
                 }
               ]
             },
             {
               "address": "z1qplpsv3wcm64js30jlumxlatgxxkqr6hgv30fg",
               "height": 7,
-              "frontier_hash": "d6a079258208ed35226997a59b915ee492142ba5a18d26699932c1311d171920",
+              "frontier_hash": "172628853aabe6faa8b4901a4b816f71d7c954bef0cec40e891f4f3da85408b1",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -6124,7 +6124,7 @@
             {
               "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
               "height": 5,
-              "frontier_hash": "875c7028b77f1e2eb828ae5aaf41604a7c7307277b1e1855bb5267b80b3d5377",
+              "frontier_hash": "30972b43c8d347d4932d8693da07b49b36cc6e0c4cbb4c1edb56c17d8aa084a5",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -6139,7 +6139,7 @@
             {
               "address": "z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg",
               "height": 5,
-              "frontier_hash": "c176c88b5a8a79423b17725059965cabee8c4a2997f4f79e4fcd51981e6b145c",
+              "frontier_hash": "938bf3c401f0ea43a834b9861cf201742ae357fb63d77a3a4a28b80aaf5339ec",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -6150,7 +6150,7 @@
             {
               "address": "z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62",
               "height": 6,
-              "frontier_hash": "22926997901d1bc76c8c3b823f0056f3221f390b52d6996229c0d75b3cf274d2",
+              "frontier_hash": "47d9249c7934ed86e5e7b9b9a58d6dee8ac962196c0e689e9e34ccce1eca12bc",
               "balances": [
                 {
                   "token_standard": "zts1znnxxxxxxxxxxxxx9z4ulx",
@@ -6161,7 +6161,7 @@
             {
               "address": "z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r",
               "height": 8,
-              "frontier_hash": "4daca27a995e826322b8c89cc02628362e3336ced95cc5fc389041919809dc1b",
+              "frontier_hash": "f328665ce3eebb4e50159e52503302606d70f42039f116a6615090e6000924fb",
               "balances": [
                 {
                   "token_standard": "zts1qsrxxxxxxxxxxxxxmrhjll",
@@ -6176,10 +6176,257 @@
             {
               "address": "z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0",
               "height": 17,
-              "frontier_hash": "9390a7b2cf433db02deec65042350baaf02eb5ef2f916beef62f74b01b2f18f6",
+              "frontier_hash": "d9d3bebbe50bcb7f46e13d0fee6d3bd6a0065e15df185f7fec3b1cea7c9e204f",
               "balances": []
             }
           ]
+        }
+      ]
+    }
+  ],
+  "pillar_epochs": [
+    {
+      "name": "delegation_before_the_epoch",
+      "delegate_at": 300,
+      "until": 1441,
+      "history": [
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 119,
+          "expectedBlockNum": 120,
+          "weight": "2100000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        }
+      ],
+      "uncollected": [
+        {
+          "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
+          "znn": "759356800000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju",
+          "znn": "761472000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqc8hqalt8je538849rf78nhgek30axq8h0g69",
+          "znn": "761472000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+          "znn": "496281600000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+          "znn": "330854400000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qrs2lpccnsneglhnnfwvlsj0qncnxjnwlfmjac",
+          "znn": "41472000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qraz4ermhhua89a0h0gxxan4lnzrfutgs6xxe2",
+          "znn": "20736000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09",
+          "znn": "20736000000",
+          "qsr": "0"
+        }
+      ]
+    },
+    {
+      "name": "delegation_in_the_epoch",
+      "delegate_at": 540,
+      "until": 1800,
+      "history": [
+        {
+          "epoch": 3,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "900000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1700000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-1",
+          "producedBlockNum": 119,
+          "expectedBlockNum": 120,
+          "weight": "2100000000000"
+        },
+        {
+          "epoch": 3,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "1400000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "600000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-cool",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 3,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 2,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 1,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        },
+        {
+          "epoch": 0,
+          "name": "TEST-pillar-znn",
+          "producedBlockNum": 120,
+          "expectedBlockNum": 120,
+          "weight": "200000000000"
+        }
+      ],
+      "uncollected": [
+        {
+          "address": "z1qqq43dyrswfehx9w9td43exflqzcxrt7g6alah",
+          "znn": "1013180800000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju",
+          "znn": "1015296000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqc8hqalt8je538849rf78nhgek30axq8h0g69",
+          "znn": "1015296000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+          "znn": "662169600000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+          "znn": "441446400000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qrs2lpccnsneglhnnfwvlsj0qncnxjnwlfmjac",
+          "znn": "55296000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qraz4ermhhua89a0h0gxxan4lnzrfutgs6xxe2",
+          "znn": "27648000000",
+          "qsr": "0"
+        },
+        {
+          "address": "z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09",
+          "znn": "27648000000",
+          "qsr": "0"
         }
       ]
     }

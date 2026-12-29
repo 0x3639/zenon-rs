@@ -565,7 +565,7 @@ impl RewardsHarness {
         chain.start().expect("Chain::start");
 
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         consensus.init().expect("Consensus::init");
         consensus.start().expect("Consensus::start");
 
@@ -621,7 +621,7 @@ impl RewardsHarness {
     }
 
     fn tick(&mut self) {
-        let blocks = self.chain.get_new_momentum_content();
+        let blocks = self.chain.get_all_uncommitted_account_blocks();
         let m_store = self
             .chain
             .get_frontier_momentum_store()

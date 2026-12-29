@@ -353,6 +353,13 @@ impl<T> RwLock<T> {
 }
 
 impl<T: ?Sized> RwLock<T> {
+    /// Whether a panic has ended somebody's write access, and maybe left half a change behind.
+    #[inline]
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
     /// Acquires shared read access, recovering from poison.
     #[inline]
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
@@ -531,6 +538,7 @@ mod tests {
 
         let rw = Arc::new(RwLock::new(30u64));
         let rw2 = Arc::clone(&rw);
+        assert!(!rw.is_poisoned());
         let _ = std::thread::spawn(move || {
             let mut g = rw2.write();
             *g = 40;
@@ -538,6 +546,7 @@ mod tests {
         })
         .join();
         assert_eq!(*rw.read(), 40);
+        assert!(rw.is_poisoned());
     }
 
     #[test]

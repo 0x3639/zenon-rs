@@ -5,7 +5,8 @@
 //! - [`WriteOnceStore`] (crash-safe immutable sorted runs + 14-bit/key Bloom filters for the 8 write-once `NomState` prefixes)
 //! - [`HotStateCache`] (256-shard C1 `committed_tx_id`-coherent RAM cache)
 //! - [`FlatOverlay`] + [`AccountKeyBuf`] + [`StateView`] (single-owner arena overlay & 1-byte `ChainCache` tag)
-//! - [`HistoricalView`] + [`RollbackCache`] (lock-free ancestor reconstruction)
+//! - [`HistoricalView`] + [`RollbackCache`] (lock-free ancestor reconstruction) and
+//!   [`HistoricalStepper`] (many ancestors in one walk)
 //! - [`VersionedStore`] + [`FrontierView`] + [`StagedBatchView`] + [`FinalityWatermark`] (B3+C1 Stage-5 FIFO flusher)
 
 #![forbid(unsafe_code)]
@@ -16,6 +17,7 @@ pub mod error;
 pub mod height_log;
 pub mod historical;
 pub mod hot_cache;
+pub mod offline;
 pub mod overlay;
 pub mod patch;
 pub mod snap_file;
@@ -34,12 +36,15 @@ pub use engine::{
     TableWrite, WriteBatch, COMMIT_TX_ID_KEY,
 };
 pub use error::StoreError;
-pub use height_log::{HeightLog, HeightLogConfig, HeightRecord, HeightRecordRef};
-pub use historical::{DeltaMap, HistoricalView, RollbackCache};
-pub use hot_cache::{
-    default_budget_for_ram, CacheLookup, CachedValue, HotCacheStats, HotStateCache,
-    DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,
+pub use height_log::{
+    HeightLog, HeightLogConfig, HeightLogPin, HeightRecord, HeightRecordRef, RemovedRecords,
+    REMOVED_RECORDS_MAX_BYTES,
 };
+pub use historical::{DeltaMap, HistoricalStepper, HistoricalView, RollbackCache};
+pub use hot_cache::{
+    CacheLookup, CachedValue, HotCacheStats, HotStateCache, DEFAULT_HOT_CACHE_BYTES, NUM_SHARDS,
+};
+pub use offline::{compact_store, UnchangedStore};
 pub use overlay::{
     decode_cache_value, encode_cache_value, encode_cache_value_into, AccountKeyBuf, FlatOverlay,
     StateView, ValueSpan, CACHE_PRESENT_TAG,
@@ -53,5 +58,5 @@ pub use write_once::{
     is_write_once_key, range_may_overlap_write_once, size_tier, PreparedWriteOnceCommit, RunMeta,
     WriteOnceManifest, WriteOnceRangeIter, WriteOnceSnapshot, WriteOnceStore, WO_MANIFEST_META_KEY,
     WRITE_ONCE_BLOOM_BITS_PER_KEY, WRITE_ONCE_BLOOM_K, WRITE_ONCE_DIR_NAME, WRITE_ONCE_FANOUT,
-    WRITE_ONCE_MAX_LEVEL, WRITE_ONCE_MAX_RUNS,
+    WRITE_ONCE_MAX_LEVEL, WRITE_ONCE_MAX_RUNS, WRITE_ONCE_USUAL_RUNS,
 };

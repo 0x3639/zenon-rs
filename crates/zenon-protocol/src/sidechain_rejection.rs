@@ -8,11 +8,10 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 
 use tokio::time::{Duration, Instant};
-use zenon_common::bytes::join_bytes;
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::types::{AccountHeader, Hash};
-use zenon_nom::DetailedMomentum;
-use zenon_vm::verifier::VerifierError;
+use zenon_common::types::{AccountHeader, Hash, HashHeight};
+use zenon_nom::{DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE};
+use zenon_vm::verifier::{self, VerifierError};
 use zenon_vm::VmError;
 
 use crate::clock::NowFn;
@@ -38,7 +37,7 @@ fn verifier_matches(v: &VerifierError, pred: &impl Fn(&VerifierError) -> bool) -
     if pred(v) {
         return true;
     }
-    if let VerifierError::DescendantVerify(inner) = v {
+    if let VerifierError::DescendantVerify(inner) | VerifierError::UncommittedBody(inner) = v {
         return verifier_matches(inner, pred);
     }
     false
@@ -61,22 +60,13 @@ fn any_verifier_error(err: &ProtocolError, pred: impl Fn(&VerifierError) -> bool
 /// the momentum (`validationFailure`).
 ///
 /// Everything else is returned unchanged, so it is never remembered and never quarantines the
-/// peer: store errors, `VerifierError::Internal`, `VmError::VmRunPanic`,
-/// `AutoReceiveFailedGenerationMismatch`, and `VerifierError::MTimestampInTheFuture`.
+/// peer: store errors and `VerifierError::Internal`. Failures of a single account-block go through
+/// [`account_block_failure`].
 pub fn validation_failure(err: ProtocolError) -> ProtocolError {
-    if any_verifier_error(&err, |v| {
-        v.is_internal() || matches!(v, VerifierError::MTimestampInTheFuture)
-    }) || err.is_vm_run_panic()
-    {
+    if any_verifier_error(&err, VerifierError::is_internal) {
         return err;
     }
-    if any_verifier_error(&err, VerifierError::is_validation_error)
-        || err.is_vm_error(VmError::AutoReceiveChangesHashMismatch)
-        || err.is_vm_error(VmError::AutoReceiveHashMismatch)
-        || err.is_vm_error(VmError::BlockPlasmaLimitReached)
-        || err.is_vm_error(VmError::NotEnoughPlasma)
-        || err.is_vm_error(VmError::NotEnoughTotalPlasma)
-    {
+    if any_verifier_error(&err, |v| v.is_validation_error() || v.is_uncommitted_body()) {
         return ProtocolError::Validation {
             cause: Box::new(err),
         };
@@ -84,26 +74,30 @@ pub fn validation_failure(err: ProtocolError) -> ProtocolError {
     err
 }
 
-/// Verdicts that depend on what else the batch or the state holds rather than
-/// on the candidate's own bytes (`contextVerdicts`): the same candidate can be
-/// valid in a complete batch.
-fn is_context_verdict(v: &VerifierError) -> bool {
-    matches!(
-        v,
-        VerifierError::MPreviousMissing
-            | VerifierError::AbPreviousMissing
-            | VerifierError::AbMaMissing
-            | VerifierError::AbFromBlockMissing
-    )
-}
-
-/// Reports whether `cause` is a verdict the candidate's own bytes reproduce, so
-/// that remembering those bytes is sound (`rememberable`).
-pub fn rememberable(cause: &ProtocolError) -> bool {
-    if cause.is_uncommitted_body() || cause.is_vm_run_panic() {
-        return false;
+/// Classifies the failure of an account-block of `momentum`.
+///
+/// Whatever is wrong with the block is held against the peer that delivered it, and never against
+/// the hash of the momentum (go-zenon-v1 `UncommittedBodyError` around `ApplyBlock`). What this
+/// node failed at itself is returned unchanged. That includes a contract receive it can't execute
+/// to compare the results (go-zenon-v1 `AutoReceiveFailedGenerationMismatchError`).
+pub fn account_block_failure(
+    momentum: HashHeight,
+    block_type: u64,
+    err: ProtocolError,
+) -> ProtocolError {
+    if any_verifier_error(&err, VerifierError::is_internal) {
+        return err;
     }
-    !any_verifier_error(cause, is_context_verdict)
+    let refused = any_verifier_error(&err, |v| v.is_validation_error() || v.is_uncommitted_body())
+        || err.is_vm_error(VmError::AutoReceiveChangesHashMismatch)
+        || err.is_vm_error(VmError::AutoReceiveHashMismatch)
+        || (block_type != BLOCK_TYPE_CONTRACT_RECEIVE
+            && (err.is_vm_refusal() || err.is_vm_run_panic()));
+    if refused {
+        ProtocolError::uncommitted_body(momentum, err)
+    } else {
+        err
+    }
 }
 
 /// Reports whether `err` stems strictly from wire bytes **not** committed under `Momentum.Hash`
@@ -113,7 +107,8 @@ pub fn rememberable(cause: &ProtocolError) -> bool {
 ///    not match `Content[i].hash`.
 /// 2. Failures strictly in the **5 `AccountBlock` fields excluded from `AccountBlock.compute_hash()`**
 ///    (`public_key`, `signature`, `base_plasma`, `total_plasma`, `changes_hash`), including
-///    `VmError::AutoReceiveChangesHashMismatch`.
+///    `VmError::AutoReceiveChangesHashMismatch`, and whatever else the verifier blames on such
+///    bytes ([`VerifierError::UncommittedBody`]).
 /// 3. `Momentum.ChangesHash` mismatch (`VerifierError::MChangesHashInvalid`) whenever
 ///    `!detailed.momentum.content.0.is_empty()` — prevents an account owner from re-signing an
 ///    included block with an alternate valid signature so all per-block checks pass while poisoning
@@ -121,7 +116,12 @@ pub fn rememberable(cause: &ProtocolError) -> bool {
 ///    When `detailed.momentum.content.0.is_empty()`, `MChangesHashInvalid` IS committed and poisons
 ///    `rejected_candidates`!
 /// 4. V1 momentum (`version == 1`) carrying non-zero `NextFusionPrice` / `NextWorkPrice`
-///    (excluded from V1 `Momentum.compute_hash()`).
+///    (excluded from V1 `Momentum.compute_hash()`). The verifier reports them as data that must
+///    be zero.
+/// 5. Any other content or recency verdict on account-blocks that are not what the momentum
+///    lists (`wrapIfBodyTampered`).
+/// 6. An account-block that names a block or momentum it cannot follow on. The same momentum can
+///    be valid on another branch.
 pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolError) -> bool {
     if err.is_uncommitted_body() {
         return true;
@@ -131,6 +131,7 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
     }
     let has_content = !detailed.momentum.content.0.is_empty();
     let is_v1 = detailed.momentum.version == 1;
+    let tampered = || verifier::body_tampered(&detailed.account_blocks);
     any_verifier_error(err, |v| match v {
         VerifierError::AbHashMissing
         | VerifierError::AbHashInvalid
@@ -140,33 +141,34 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
         | VerifierError::AbSignatureInvalid
         | VerifierError::AbSignatureMissing
         | VerifierError::AbSignatureMustBeZero
-        | VerifierError::AbPlasmaMustBeZero => true,
+        | VerifierError::AbPlasmaMustBeZero
+        | VerifierError::UncommittedBody(_) => true,
+        v if is_block_context_verdict(v) => true,
         VerifierError::MChangesHashInvalid => has_content,
         VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. } => {
-            is_v1
+            is_v1 || tampered()
         }
+        VerifierError::MDataMustBeZero => is_v1 && detailed.momentum.data.is_empty(),
+        VerifierError::MContentTooBig
+        | VerifierError::MStaleAcknowledgement
+        | VerifierError::MStaleAcknowledgementMissing => tampered(),
         _ => false,
     })
 }
 
-/// Identifies a candidate by every byte the peer served for it: the momentum
-/// and its account blocks as serialized, which includes the fields the hashes
-/// do not cover (signatures, public keys, a block's changes-hash)
-/// (`candidateKey`).
-///
-/// Returns `None` when the candidate cannot be serialized.
-pub fn candidate_key(detailed: &DetailedMomentum) -> Option<Hash> {
-    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(1 + detailed.account_blocks.len());
-    parts.push(detailed.momentum.serialize().ok()?);
-    for block in &detailed.account_blocks {
-        parts.push(block.serialize().ok()?);
-    }
-    let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    Some(Hash::new(&join_bytes(&slices)))
+/// Verdicts on an account-block that depend on what the chain or the batch holds
+/// (`contextVerdicts`).
+fn is_block_context_verdict(v: &VerifierError) -> bool {
+    matches!(
+        v,
+        VerifierError::AbPreviousMissing
+            | VerifierError::AbMaMissing
+            | VerifierError::AbFromBlockMissing
+    )
 }
 
-/// Remembers candidate keys rejected on a consensus check, each until an expiry
-/// read from the per-instance clock (`rejectedCandidates`).
+/// Remembers the hashes of momentums that were refused, each until an expiry read from the
+/// per-instance clock (go-zenon-v1 `RejectedCandidates`).
 ///
 /// Uses `RandomState` (SipHash-1-3, C6) and a leaf `L6` mutex held only for
 /// map lookup/insert/eviction.
@@ -174,7 +176,7 @@ pub struct RejectedCandidates {
     ttl: Duration,
     cap: usize,
     now: NowFn,
-    until: Mutex<HashMap<Hash, Instant, RandomState>>,
+    entries: Mutex<HashMap<Hash, Instant, RandomState>>,
 }
 
 impl RejectedCandidates {
@@ -184,47 +186,46 @@ impl RejectedCandidates {
             ttl,
             cap,
             now,
-            until: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
+            entries: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
         }
     }
 
-    /// Remembers `key` for `ttl` from now, refreshing an existing entry.
-    pub fn add(&self, key: Hash) {
+    /// Remembers `hash` for `ttl` from now, refreshing an existing entry. The zero hash names no
+    /// momentum.
+    pub fn add(&self, hash: Hash) {
+        if hash.is_zero() {
+            return;
+        }
         let now = (self.now)();
-        let mut until = self.until.lock();
-        until.retain(|_, u| now < *u);
-        if !until.contains_key(&key) && until.len() >= self.cap {
-            let mut oldest: Option<(Hash, Instant)> = None;
-            for (&k, &u) in until.iter() {
-                if oldest.is_none_or(|(_, o)| u < o) {
-                    oldest = Some((k, u));
-                }
-            }
-            if let Some((k, _)) = oldest {
-                until.remove(&k);
+        let mut entries = self.entries.lock();
+        entries.retain(|_, until| now < *until);
+        if !entries.contains_key(&hash) && entries.len() >= self.cap {
+            let oldest = entries.iter().min_by_key(|(_, &until)| until);
+            if let Some(oldest) = oldest.map(|(&hash, _)| hash) {
+                entries.remove(&oldest);
             }
         }
-        until.insert(key, now + self.ttl);
+        entries.insert(hash, now + self.ttl);
     }
 
-    /// Reports whether `key` is remembered and not yet expired.
-    pub fn has(&self, key: Hash) -> bool {
+    /// Reports whether `hash` is remembered and not yet expired.
+    pub fn has(&self, hash: Hash) -> bool {
         let now = (self.now)();
-        let mut until = self.until.lock();
-        match until.get(&key) {
-            None => false,
-            Some(&u) if now >= u => {
-                until.remove(&key);
-                false
-            }
-            Some(_) => true,
+        let mut entries = self.entries.lock();
+        let Some(&until) = entries.get(&hash) else {
+            return false;
+        };
+        if now >= until {
+            entries.remove(&hash);
+            return false;
         }
+        true
     }
 
     /// Returns the number of entries currently stored (expired entries included
     /// until swept).
     pub fn len(&self) -> usize {
-        self.until.lock().len()
+        self.entries.lock().len()
     }
 
     /// Reports whether no entries are currently stored.
@@ -237,9 +238,15 @@ impl RejectedCandidates {
 mod tests {
     use super::*;
     use crate::clock::SteppedClock;
+    use zenon_abi::definition::DefinitionError;
+    use zenon_chain::ChainError;
+    use zenon_common::storage::KvError;
     use zenon_common::types::Address;
     use zenon_nom::{AccountBlock, Momentum, MomentumContent, BLOCK_TYPE_USER_SEND};
-    use zenon_vm::VmExecError;
+    use zenon_store::StoreError;
+    use zenon_vm::{
+        AutoReceiveFailedGenerationMismatchError, AutoReceiveMismatchError, ExecError, VmExecError,
+    };
 
     fn hash_of(b: u8) -> Hash {
         Hash::new(&[b])
@@ -254,6 +261,8 @@ mod tests {
         assert!(!r.has(hash_of(1)), "unknown hash reported as rejected");
         r.add(hash_of(1));
         assert!(r.has(hash_of(1)), "hash not remembered right after add");
+        r.add(Hash::ZERO);
+        assert!(!r.has(Hash::ZERO), "no momentum has the zero hash");
 
         clock.advance(Duration::from_secs(3600 - 1));
         assert!(r.has(hash_of(1)), "hash forgotten before its ttl elapsed");
@@ -311,24 +320,8 @@ mod tests {
                 true,
             ),
             (
-                "auto-receive mismatch",
-                ProtocolError::wrap(
-                    ProtocolError::from(VmError::AutoReceiveChangesHashMismatch),
-                    "expected a but got b",
-                ),
-                true,
-            ),
-            (
-                "auto-receive hash mismatch",
-                ProtocolError::wrap(
-                    ProtocolError::from(VmError::AutoReceiveHashMismatch),
-                    "expected a but got b",
-                ),
-                true,
-            ),
-            (
                 "contract-block cap",
-                ProtocolError::from(VerifierError::MContractBlocksTooMany { count: 3, max: 2 }),
+                ProtocolError::from(VerifierError::MContractBlocksTooMany),
                 true,
             ),
             (
@@ -347,24 +340,9 @@ mod tests {
                 true,
             ),
             (
-                "plasma bound",
-                ProtocolError::from(VmError::NotEnoughPlasma),
-                true,
-            ),
-            (
-                "block plasma limit",
-                ProtocolError::from(VmError::BlockPlasmaLimitReached),
-                true,
-            ),
-            (
-                "total plasma bound",
-                ProtocolError::from(VmError::NotEnoughTotalPlasma),
-                true,
-            ),
-            (
                 "clock-dependent verdict",
                 ProtocolError::from(VerifierError::MTimestampInTheFuture),
-                false,
+                true,
             ),
             (
                 "verifier internal",
@@ -376,12 +354,6 @@ mod tests {
                 ProtocolError::from(VerifierError::descendant_verify(
                     zenon_vm::verifier::internal_error("store"),
                 )),
-                false,
-            ),
-            ("vm panic", ProtocolError::from(VmError::VmRunPanic), false),
-            (
-                "vm exec panic",
-                ProtocolError::from(VmExecError::vm_panic("boom")),
                 false,
             ),
             ("raw store error", ProtocolError::msg("redb: closed"), false),
@@ -419,136 +391,387 @@ mod tests {
         }
     }
 
-    /// Port of Go `sidechain_rejection_test.go::TestRememberableExcludesContextVerdicts`.
+    /// go-zenon-v1 `UncommittedBodyError` around `ApplyBlock`: any failure of a block is one of the
+    /// delivered body, except what this node failed at itself.
     #[test]
-    fn rememberable_excludes_context_verdicts() {
+    fn account_block_failures_blame_the_body_or_nobody() {
+        let id = signed_momentum(3).momentum.identifier();
+        let mismatch = |cause| AutoReceiveMismatchError {
+            cause,
+            expected_changes_hash: Hash::ZERO,
+            expected_hash: Hash::ZERO,
+            got_changes_hash: Hash::ZERO,
+            got_hash: Hash::ZERO,
+        };
+        let failed_here = AutoReceiveFailedGenerationMismatchError {
+            changes_hash_mismatch: true,
+            expected_changes_hash: Hash::ZERO,
+            expected_hash: Hash::ZERO,
+            got_changes_hash: Hash::ZERO,
+            got_hash: Hash::ZERO,
+            execution_err: Box::new(VmError::InsufficientBalance.into()),
+        };
+        let internal = || VerifierError::Internal("store".into());
+        // (failure, fault of a user block, fault of a contract receive)
+        let cases: Vec<(&str, VmExecError, bool, bool)> = vec![
+            ("verdict", VerifierError::AbAmountTooBig.into(), true, true),
+            (
+                "verdict on a descendant",
+                VerifierError::descendant_verify(VerifierError::AbVersionInvalid).into(),
+                true,
+                true,
+            ),
+            (
+                "changes hash differs",
+                mismatch(VmError::AutoReceiveChangesHashMismatch).into(),
+                true,
+                true,
+            ),
+            (
+                "hash differs",
+                mismatch(VmError::AutoReceiveHashMismatch).into(),
+                true,
+                true,
+            ),
+            ("refused", VmError::InsufficientBalance.into(), true, false),
+            ("plasma", VmError::NotEnoughPlasma.into(), true, false),
+            (
+                "too much plasma",
+                VmError::BlockPlasmaLimitReached.into(),
+                true,
+                false,
+            ),
+            (
+                "too little plasma in total",
+                VmError::NotEnoughTotalPlasma.into(),
+                true,
+                false,
+            ),
+            (
+                "refused with a text",
+                ExecError::revert_msg("no").into(),
+                true,
+                false,
+            ),
+            (
+                "refused outside a contract",
+                VmExecError::Other("got negative available plasma".into()),
+                true,
+                false,
+            ),
+            ("panic", VmExecError::vm_panic("boom"), true, false),
+            ("execution failed here", failed_here.into(), false, false),
+            ("internal", internal().into(), false, false),
+            (
+                "internal on a descendant",
+                VerifierError::descendant_verify(internal()).into(),
+                false,
+                false,
+            ),
+            (
+                "storage",
+                ExecError::FatalStore(StoreError::Corrupt("page".into())).into(),
+                false,
+                false,
+            ),
+            (
+                "chain",
+                ChainError::Other("stopped".into()).into(),
+                false,
+                false,
+            ),
+            (
+                "caller gone",
+                ChainError::AdmissionCancelled.into(),
+                false,
+                false,
+            ),
+            (
+                "caller gone during a reorg",
+                ChainError::AdmissionCancelledDuringReorg.into(),
+                false,
+                false,
+            ),
+            (
+                "storage closed",
+                ExecError::from_dwe_chain(KvError::Closed.into()).into(),
+                false,
+                false,
+            ),
+            (
+                "state missing",
+                ExecError::from_dwe_store(StoreError::NotFound).into(),
+                false,
+                false,
+            ),
+            (
+                "state that does not decode",
+                ExecError::from_dwe_chain(DefinitionError::MalformedRequestKey.into()).into(),
+                false,
+                false,
+            ),
+        ];
+        for (name, err, user_block, contract_receive) in cases {
+            let err = ProtocolError::from(err);
+            for (block_type, blamed) in [
+                (BLOCK_TYPE_USER_SEND, user_block),
+                (BLOCK_TYPE_CONTRACT_RECEIVE, contract_receive),
+            ] {
+                let got = account_block_failure(id, block_type, err.clone());
+                assert_eq!(
+                    got.is_uncommitted_body(),
+                    blamed,
+                    "{name}, type {block_type}"
+                );
+                assert_eq!(got.quarantines_peer(), blamed, "{name}, type {block_type}");
+                assert!(!got.poisons_candidate_hash(), "{name}, type {block_type}");
+                assert!(got.to_string().contains(&err.to_string()), "{name}: {got}");
+            }
+        }
+    }
+
+    fn signed_momentum(height: u64) -> DetailedMomentum {
+        let mut momentum = Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height,
+            ..Momentum::default()
+        };
+        momentum.hash = momentum.compute_hash();
+        DetailedMomentum::new(momentum, Vec::new())
+    }
+
+    /// What is ahead of the clock or lacks the parent of an account-block is held against the
+    /// peer, and can still be valid later or on another branch (go-zenon-v1
+    /// `isValidationRejection`, `shouldBlacklistMomentumHash`).
+    #[test]
+    fn what_can_change_is_not_remembered() {
         let clock = SteppedClock::new();
         let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
-        let candidate = DetailedMomentum {
-            momentum: Momentum {
-                version: 1,
-                chain_identifier: 1,
-                height: 2,
-                ..Momentum::default()
-            },
-            account_blocks: Vec::new(),
+        let candidate = signed_momentum(2);
+        let reject = |detailed: &DetailedMomentum, verdict: &VerifierError| {
+            let err = ProtocolError::wrap(ProtocolError::from(verdict.clone()), "ctx");
+            let err = crate::chain_bridge::reject_if_validation_with(
+                &rejected,
+                detailed,
+                validation_failure(err),
+            );
+            assert!(err.quarantines_peer(), "{verdict} must quarantine: {err}");
+            assert_eq!(err.verifier_error(), Some(verdict), "{verdict} lost: {err}");
+            err
         };
 
         for verdict in [
-            VerifierError::MPreviousMissing,
             VerifierError::AbPreviousMissing,
             VerifierError::AbMaMissing,
             VerifierError::AbFromBlockMissing,
         ] {
-            let wrapped = ProtocolError::wrap(ProtocolError::from(verdict.clone()), "ctx");
-            assert!(
-                !rememberable(&wrapped),
-                "{verdict} depends on the batch or the state and must not be remembered"
-            );
-            let vf = validation_failure(wrapped);
-            let out = crate::chain_bridge::reject_if_validation_with(&rejected, &candidate, vf);
-            assert!(
-                !out.is_side_chain_rejected() && !out.is_uncommitted_body(),
-                "{verdict} must come back untyped, got {out}"
-            );
-            assert_eq!(
-                out.verifier_error(),
-                Some(&verdict),
-                "{verdict} must preserve its cause, got {out}"
-            );
+            let err = reject(&candidate, &verdict);
+            assert!(err.is_uncommitted_body(), "{verdict}: {err}");
             assert_eq!(rejected.len(), 0, "{verdict} was remembered");
         }
+        let err = reject(&candidate, &VerifierError::MTimestampInTheFuture);
+        assert!(err.is_side_chain_rejected(), "{err}");
+        assert_eq!(rejected.len(), 0, "a verdict on the clock was remembered");
 
-        for verdict in [
-            ProtocolError::from(VerifierError::MChangesHashInvalid),
-            ProtocolError::from(VerifierError::MProducerInvalid),
-            ProtocolError::from(VmError::AutoReceiveHashMismatch),
-            ProtocolError::SideChainKnownInvalid,
-        ] {
-            assert!(
-                rememberable(&verdict),
-                "{verdict} is a verdict on the candidate's bytes and must be remembered"
+        // A hash commits to its parent, but only if the bytes hash to it.
+        let mut forged = signed_momentum(3);
+        forged.momentum.previous_hash = hash_of(9);
+        reject(&forged, &VerifierError::MPreviousMissing);
+        assert_eq!(rejected.len(), 0, "forged bytes were remembered");
+        reject(&candidate, &VerifierError::MPreviousMissing);
+        assert_eq!(rejected.len(), 1, "a missing parent was not remembered");
+    }
+
+    /// go-zenon-v1 `isPureHashCommittedHeaderVerdict`: a verdict on the header, which the hash
+    /// fixes for ever, is remembered. The hash fixes neither signature nor key, and the producer
+    /// and the prices of the account-blocks are checked every time.
+    #[test]
+    fn verdicts_on_the_header_are_remembered() {
+        let mut candidate = signed_momentum(2);
+        candidate.momentum.data = vec![1];
+        candidate.momentum.hash = candidate.momentum.compute_hash();
+        let remembers = |verdict: VerifierError| {
+            let clock = SteppedClock::new();
+            let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
+            let err = crate::chain_bridge::reject_if_validation_with(
+                &rejected,
+                &candidate,
+                validation_failure(verdict.into()),
             );
+            assert!(err.is_side_chain_rejected() && err.quarantines_peer());
+            rejected.has(candidate.momentum.hash)
+        };
+        for verdict in [
+            VerifierError::MVersionMissing,
+            VerifierError::MVersionInvalid,
+            VerifierError::AbChainIdentifierMissing,
+            VerifierError::AbChainIdentifierMismatch {
+                expected: 1,
+                received: 2,
+            },
+            VerifierError::MDataMustBeZero,
+            VerifierError::MContentTooBig,
+            VerifierError::MTimestampMissing,
+            VerifierError::MTimestampNotIncreasing,
+            VerifierError::MPrevHashMissing,
+            VerifierError::MNotGenesis,
+            VerifierError::MPreviousMissing,
+            VerifierError::MMinimumValueInvalid,
+            VerifierError::MChangesHashInvalid,
+        ] {
+            assert!(remembers(verdict.clone()), "{verdict}");
+        }
+        for verdict in [
+            VerifierError::MHashInvalid,
+            VerifierError::MPublicKeyMissing,
+            VerifierError::MSignatureMissing,
+            VerifierError::MSignatureInvalid,
+            VerifierError::MProducerInvalid,
+            VerifierError::MTimestampInTheFuture,
+            VerifierError::MBlockPriceTooSmall,
+        ] {
+            assert!(!remembers(verdict.clone()), "{verdict}");
         }
     }
 
-    /// Port of Go `sidechain_rejection_test.go::TestCandidateKeyCoversUnhashedFields`.
+    /// go-zenon-v1 `UncommittedBodyError` / `wrapIfBodyTampered`: a verdict on bytes the momentum
+    /// does not commit to is held against the peer and never against the candidate.
     #[test]
-    fn candidate_key_covers_unhashed_fields() {
-        let block = AccountBlock {
+    fn verdicts_on_an_uncommitted_body_are_not_remembered() {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 8, clock.now_fn());
+        let mut block = AccountBlock {
             version: 1,
             chain_identifier: 1,
             block_type: BLOCK_TYPE_USER_SEND,
             height: 1,
-            signature: vec![1],
             ..AccountBlock::default()
         };
-        let momentum = Momentum {
-            version: 1,
+        block.hash = block.compute_hash();
+        let mut momentum = Momentum {
+            version: 2,
             chain_identifier: 1,
             height: 2,
-            signature: vec![1],
             ..Momentum::default()
         };
-        let genuine = DetailedMomentum {
+        momentum.hash = momentum.compute_hash();
+        let served = |block: AccountBlock| DetailedMomentum {
             momentum: momentum.clone(),
-            account_blocks: vec![block.clone()],
+            account_blocks: vec![block],
         };
-        let key = candidate_key(&genuine).expect("genuine candidate must serialize");
-        let again = candidate_key(&genuine).expect("candidate key must be deterministic");
-        assert_eq!(again, key, "the key must be deterministic");
+        let genuine = served(block.clone());
+        block.data = vec![1];
+        let tampered = served(block);
+        let reject = |candidate: &DetailedMomentum, err: VerifierError| {
+            crate::chain_bridge::reject_if_validation_with(
+                &rejected,
+                candidate,
+                validation_failure(ProtocolError::from(err)),
+            )
+        };
 
-        let mut tampered_momentum = momentum.clone();
-        tampered_momentum.signature = vec![2];
-        let k = candidate_key(&DetailedMomentum {
-            momentum: tampered_momentum,
-            account_blocks: genuine.account_blocks.clone(),
-        })
-        .unwrap();
-        assert_ne!(k, key, "a different momentum signature must change the key");
-
-        type BlockTamper = (&'static str, fn(&mut AccountBlock));
-        let tampers: [BlockTamper; 2] = [
-            ("changes-hash", |b| b.changes_hash = Hash::new(&[9])),
-            ("signature", |b| b.signature = vec![2]),
-        ];
-        for (name, tamper) in tampers {
-            let mut tampered = block.copy();
-            tamper(&mut tampered);
-            assert_eq!(
-                tampered.compute_hash(),
-                block.compute_hash(),
-                "{name}: the block hash must not cover the tampered field for this test to mean anything"
+        for (candidate, err) in [
+            (&tampered, VerifierError::AbVersionInvalid),
+            (&tampered, VerifierError::MBlockPriceTooSmall),
+            (&tampered, VerifierError::AbPreviousMissing),
+            (
+                &genuine,
+                VerifierError::uncommitted_body(VerifierError::MContentTooBig),
+            ),
+            (
+                &genuine,
+                VerifierError::uncommitted_body(VerifierError::Other("content".into())),
+            ),
+            (
+                &genuine,
+                VerifierError::descendant_verify(VerifierError::uncommitted_body(
+                    VerifierError::Other("changes-hash".into()),
+                )),
+            ),
+        ] {
+            let text = err.to_string();
+            let out = reject(candidate, err);
+            assert!(
+                out.is_uncommitted_body() && out.quarantines_peer(),
+                "{text}: {out:?}"
             );
-            let k = candidate_key(&DetailedMomentum {
-                momentum: momentum.clone(),
-                account_blocks: vec![tampered],
-            })
-            .unwrap();
-            assert_ne!(k, key, "{name}: a tampered block must change the key");
+            assert!(!out.poisons_candidate_hash(), "{text}: {out:?}");
         }
+        assert_eq!(rejected.len(), 0);
+
+        // The hash of the momentum decides its header, whatever is served with it.
+        let out = reject(&tampered, VerifierError::MVersionInvalid);
+        assert!(out.is_side_chain_rejected() && !out.is_uncommitted_body());
+        assert_eq!(rejected.len(), 1);
+
+        // Not the header, but the account-blocks it lists.
+        let out = reject(&genuine, VerifierError::MBlockPriceTooSmall);
+        assert!(out.is_side_chain_rejected() && !out.is_uncommitted_body());
+        assert_eq!(rejected.len(), 1);
+    }
+
+    /// go-zenon-v1 `TestExecuteMomentumOversizedExecProtoIsBodyDeliveryError`: account-blocks
+    /// over the byte bound are a failure of the delivered body, since the momentum hash does not
+    /// fix their size. Too many of them, or too much plasma, is a verdict on the momentum.
+    #[test]
+    fn oversized_account_blocks_are_a_body_failure() {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 16, clock.now_fn());
+        let candidate = || {
+            let mut block = AccountBlock {
+                version: 1,
+                chain_identifier: 1,
+                block_type: BLOCK_TYPE_USER_SEND,
+                height: 1,
+                ..AccountBlock::default()
+            };
+            block.hash = block.compute_hash();
+            let mut momentum = Momentum {
+                version: 2,
+                height: 3,
+                content: MomentumContent(vec![block.header()]),
+                ..Momentum::default()
+            };
+            momentum.hash = momentum.compute_hash();
+            DetailedMomentum::new(momentum, vec![block])
+        };
+        let too_big = || validation_failure(ProtocolError::from(VerifierError::MContentTooBig));
+
+        let oversized = VerifierError::uncommitted_body(VerifierError::MContentTooBig);
+        let err = crate::chain_bridge::reject_if_validation_with(
+            &rejected,
+            &candidate(),
+            validation_failure(ProtocolError::from(oversized)),
+        );
+        assert!(err.is_uncommitted_body(), "got {err}");
+        assert!(err.quarantines_peer());
+        assert_eq!(rejected.len(), 0, "a body failure was remembered");
+
+        let mut tampered = candidate();
+        tampered.account_blocks[0].amount = zenon_common::math::WireInt::from_u64(1);
+        let err = crate::chain_bridge::reject_if_validation_with(&rejected, &tampered, too_big());
+        assert!(err.is_uncommitted_body(), "got {err}");
+        assert_eq!(rejected.len(), 0, "a tampered body was remembered");
+
+        let err =
+            crate::chain_bridge::reject_if_validation_with(&rejected, &candidate(), too_big());
+        assert!(err.is_side_chain_rejected(), "got {err}");
+        assert_eq!(rejected.len(), 1);
     }
 
     /// C3 / §6.1 anti-poisoning contract:
     /// - `MChangesHashInvalid` with `Content.is_empty()` -> poisoning `SideChainRejected`
     /// - `MChangesHashInvalid` with `!Content.is_empty()` -> non-poisoning `UncommittedBody`
     /// - `AccountBlock.ChangesHash` / `AbSignatureInvalid` -> non-poisoning `UncommittedBody`
-    /// - `VmRunPanic` -> neither poisons nor quarantines
+    /// - `VmRunPanic` of an account-block a user signed -> non-poisoning `UncommittedBody`, of a
+    ///   contract receive neither
     #[test]
     fn c3_anti_poisoning_split_disposition() {
         let clock = SteppedClock::new();
         let rejected = RejectedCandidates::new(Duration::from_secs(3600), 16, clock.now_fn());
 
-        let empty_mom = DetailedMomentum {
-            momentum: Momentum {
-                version: 1,
-                chain_identifier: 1,
-                height: 2,
-                hash: hash_of(2),
-                ..Momentum::default()
-            },
-            account_blocks: Vec::new(),
-        };
+        let empty_mom = signed_momentum(2);
         let hdr = AccountHeader::new(
             Address([1u8; 20]),
             zenon_common::types::HashHeight::new(hash_of(9), 1),
@@ -605,10 +828,11 @@ mod tests {
             ProtocolError::from(VerifierError::AbSignatureInvalid),
             ProtocolError::from(VmError::AutoReceiveChangesHashMismatch),
         ] {
+            let id = non_empty_mom.momentum.identifier();
             let err = crate::chain_bridge::reject_if_validation_with(
                 &rejected,
                 &non_empty_mom,
-                validation_failure(cause),
+                account_block_failure(id, BLOCK_TYPE_CONTRACT_RECEIVE, cause),
             );
             assert!(err.is_uncommitted_body());
             assert!(!err.poisons_candidate_hash());
@@ -616,14 +840,24 @@ mod tests {
         }
         assert_eq!(rejected.len(), 1);
 
-        // VmRunPanic -> NEVER poisons AND NEVER quarantines!
-        let err_panic = crate::chain_bridge::reject_if_validation_with(
-            &rejected,
-            &non_empty_mom,
-            validation_failure(ProtocolError::from(VmError::VmRunPanic)),
-        );
-        assert!(!err_panic.poisons_candidate_hash());
-        assert!(!err_panic.quarantines_peer());
+        // VmRunPanic -> NEVER poisons, and quarantines only for an account-block a user signed!
+        let panic = || ProtocolError::from(VmError::VmRunPanic);
+        let id = non_empty_mom.momentum.identifier();
+        for (err, quarantines) in [
+            (
+                account_block_failure(id, BLOCK_TYPE_USER_SEND, panic()),
+                true,
+            ),
+            (
+                account_block_failure(id, BLOCK_TYPE_CONTRACT_RECEIVE, panic()),
+                false,
+            ),
+        ] {
+            let err =
+                crate::chain_bridge::reject_if_validation_with(&rejected, &non_empty_mom, err);
+            assert!(!err.poisons_candidate_hash());
+            assert_eq!(err.quarantines_peer(), quarantines, "{err:?}");
+        }
         assert_eq!(rejected.len(), 1);
     }
 }

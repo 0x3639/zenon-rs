@@ -1,0 +1,1121 @@
+{
+ "source": "github.com/0x3639/go-zenon-v1 5bc3368",
+ "scenarios": {
+  "embedded": [
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":11,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":12,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":17,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":18,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":19,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":20,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":21,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":22,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":23,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":24,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":27,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":28,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":29,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":30,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":31,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":32,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":33,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":34,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":37,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":38,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":39,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":39,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":40,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":41,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":42,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":43,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":44,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":68,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":68,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":69,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":69,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":70,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":71,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":72,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":73,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":74,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":75,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"\\u003c\\u0026\\u003e\",0,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":75,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":76,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":76,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":77,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":78,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":79,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":79,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":80,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":81,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":82,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[18446744073709551615,0,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":83,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":87,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":87,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":88,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":89,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":89,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":90,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":91,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":92,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":93,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":94,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":148,\"method\":\"embedded.swap.getAssets\",\"params\":[]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":148,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":193,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":193,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":194,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":194,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":195,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":195,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":196,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":196,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":197,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":197,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":198,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":198,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":199,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":199,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":215,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":215,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":216,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":216,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":217,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":217,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":218,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":218,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":219,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":219,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":220,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":220,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":221,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":221,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":222,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":222,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":223,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":223,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":224,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":224,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":225,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":225,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":226,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":226,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":227,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":227,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":228,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":228,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":229,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xabababababababababababababababababababab\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":229,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":230,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xabababababababababababababababababababab\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":230,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":231,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xabababababababababababababababababababab\",2,1,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":231,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":232,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xabababababababababababababababababababab\",9,9,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":232,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":233,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xABABABABABABABABABABABABABABABABABABABAB\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":233,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":234,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xABABABABABABABABABABABABABABABABABABABAB\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":234,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":235,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xABABABABABABABABABABABABABABABABABABABAB\",2,1,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":235,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":236,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xABABABABABABABABABABABABABABABABABABABAB\",9,9,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":236,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":237,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":237,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":238,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":238,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":239,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",2,1,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":239,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":240,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",9,9,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":240,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":241,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xabab\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":241,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":242,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xabab\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":242,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":243,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xabab\",2,1,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":243,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":244,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xabab\",9,9,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":244,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":245,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xefefefefefefefefefefefefefefefefefefefef\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":245,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":246,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0xefefefefefefefefefefefefefefefefefefefef\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":246,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":247,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xefefefefefefefefefefefefefefefefefefefef\",2,1,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":247,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":248,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0xefefefefefefefefefefefefefefefefefefefef\",9,9,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":248,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":249,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":249,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":250,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":250,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":251,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"\",2,1,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":251,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":252,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"\",9,9,0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":252,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":264,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":264,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":265,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":265,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":266,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":266,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":267,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":267,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":268,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":268,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":269,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[7,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":269,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":270,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":270,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":271,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":271,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":272,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"z1qp4cx2jwkp8t54saj37wq6rp5ty86fp4gq04uy\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":272,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":273,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"z1qrvumd0s9cv8ykpvxgjvg5n254ekqgtny6jnjg\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":273,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":274,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"z1qrvumd0s9cv8ykpvxgjvg5n254ekqgtny6jnjg\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":274,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":275,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":275,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":276,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":276,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":277,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":277,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":278,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":278,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":279,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"not an address\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":279,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":280,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"not an address\",1,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":280,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0x00\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0x00\",1,1,0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"none\",0,1025]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pageSize 1025 exceeds max 1024\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pillar name exceeds 40 bytes\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0x00\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0x00\",1,1,0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"none\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.sentinel.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.stake.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.liquidity.getFrontierRewardByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"Alpha\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarEpochHistory\",\"params\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"pillar name exceeds 40 bytes\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.pillar.getPillarsHistoryByEpoch\",\"params\":[7,0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"qsrAmount\":\"0\",\"count\":0,\"list\":[]}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllNetworks\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequests\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnsignedWrapTokenRequests\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnwrapTokenRequests\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddress\",\"params\":[\"0x00\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId\",\"params\":[\"0x00\",1,1,0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"embedded.bridge.getAllUnwrapTokenRequestsByToAddress\",\"params\":[\"none\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   }
+  ],
+  "ledger": [
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",0,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",0,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":12,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",1,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":13,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qqfp2em5ah8vkdl6hdmp390zuw68r9f5z4af9g\",0,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":16,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qqfp2em5ah8vkdl6hdmp390zuw68r9f5z4af9g\",0,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":17,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qqfp2em5ah8vkdl6hdmp390zuw68r9f5z4af9g\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qqfp2em5ah8vkdl6hdmp390zuw68r9f5z4af9g\",1,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":19,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":22,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":23,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":24,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",1,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":25,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":28,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":29,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",0,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":30,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzlfqe99dv7gxe7fwdt2ath8tr5kzesupx2y66\",1,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":31,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":32,\"result\":{\"list\":[],\"count\":2,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":33,\"result\":{\"list\":[],\"count\":10,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":34,\"result\":{\"list\":[],\"count\":73}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":35,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":36,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":37,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":38,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":39,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":39,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"ledger.getMomentumsByPage\",\"params\":[1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":40,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":41,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":42,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"ledger.getMomentumsByPage\",\"params\":[0,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":43,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":44,\"result\":{\"list\":[],\"count\":2,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":45,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"ledger.getMomentumsByPage\",\"params\":[1,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":46,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",2,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":47,\"result\":{\"list\":[],\"count\":2,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",2,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":48,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":49,\"method\":\"ledger.getMomentumsByPage\",\"params\":[2,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":49,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",3,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":50,\"result\":{\"list\":[],\"count\":2,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",3,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":51,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"ledger.getMomentumsByPage\",\"params\":[3,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":52,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":53,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",9,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":53,\"result\":{\"list\":[],\"count\":2,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":54,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",9,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":54,\"result\":{\"list\":[],\"count\":10,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,3]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":55,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":56,\"method\":\"ledger.getUnconfirmedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":56,\"result\":{\"list\":[],\"count\":2,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":57,\"method\":\"ledger.getAccountBlocksByPage\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":57,\"result\":{\"list\":[],\"count\":10,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":58,\"method\":\"ledger.getMomentumsByPage\",\"params\":[4294967295,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":58,\"result\":{\"list\":[],\"count\":73}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":59,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":59,\"result\":{\"list\":[],\"count\":1,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",0,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":60,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":61,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",0,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":62,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":63,\"result\":{\"list\":[],\"count\":1,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":64,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",2,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":65,\"result\":{\"list\":[],\"count\":1,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",2,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":66,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":67,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":67,\"result\":{\"list\":[],\"count\":1,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":68,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",1,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":68,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":69,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",199,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":69,\"result\":{\"list\":[],\"count\":1,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"ledger.getUnreceivedBlocksByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",199,50]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":70,\"result\":{\"list\":[],\"count\":0,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":71,\"result\":{\"list\":[],\"count\":10,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[1,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":72,\"result\":{\"list\":[],\"count\":73}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,0]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":73,\"result\":{\"list\":[],\"count\":73}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":74,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":75,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":75,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":76,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":76,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",2,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":77,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[2,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":78,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":79,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[2,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":79,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",7,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":80,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[7,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":81,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[7,2]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":82,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",8,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":83,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":84,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[8,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":84,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":85,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[8,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":85,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":86,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",9,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":86,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":87,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[9,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":87,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[9,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":88,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":89,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",10,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":89,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[10,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":90,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[10,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":91,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",11,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":92,\"result\":{\"list\":[],\"count\":10,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[11,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":93,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[11,1]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":94,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":95,\"method\":\"ledger.getAccountBlocksByHeight\",\"params\":[\"z1qzvnruy2nu8rkusg4cqf82kq4v4vzlgs3353jl\",18446744073709551615,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":95,\"result\":{\"list\":[],\"count\":10,\"more\":false}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":96,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[18446744073709551615,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":96,\"result\":{\"list\":[],\"count\":73}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":97,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[18446744073709551615,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":97,\"result\":{\"list\":[],\"count\":73}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":98,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[1,8]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":98,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ledger.getDetailedMomentumsByHeight\",\"params\":[70,1024]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":99,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":138,\"method\":\"embedded.swap.getAssets\",\"params\":[]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":138,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   },
+   {
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":141,\"method\":\"embedded.plasma.getEntriesByAddress\",\"params\":[\"z1qrz5zs4xnw3nmcg2nclvspl9u53vkwnw0amyst\",0,10]}",
+    "response": "{\"jsonrpc\":\"2.0\",\"id\":141,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}"
+   }
+  ]
+ },
+ "expired": [
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request id\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.string\",\"params\":[1]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"rpc.modules\"}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"method\":\"ledger.unknown\"}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"error\":{\"code\":-32601,\"message\":\"the method ledger.unknown does not exist/is not available\"}}"
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}",
+   "no_reply": true
+  },
+  {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":true}",
+   "no_reply": true
+  },
+  {
+   "request": "{\"id\":7}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32600,\"message\":\"missing method\"}}"
+  },
+  {
+   "request": "{",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error: jsonx: invalid JSON syntax\"}}"
+  },
+  {
+   "request": "1",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request: expected JSON object or array\"}}"
+  },
+  {
+   "request": "[]",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"empty batch request\"}}"
+  },
+  {
+   "request": "[1]",
+   "response": "[{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid batch element\"}}]"
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]}]",
+   "no_reply": true
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":true}]",
+   "no_reply": true
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"method\":\"ledger.unknown\"},[],{\"jsonrpc\":\"2.0\",\"id\":[],\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":true},{\"id\":7},{\"jsonrpc\":\"2.0\",\"id\":\"é\",\"method\":\"ledger.getMomentumsByHeight\",\"params\":[]}]",
+   "response": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}},{\"jsonrpc\":\"2.0\",\"id\":\"u\",\"error\":{\"code\":-32601,\"message\":\"the method ledger.unknown does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid batch element\"}},{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request id\"}},{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32600,\"message\":\"missing method\"}},{\"jsonrpc\":\"2.0\",\"id\":\"é\",\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}]"
+  },
+  {
+   "request": "[{\"jsonrpc\":\"2.0\",\"method\":\"ledger.getFrontierMomentum\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ledger.getMomentumsByHeight\",\"params\":[]}]",
+   "response": "[{\"jsonrpc\":\"2.0\",\"id\":77,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}]"
+  }
+ ],
+ "reorg": {
+  "client gone during": {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"chain: account-block admission overlapped an in-flight momentum reorg; retry\\ncontext canceled\"}}"
+  },
+  "time up before": {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context deadline exceeded\"}}"
+  },
+  "time up during": {
+   "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger.publishRawTransaction\",\"params\":[{}]}",
+   "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"chain: account-block admission overlapped an in-flight momentum reorg; retry\\ncontext deadline exceeded\"}}"
+  }
+ }
+}

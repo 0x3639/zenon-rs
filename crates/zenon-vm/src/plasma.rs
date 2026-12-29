@@ -68,8 +68,9 @@ fn available_plasma_inner<S: KvRead>(
         .checked_add(committed_i512)
         .and_then(|s| s.checked_sub(uncommitted_i512))
         .ok_or_else(|| VmExecError::vm_panic("available plasma arithmetic overflow"))?;
+    // The account has used more than its fused QSR allows since some of that was cancelled.
     if answer.is_negative() {
-        return Err(VmExecError::Other("got negative available plasma".into()));
+        return Ok(0);
     }
     if answer > I512::from_u64(cap) {
         Ok(cap)
@@ -120,7 +121,7 @@ pub fn canonical_base_plasma_with_params(
     params: Arc<ProtocolParams>,
 ) -> VmResult<u64> {
     let Some(cache_store) = c.get_cache_store(block.momentum_acknowledged) else {
-        return Err(VmExecError::Other(format!(
+        return Err(VmExecError::internal(format!(
             "can't find cacheStore for {:?}",
             block.momentum_acknowledged
         )));
@@ -286,12 +287,12 @@ mod tests {
             dp::MAX_FUSION_PLASMA_FOR_ACCOUNT
         );
 
-        // Uncommitted > fused + committed -> negative available plasma error
+        // Uncommitted > fused + committed: nothing is left (go-zenon-v1 `AvailableFusionPlasma`).
         let neg_cache = StubCache {
             fused: U256::ZERO,
             committed_plasma: U256::ZERO,
         };
-        assert!(available_plasma(&neg_cache, &account).is_err());
-        assert!(available_plasma_v2(&neg_cache, &account).is_err());
+        assert_eq!(available_plasma(&neg_cache, &account).unwrap(), 0);
+        assert_eq!(available_plasma_v2(&neg_cache, &account).unwrap(), 0);
     }
 }

@@ -1,12 +1,17 @@
 //! Embedded-contract auto-receive generation (`pillar/worker_contract_generator.go`).
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use zenon_chain::momentum::MomentumStore;
+use zenon_chain::{AdmissionWaitPolicy, ChainError, PriceGrace};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::storage::KvRead;
+use zenon_common::task::TaskResolver;
 use zenon_common::types::{Address, Hash};
-use zenon_common::zinfo;
+use zenon_common::{zinfo, zlog};
+use zenon_consensus::ProducerEvent;
 use zenon_nom::AccountBlockTransaction;
 use zenon_vm::{ContractExecution, ExecError, VmError, VmExecError};
 
@@ -45,7 +50,8 @@ impl ExecutionReceipt {
 ///
 /// Called once per generated `ContractReceive`, right after the single VM execution in
 /// `generate_next` and before the block is handed to the broadcaster, with the typed
-/// [`ExecutionReceipt`] and the contract method's returned error (`None` on success). It runs
+/// [`ExecutionReceipt`] and the contract method's returned error (`None` on success). A block
+/// that a reorg overlapped is generated, and reported, again. It runs
 /// on the producer thread with no lock held, so it may take its own leaf locks but must not
 /// block on chain or producer work.
 pub type ReceiptListener = Arc<dyn Fn(&ExecutionReceipt, Option<&VmExecError>) + Send + Sync>;
@@ -58,11 +64,93 @@ fn returned_vm_error(err: &VmExecError) -> Option<VmError> {
     }
 }
 
+/// How many contract receives one slot makes at most (`pillar.DefaultMaxAutoReceivesPerPass`).
+const MAX_AUTO_RECEIVES_PER_SLOT: usize = 80;
+
 impl Worker {
-    /// Generates the contract-receive block for the head of `embedded`'s sequencer queue while
-    /// holding the chain insert lock (`worker.generateNext`), together with its
-    /// [`ExecutionReceipt`], and reports both to the [`ReceiptListener`] (if any) after the
-    /// insert lock is released.
+    /// Lets each contract receive one block in turn, until the slot has enough of them or no
+    /// contract received one in a whole round (`AutoReceiver.GenerateRoundRobin`). The next slot
+    /// goes on where this one ended.
+    ///
+    /// A contract that fails has its next turn like the others: it can't hold them up, and what
+    /// it lacks may be there by then. Fails at the end of the slot, or when
+    /// [`PillarError::is_admission_over`]; the blocks made until then stay.
+    pub(crate) fn receive_in_turns(
+        &self,
+        task: &TaskResolver,
+        e: &ProducerEvent,
+    ) -> Result<(), PillarError> {
+        let slot = task.token();
+        let mut received = 0;
+        let mut turns_without = 0;
+        let mut reported: Vec<Address> = Vec::new();
+        while received < MAX_AUTO_RECEIVES_PER_SLOT && turns_without < self.contracts.len() {
+            self.check_slot_end(task, e)?;
+            let turn = self.next_turn.fetch_add(1, Ordering::Relaxed);
+            let contract = self.contracts[turn % self.contracts.len()];
+            match self.receive_next(contract, &slot) {
+                Ok(()) => {
+                    received += 1;
+                    turns_without = 0;
+                }
+                Err(err) if err.is_admission_over() => return Err(err),
+                Err(err) => {
+                    turns_without += 1;
+                    if !matches!(err, PillarError::NothingToGenerate)
+                        && !reported.contains(&contract)
+                    {
+                        reported.push(contract);
+                        zlog!(
+                            err.level(),
+                            target: targets::PILLAR,
+                            submodule = "worker",
+                            contract_address = %contract,
+                            reason = %err,
+                            "unable to create receive block for contract"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Generates the next receive of `contract` and puts it into the pool, both with no reorg in
+    /// between (`AutoReceiver.generateNextForContract`).
+    fn receive_next(&self, contract: Address, slot: &CancellationToken) -> Result<(), PillarError> {
+        let policy = AdmissionWaitPolicy {
+            cancel: Some(slot),
+            ..AdmissionWaitPolicy::default()
+        };
+        let (header, receipt) = self.chain.admit_account_block(policy, |attempt| {
+            let momentum_store = self
+                .chain
+                .get_frontier_momentum_store()
+                .ok_or(ChainError::MomentumPoolClosed)?;
+            let (transaction, receipt) = self.generate_next(&momentum_store, contract)?;
+            let header = transaction.block.header();
+            let insert =
+                |transaction| attempt.insert("contract receive", transaction, PriceGrace::Strict);
+            match self.broadcaster.create_account_block(transaction, &insert) {
+                Ok(()) => Ok((header, receipt)),
+                // A peer's copy came first.
+                Err(ChainError::BlockAlreadyInPool) => Err(PillarError::NothingToGenerate),
+                Err(err) => Err(err.into()),
+            }
+        })?;
+        zinfo!(
+            target: targets::PILLAR,
+            submodule = "worker",
+            identifier = ?header,
+            receipt = ?receipt,
+            "created autoreceive-block"
+        );
+        Ok(())
+    }
+
+    /// Generates the contract-receive block for the head of `embedded`'s sequencer queue
+    /// (`worker.generateNext`), together with its [`ExecutionReceipt`], and reports both to the
+    /// [`ReceiptListener`] (if any).
     ///
     /// Returns [`PillarError::NothingToGenerate`] when the queue is empty.
     pub(crate) fn generate_next<S: KvRead>(
@@ -77,14 +165,12 @@ impl Worker {
         Ok((execution.transaction, receipt))
     }
 
-    /// The single VM execution behind [`Self::generate_next`], under the chain insert lock.
+    /// The single VM execution behind [`Self::generate_next`].
     fn execute_next<S: KvRead>(
         &self,
         momentum_store: &MomentumStore<S>,
         embedded: Address,
     ) -> Result<(ContractExecution, ExecutionReceipt), PillarError> {
-        let _insert = self.chain.acquire_insert("contract-generator");
-
         let store = self.chain.get_frontier_account_store(embedded);
         let to_receive = store.sequencer_front(&momentum_store.account_mailbox(embedded))?;
 

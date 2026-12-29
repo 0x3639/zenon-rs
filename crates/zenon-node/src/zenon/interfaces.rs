@@ -19,6 +19,7 @@ use zenon_vm::Supervisor;
 use zenon_wallet::Manager as WalletManager;
 
 use crate::zenon::config::ZenonConfig;
+use crate::zenon::zenon::FatalState;
 
 pub use crate::BoxFuture;
 
@@ -35,7 +36,7 @@ define_error! {
         #[from]
         Pillar(err: PillarError) => "{err}",
         Subscribe(msg: String) => "subscribe server error: {msg}",
-        /// The data directory holds a go-zenon LevelDB or a zenon-rs v1 `fjall` database that
+        /// The data directory holds the database of a Go node or of zenon-rs v1 that
         /// the v2 `zenon-store` cannot read (see [`crate::zenon::legacy_db`]).
         LegacyDataDir(msg: String) => "{msg}",
         Other(msg: String) => "{msg}",
@@ -90,6 +91,12 @@ pub trait Zenon: Send + Sync {
     fn start(&self) -> Result<(), ZenonError>;
     fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>>;
 
+    /// Starts the block producer, which [`Zenon::start`] leaves to the node: only one whose RPC
+    /// endpoints are open makes blocks (go-zenon-v1 `startLocked`).
+    fn start_producer(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+
     /// Stops only the block producer (the first shutdown step, before the RPC drain);
     /// [`Zenon::stop`] skips an already stopped producer.
     fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
@@ -126,19 +133,24 @@ pub trait Zenon: Send + Sync {
         None
     }
 
-    /// Group tracking the node's background RPC work (e.g. consensus-cache refreshes), joined
-    /// by [`Zenon::stop`] before storage closes.
+    /// Group tracking the node's background RPC work, joined by [`Zenon::stop`] before storage
+    /// closes.
     fn background_tasks(&self) -> Option<Arc<TaskGroup>> {
         None
     }
 
-    /// The fatal canonical-state failure recorded under `NodeFatalPolicy::ReturnError`, if any.
-    fn fatal_error(&self) -> Option<String> {
+    /// Where a failure is recorded after which the node cannot go on safely.
+    fn fatal_state(&self) -> Option<Arc<FatalState>> {
         None
     }
 
-    /// Token cancelled when a fatal failure halts the node (`NodeFatalPolicy::ReturnError`).
+    /// That failure, if there was one.
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal_state().and_then(|state| state.error())
+    }
+
+    /// Token cancelled by such a failure. Whoever runs the node has to stop it then.
     fn halted(&self) -> Option<CancellationToken> {
-        None
+        self.fatal_state().map(|state| state.halted())
     }
 }

@@ -13,9 +13,9 @@
 //!    verify total value conservation (accounts + in-transit) across rollback and subsequent ticks.
 //! 4. `bend_ledger_exec_error_3way_separation`: proves the C2 3-way `ExecError` boundary:
 //!    ledger/contract rejections -> `ExecError::Revert` / `VerifierError` (never `VmRunPanic` or
-//!    `FatalStore`); `UserVmCtx` balance underflow/overflow & non-fatal `StoreError`/`KvError` ->
-//!    `ExecError::VmRunPanic`; `KvError::Io`/`Corrupt` through `KvStateSnapshot` + `FlatOverlay`
-//!    + `UserVmCtx` -> `ExecError::FatalStore`.
+//!    `FatalStore`); `UserVmCtx` balance underflow/overflow -> `ExecError::VmRunPanic`; non-fatal
+//!    `StoreError`/`KvError` -> `ExecError::Internal`; `KvError::Io`/`Corrupt` through
+//!    `KvStateSnapshot` + `FlatOverlay` + `UserVmCtx` -> `ExecError::FatalStore`.
 
 #![forbid(unsafe_code)]
 
@@ -470,7 +470,7 @@ impl fmt::Display for LedgerOp {
 }
 
 fn is_known_ledger_refusal(err: &VmExecError) -> bool {
-    if err.is_vm_run_panic() || err.is_fatal_store() {
+    if err.is_vm_run_panic() || err.is_local_fault() {
         return false;
     }
     if err.is_revert() && err.is_vm_error(VmError::InsufficientBalance) {
@@ -533,7 +533,7 @@ impl LedgerNode {
         chain.start().expect("Chain::start");
 
         let consensus =
-            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params));
         consensus.init().expect("Consensus::init");
         consensus.start().expect("Consensus::start");
 
@@ -592,7 +592,7 @@ impl LedgerNode {
     }
 
     fn tick(&mut self) {
-        let blocks = self.chain.get_new_momentum_content();
+        let blocks = self.chain.get_all_uncommitted_account_blocks();
         let frontier_store = self
             .chain
             .get_frontier_momentum_store()
@@ -1280,7 +1280,9 @@ fn bend_ledger_exec_error_3way_separation() {
         ver_err,
         VmExecError::Verifier(VerifierError::AbFromBlockReceiverMismatch)
     ));
-    assert!(ver_err.is_validation_error());
+    assert!(ver_err
+        .as_verifier_error()
+        .is_some_and(VerifierError::is_validation_error));
     assert!(!ver_err.is_vm_run_panic());
     assert!(!ver_err.is_fatal_store());
 
@@ -1323,7 +1325,7 @@ fn bend_ledger_exec_error_3way_separation() {
     }
 
     // Non-fatal store error (`KvError::Closed`) through real `KvStateSnapshot` + `FlatOverlay` +
-    // `UserVmCtx` -> `ExecError::VmRunPanic` (NOT `FatalStore`).
+    // `UserVmCtx` -> `ExecError::Internal` (NOT `FatalStore`, and not the fault of the block).
     {
         let snap = KvStateSnapshot::new(FailingKv {
             kind: FailingKind::Closed,
@@ -1338,9 +1340,10 @@ fn bend_ledger_exec_error_3way_separation() {
             .get_balance(ZNN_TOKEN_STANDARD)
             .expect_err("closed KV read must fail");
         assert!(
-            closed_err.is_vm_run_panic(),
-            "KvError::Closed must map to VmRunPanic, got {closed_err:?}"
+            matches!(closed_err, ExecError::Internal(_)),
+            "KvError::Closed must map to Internal, got {closed_err:?}"
         );
+        assert!(!closed_err.is_vm_run_panic());
         assert!(!closed_err.is_fatal_store());
         assert!(!closed_err.is_revert());
     }
@@ -1380,5 +1383,8 @@ fn bend_ledger_exec_error_3way_separation() {
     // Direct StoreError::Io / Corrupt classification check (matching `DEAL_WITH_ERR_LEDGER.md`).
     assert!(ExecError::from_dwe_store(StoreError::Io(io::Error::other("eio"))).is_fatal_store());
     assert!(ExecError::from_dwe_store(StoreError::Corrupt("bad crc".into())).is_fatal_store());
-    assert!(ExecError::from_dwe_store(StoreError::NotFound).is_vm_run_panic());
+    assert!(matches!(
+        ExecError::from_dwe_store(StoreError::NotFound),
+        ExecError::Internal(_)
+    ));
 }

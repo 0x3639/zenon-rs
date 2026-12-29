@@ -7,3 +7,6 @@
 pub mod common;
 pub mod group_a;
 pub mod group_b;
+
+#[cfg(test)]
+mod hardening_vector_tests;

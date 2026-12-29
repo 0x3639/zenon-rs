@@ -1,5 +1,5 @@
 //! Unit tests for `DetailedMomentum` RLP decode safety (`handler_decode_test.go`),
-//! streaming RLP `gather_blocks_for_reply` (`handler_getblocks_test.go`), and
+//! `build_blocks_reply` (`handler_getblocks_test.go`), and
 //! soft-limit boundary behavior (`handler_gather_near_limit_test.go`).
 
 use std::sync::Arc;
@@ -10,10 +10,9 @@ use zenon_nom::{
     encode_detailed_momentums, DetailedMomentum, Momentum,
 };
 
-use crate::handler::{gather_blocks_for_reply, RlpListStream};
+use crate::blocks_reply::build_blocks_reply;
 use crate::protocol::{
-    encode_hash_list, MAX_BLOCKS_REQUEST, MAX_DETAILED_MOMENTUM_WIRE_SIZE, PROTOCOL_MAX_MSG_SIZE,
-    SOFT_RESPONSE_LIMIT,
+    MAX_BLOCKS_REQUEST, MAX_DETAILED_MOMENTUM_WIRE_SIZE, PROTOCOL_MAX_MSG_SIZE, SOFT_RESPONSE_LIMIT,
 };
 
 fn hash_hex(s: &str) -> Hash {
@@ -31,6 +30,17 @@ fn unknown_hashes(n: usize) -> Vec<Hash> {
             Hash::from_bytes(&b).unwrap()
         })
         .collect()
+}
+
+/// Builds the reply to `hashes`. Returns the momentums in it and how many hashes were looked up.
+fn reply_to(
+    hashes: &[Hash],
+    mut get_block: impl FnMut(Hash) -> Option<Arc<DetailedMomentum>>,
+) -> (Vec<DetailedMomentum>, usize) {
+    let reply = build_blocks_reply(hashes, |h| Ok(get_block(h))).expect("build reply");
+    let momentums = decode_detailed_momentums(&reply.payload).expect("decode reply");
+    assert_eq!(momentums.len(), reply.momentums);
+    (momentums, reply.lookups)
 }
 
 fn make_test_momentum(hash: Hash) -> Arc<DetailedMomentum> {
@@ -116,8 +126,8 @@ fn decode_detailed_momentum_valid_round_trip() {
 // --- handler_gather_near_limit_test.go ---------------------------------------
 
 /// `TestGatherBlocks_NearSoftLimit`.
-#[tokio::test]
-async fn gather_blocks_near_soft_limit() {
+#[test]
+fn gather_blocks_near_soft_limit() {
     const NUM_BLOCKS: usize = 5;
     let probe_m = Momentum {
         height: 2,
@@ -167,16 +177,12 @@ async fn gather_blocks_near_soft_limit() {
     );
 
     // Case 1: first (NUM_BLOCKS - 1) blocks — all returned.
-    let raw1 = encode_hash_list(&hashes[..NUM_BLOCKS - 1]);
-    let mut stream1 = RlpListStream::open(&raw1, raw1.len()).unwrap();
-    let (got1, hash_count1, err1) = gather_blocks_for_reply(&mut stream1, |h| {
+    let (got1, hash_count1) = reply_to(&hashes[..NUM_BLOCKS - 1], |h| {
         blocks[..NUM_BLOCKS - 1]
             .iter()
             .find(|b| b.momentum.hash == h)
             .cloned()
-    })
-    .await;
-    assert!(err1.is_none(), "fit case err: {err1:?}");
+    });
     assert_eq!(got1.len(), NUM_BLOCKS - 1);
     assert_eq!(hash_count1, NUM_BLOCKS - 1);
     let reply_size1: usize = got1
@@ -189,18 +195,14 @@ async fn gather_blocks_near_soft_limit() {
     let sentinel = Hash::new(&[b's', b'e', b'n', b't', 0, 0, 0, 0]);
     let mut all_hashes = hashes.clone();
     all_hashes.push(sentinel);
-    let raw2 = encode_hash_list(&all_hashes);
-    let mut stream2 = RlpListStream::open(&raw2, raw2.len()).unwrap();
     let mut sentinel_looked_up = false;
-    let (got2, hash_count2, err2) = gather_blocks_for_reply(&mut stream2, |h| {
+    let (got2, hash_count2) = reply_to(&all_hashes, |h| {
         if h == sentinel {
             sentinel_looked_up = true;
             return None;
         }
         blocks.iter().find(|b| b.momentum.hash == h).cloned()
-    })
-    .await;
-    assert!(err2.is_none(), "overflow case err: {err2:?}");
+    });
     assert!(
         !sentinel_looked_up,
         "sentinel hash was looked up — soft-limit stop broken"
@@ -221,28 +223,24 @@ async fn gather_blocks_near_soft_limit() {
 // --- handler_getblocks_test.go gather unit tests -----------------------------
 
 /// `TestGatherBlocks_DeduplicatesHashes`.
-#[tokio::test]
-async fn gather_blocks_deduplicates_hashes() {
+#[test]
+fn gather_blocks_deduplicates_hashes() {
     let hash1 = hash_hex("0100000000000000000000000000000000000000000000000000000000000000");
     let hash2 = hash_hex("0200000000000000000000000000000000000000000000000000000000000000");
-    let raw = encode_hash_list(&[hash1, hash1, hash1, hash2]);
-    let mut stream = RlpListStream::open(&raw, raw.len()).unwrap();
 
     let mut lookup_count = 0usize;
-    let (blocks, hash_count, err) = gather_blocks_for_reply(&mut stream, |h| {
+    let (blocks, hash_count) = reply_to(&[hash1, hash1, hash1, hash2], |h| {
         lookup_count += 1;
         Some(make_test_momentum(h))
-    })
-    .await;
-    assert!(err.is_none());
-    assert_eq!(hash_count, 4);
+    });
+    assert_eq!(hash_count, 2);
     assert_eq!(lookup_count, 2);
     assert_eq!(blocks.len(), 2);
 }
 
 /// `TestGatherBlocks_ReplySizeCap`.
-#[tokio::test]
-async fn gather_blocks_reply_size_cap() {
+#[test]
+fn gather_blocks_reply_size_cap() {
     let large_hash = hash_hex("ff00000000000000000000000000000000000000000000000000000000000000");
     let large_block = make_large_momentum(large_hash, 3 * 1024 * 1024);
     let encoded = encode_detailed_momentum(&large_block).unwrap();
@@ -250,28 +248,24 @@ async fn gather_blocks_reply_size_cap() {
 
     let trailing_hash =
         hash_hex("ee00000000000000000000000000000000000000000000000000000000000000");
-    let raw = encode_hash_list(&[large_hash, trailing_hash]);
-    let mut stream = RlpListStream::open(&raw, raw.len()).unwrap();
 
     let mut lookup_count = 0usize;
-    let (blocks, hash_count, err) = gather_blocks_for_reply(&mut stream, |h| {
+    let (blocks, hash_count) = reply_to(&[large_hash, trailing_hash], |h| {
         lookup_count += 1;
         if h == large_hash {
             Some(Arc::clone(&large_block))
         } else {
             Some(make_test_momentum(h))
         }
-    })
-    .await;
-    assert!(err.is_none());
+    });
     assert_eq!(blocks.len(), 1);
     assert_eq!(hash_count, 1);
     assert_eq!(lookup_count, 1);
 }
 
 /// `TestGatherBlocks_CapAccumulates`.
-#[tokio::test]
-async fn gather_blocks_cap_accumulates() {
+#[test]
+fn gather_blocks_cap_accumulates() {
     let small_hash = hash_hex("0100000000000000000000000000000000000000000000000000000000000000");
     let medium_hash = hash_hex("0200000000000000000000000000000000000000000000000000000000000000");
     let trailing_hash =
@@ -286,11 +280,8 @@ async fn gather_blocks_cap_accumulates() {
         "fixture must exceed SOFT_RESPONSE_LIMIT across the first two blocks"
     );
 
-    let raw = encode_hash_list(&[small_hash, medium_hash, trailing_hash]);
-    let mut stream = RlpListStream::open(&raw, raw.len()).unwrap();
-
     let mut lookup_count = 0usize;
-    let (blocks, hash_count, err) = gather_blocks_for_reply(&mut stream, |h| {
+    let (blocks, hash_count) = reply_to(&[small_hash, medium_hash, trailing_hash], |h| {
         lookup_count += 1;
         if h == small_hash {
             Some(Arc::clone(&small_block))
@@ -299,17 +290,15 @@ async fn gather_blocks_cap_accumulates() {
         } else {
             Some(make_test_momentum(h))
         }
-    })
-    .await;
-    assert!(err.is_none());
+    });
     assert_eq!(blocks.len(), 2);
     assert_eq!(hash_count, 2);
     assert_eq!(lookup_count, 2);
 }
 
 /// `TestGatherBlocks_MaxBlockFetchLimit`.
-#[tokio::test]
-async fn gather_blocks_max_block_fetch_limit() {
+#[test]
+fn gather_blocks_max_block_fetch_limit() {
     let hashes: Vec<Hash> = (0..200u16)
         .map(|i| {
             let mut b = [0u8; 32];
@@ -318,66 +307,50 @@ async fn gather_blocks_max_block_fetch_limit() {
             Hash::from_bytes(&b).unwrap()
         })
         .collect();
-    let raw = encode_hash_list(&hashes);
-    let mut stream = RlpListStream::open(&raw, raw.len()).unwrap();
-    let (blocks, hash_count, err) =
-        gather_blocks_for_reply(&mut stream, |h| Some(make_test_momentum(h))).await;
-    assert!(err.is_none());
+    let (blocks, hash_count) = reply_to(&hashes, |h| Some(make_test_momentum(h)));
     assert_eq!(blocks.len(), 128);
     assert_eq!(hash_count, 128);
 }
 
 /// `TestGatherBlocks_MaxBlocksRequestBound`.
-#[tokio::test]
-async fn gather_blocks_max_blocks_request_bound() {
+#[test]
+fn gather_blocks_max_blocks_request_bound() {
     let hashes = unknown_hashes(MAX_BLOCKS_REQUEST + 10);
-    let raw = encode_hash_list(&hashes);
-    let mut stream = RlpListStream::open(&raw, raw.len()).unwrap();
 
     let mut lookup_count = 0usize;
-    let (blocks, hash_count, err) = gather_blocks_for_reply(&mut stream, |_| {
+    let (blocks, hash_count) = reply_to(&hashes, |_| {
         lookup_count += 1;
         None
-    })
-    .await;
-    assert!(err.is_none());
+    });
     assert_eq!(hash_count, MAX_BLOCKS_REQUEST);
     assert_eq!(lookup_count, MAX_BLOCKS_REQUEST);
     assert!(blocks.is_empty());
 }
 
 /// `TestGatherBlocks_EmptyRequest`.
-#[tokio::test]
-async fn gather_blocks_empty_request() {
-    let raw = encode_hash_list(&[]);
-    let mut stream = RlpListStream::open(&raw, raw.len()).unwrap();
-    let (blocks, hash_count, err) = gather_blocks_for_reply(&mut stream, |_| {
+#[test]
+fn gather_blocks_empty_request() {
+    let (blocks, hash_count) = reply_to(&[], |_| {
         panic!("get_block called for empty request");
-    })
-    .await;
-    assert!(err.is_none());
+    });
     assert!(blocks.is_empty());
     assert_eq!(hash_count, 0);
 }
 
 /// `TestGatherBlocks_MissingBlocksSkipped`.
-#[tokio::test]
-async fn gather_blocks_missing_blocks_skipped() {
+#[test]
+fn gather_blocks_missing_blocks_skipped() {
     let hash1 = hash_hex("0100000000000000000000000000000000000000000000000000000000000000");
     let hash2 = hash_hex("0200000000000000000000000000000000000000000000000000000000000000");
     let hash3 = hash_hex("0300000000000000000000000000000000000000000000000000000000000000");
-    let raw = encode_hash_list(&[hash1, hash2, hash3]);
-    let mut stream = RlpListStream::open(&raw, raw.len()).unwrap();
 
-    let (blocks, hash_count, err) = gather_blocks_for_reply(&mut stream, |h| {
+    let (blocks, hash_count) = reply_to(&[hash1, hash2, hash3], |h| {
         if h == hash2 {
             None
         } else {
             Some(make_test_momentum(h))
         }
-    })
-    .await;
-    assert!(err.is_none());
+    });
     assert_eq!(blocks.len(), 2);
     assert_eq!(hash_count, 3);
 }

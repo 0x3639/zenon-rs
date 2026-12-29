@@ -451,7 +451,7 @@ fn plasma(fusion_price: u64, work_price: u64, max_base: u64) -> DynamicPlasma {
 /// back the caller's own `Arc`s (zero block clones).
 fn select_all(dp: DynamicPlasma, blocks: &[AccountBlock]) -> Vec<AccountBlock> {
     let by_ref = new_momentum_content_selector(dp).content(blocks);
-    let owned = new_momentum_content_selector(dp).content_owned(blocks.to_vec());
+    let owned = new_momentum_content_selector(dp).content_owned(blocks.to_vec(), |_| true);
     assert!(by_ref == owned, "content vs content_owned diverged");
     let arcs: Vec<Arc<AccountBlock>> = blocks.iter().cloned().map(Arc::new).collect();
     let shared = new_momentum_content_selector(dp).content_arcs(&arcs);
@@ -780,7 +780,11 @@ fn bend_selector_rpc_s1_sort_merge_and_tiebreak_polarity() {
     let sorted = t.sort(dp, &blocks);
     // u1's cheap head (10) holds back its expensive descendant (11); 22 ties 10 on price
     // and wins on the larger hash.
-    assert_eq!(ids(&sorted), vec![51, 50, 60, 61, 21, 31, 22, 10, 11]);
+    assert_eq!(
+        ids(&sorted),
+        vec![51, 50, 60, 61, 21, 31, 22, 10, 11],
+        "22 wins the tie with 10, which holds back 11"
+    );
     t.content(dp, &blocks);
 
     // Exact price ties across addresses: the LARGER hash goes first (bytes.Compare > 0).

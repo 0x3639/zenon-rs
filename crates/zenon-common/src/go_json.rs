@@ -18,7 +18,6 @@
 
 use std::fmt;
 
-use crate::encoding::base64::decode_base64;
 use crate::math::WireInt;
 
 /// Maximum open JSON delimiter (`{` / `[`) nesting depth, matching Go `encoding/json`'s
@@ -37,7 +36,8 @@ pub enum GoJsonError {
     UnexpectedEof(String),
     /// Syntactically invalid JSON token, escape, control byte, or trailing garbage.
     Syntax(String),
-    /// Container nesting exceeded [`JSON_MAX_NESTING_DEPTH`] (`10_000`), even if truncated.
+    /// Container nesting exceeded the limit ([`JSON_MAX_NESTING_DEPTH`] unless the caller gives
+    /// one), even if truncated.
     DepthExceeded,
     /// Unexpected JSON value kind for the target Go type (e.g. `[` where `{` expected).
     TypeMismatch(String),
@@ -137,6 +137,16 @@ impl<T> Default for GoSliceBuf<T> {
         Self {
             slots: Vec::new(),
             len: 0,
+        }
+    }
+}
+
+/// The slice with these elements and nothing behind them.
+impl<T> From<Vec<T>> for GoSliceBuf<T> {
+    fn from(elements: Vec<T>) -> Self {
+        Self {
+            len: elements.len(),
+            slots: elements.into_iter().map(Some).collect(),
         }
     }
 }
@@ -304,14 +314,16 @@ struct GoScanner {
     state: StepState,
     end_top: bool,
     parse_state: Vec<ParseState>,
+    max_depth: usize,
 }
 
 impl GoScanner {
-    fn new() -> Self {
+    fn new(max_depth: usize) -> Self {
         Self {
             state: StepState::BeginValue,
             end_top: false,
             parse_state: Vec::new(),
+            max_depth,
         }
     }
 
@@ -324,7 +336,7 @@ impl GoScanner {
     #[inline]
     fn push_parse_state(&mut self, ps: ParseState, ok: ScanOp) -> ScanOp {
         self.parse_state.push(ps);
-        if self.parse_state.len() <= JSON_MAX_NESTING_DEPTH {
+        if self.parse_state.len() <= self.max_depth {
             ok
         } else {
             self.state = StepState::Error;
@@ -668,7 +680,12 @@ impl GoScanner {
 /// whitespace-only input) from [`GoJsonError::UnexpectedEof`] (truncated value) and
 /// [`GoJsonError::Syntax`] / [`GoJsonError::DepthExceeded`].
 pub fn scan_one_json_value(bytes: &[u8]) -> Result<&[u8], GoJsonError> {
-    let mut scanner = GoScanner::new();
+    scan_one_json_value_to_depth(bytes, JSON_MAX_NESTING_DEPTH)
+}
+
+/// [`scan_one_json_value`] with its own nesting limit (go-zenon-v1 `jsonx.CheckDepth`).
+pub fn scan_one_json_value_to_depth(bytes: &[u8], max_depth: usize) -> Result<&[u8], GoJsonError> {
+    let mut scanner = GoScanner::new(max_depth);
     let mut start: Option<usize> = None;
     for (i, &b) in bytes.iter().enumerate() {
         let op = scanner.step(b);
@@ -707,7 +724,7 @@ pub fn scan_one_json_value(bytes: &[u8]) -> Result<&[u8], GoJsonError> {
 /// trailing whitespace (matching Go `json.Unmarshal`), enforcing `JSON_MAX_NESTING_DEPTH = 10_000`
 /// and distinguishing [`GoJsonError::Eof`] from [`GoJsonError::UnexpectedEof`].
 pub fn validate_json(bytes: &[u8]) -> Result<(), GoJsonError> {
-    let mut scanner = GoScanner::new();
+    let mut scanner = GoScanner::new(JSON_MAX_NESTING_DEPTH);
     let mut saw_value = false;
     for (i, &b) in bytes.iter().enumerate() {
         let op = scanner.step(b);
@@ -1144,79 +1161,6 @@ impl<'a> JsonCursor<'a> {
         }
         WireInt::from_dec_str(raw)
             .map_err(|e| GoJsonError::NumberOutOfRange(format!("invalid WireInt {raw:?}: {e}")))
-    }
-
-    /// Decodes a Go `[]byte` JSON value into `dst`:
-    /// - `null` clears `dst`;
-    /// - Base64 string (`""` -> empty) replaces `dst` via Go `StdEncoding` [`decode_base64`];
-    /// - JSON `[u8]` array merges element-by-element and truncates to the array length.
-    pub fn merge_go_bytes(&mut self, dst: &mut Vec<u8>) -> Result<(), GoJsonError> {
-        self.skip_ws();
-        if self.try_consume_null()? {
-            dst.clear();
-            return Ok(());
-        }
-        match self.peek() {
-            Some(b'"') => {
-                let s = self.parse_string()?;
-                if s.is_empty() {
-                    dst.clear();
-                } else {
-                    *dst = decode_base64(&s)
-                        .map_err(|e| GoJsonError::TypeMismatch(format!("invalid base64: {e}")))?;
-                }
-                Ok(())
-            }
-            Some(b'[') => {
-                self.advance();
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.advance();
-                    dst.clear();
-                    return Ok(());
-                }
-                let mut i = 0usize;
-                loop {
-                    self.skip_ws();
-                    if self.try_consume_null()? {
-                        if i >= dst.len() {
-                            dst.push(0);
-                        }
-                    } else {
-                        let byte = self.parse_u8()?;
-                        if i < dst.len() {
-                            dst[i] = byte;
-                        } else {
-                            dst.push(byte);
-                        }
-                    }
-                    i += 1;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.advance(),
-                        Some(b']') => {
-                            self.advance();
-                            dst.truncate(i);
-                            return Ok(());
-                        }
-                        Some(b) => {
-                            return Err(GoJsonError::Syntax(format!(
-                                "expected ',' or ']' in byte array, got 0x{b:02x}"
-                            )));
-                        }
-                        None => {
-                            return Err(GoJsonError::UnexpectedEof(
-                                "unterminated byte array".into(),
-                            ))
-                        }
-                    }
-                }
-            }
-            _ => Err(GoJsonError::TypeMismatch(format!(
-                "expected base64 string, byte array, or null at byte {}",
-                self.pos
-            ))),
-        }
     }
 
     /// Iteratively invokes `on_field(key, cursor)` for every key/value pair in a JSON object

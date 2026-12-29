@@ -15,14 +15,14 @@ const CARDS: DocCard[] = [
   {
     index: '01 · SETUP',
     title: 'Quick Start & Node Operations',
-    desc: 'Build znnd, devnet-keygen, genesishash, and libznn from source. Sync Zenon mainnet or configure a Pillar validator.',
+    desc: 'Build znnd, devnet-keygen, plasma-setvars, genesishash, and libznn from source. Sync Zenon mainnet or configure a Pillar validator.',
     to: '/docs/getting-started/installation',
     cta: 'Install & run →',
   },
   {
     index: '02 · DAG',
     title: '16-Crate Workspace Architecture',
-    desc: 'Explore the strictly acyclic Layer -1–9.5 hierarchy (15 production crates + dev-only zenon-testkit, 15 direct dependencies) mapping all 56 go-zenon/dev packages into pure Rust.',
+    desc: 'Explore the strictly acyclic Layer -1–9.5 hierarchy (15 production crates + dev-only zenon-testkit, 15 direct dependencies) that the Go node was ported into.',
     to: '/docs/architecture/workspace-dag',
     cta: 'View architecture →',
   },
@@ -43,14 +43,14 @@ const CARDS: DocCard[] = [
   {
     index: '05 · PROOFS',
     title: 'Bend 2.0.40 + Lean 4.34.0 Verification',
-    desc: '302 machine-checked protocol laws across 11 suites, 208 witnessed mutants, and 48 transient source-overlay node faults.',
+    desc: '307 machine-checked protocol laws across 11 suites, 250 witnessed mutants, and 48 transient source-overlay node faults.',
     to: '/docs/verification/bend-formal-verification',
     cta: 'Explore proofs →',
   },
   {
     index: '06 · FUZZING',
     title: '6-Node Mixed-Validator Fuzzing',
-    desc: 'Reproducible 3 go-zenon + 3 zenon-rs Pillar testbed covering spork ladders, ABI fuzzing, double-spends, and 3v3 competing reorgs.',
+    desc: 'Three go-zenon-v1 and three zenon-rs Pillars in one network: spork ladder, ABI fuzzing, double-spends, a hostile peer, and 3v3 competing reorgs.',
     to: '/docs/verification/mixed-testnet-fuzzing',
     cta: 'Run the testbed →',
   },
@@ -60,18 +60,18 @@ export default function Home(): ReactNode {
   return (
     <Layout
       title="zenon-rs · Pure-Rust Network of Momentum Node"
-      description="Pure-Rust full node and Pillar validator implementation of the Zenon Network of Momentum, behaviorally ported 1:1 from go-zenon/dev.">
+      description="Pure-Rust full node and Pillar validator implementation of the Zenon Network of Momentum, matching go-zenon-v1 byte for byte.">
       <main className={styles.page}>
         {/* Hero Card */}
         <section className={styles.heroCard}>
           <div className={styles.heroTop}>
             <span className="znn-chip znn-chip-ok">
               <span className="znn-dot" />
-              EARLY BETA · go-zenon/dev 175f305 PARITY
+              EARLY BETA · go-zenon-v1 5bc3368 PARITY
             </span>
             <span className="znn-chip znn-chip-wait">PURE RUST · REDB + HEIGHTLOG</span>
             <span className="znn-chip znn-chip-pink">
-              302 BEND LAWS · LEAN VERIFIED
+              307 BEND LAWS · LEAN VERIFIED
             </span>
           </div>
 
@@ -82,8 +82,8 @@ export default function Home(): ReactNode {
                 <span className={styles.heroAccent}>rebuilt in Rust.</span>
               </h1>
               <p className={styles.heroSub}>
-                <strong>zenon-rs</strong> is a 1:1 behavioral port of{' '}
-                <code>go-zenon</code> into a strictly acyclic 16-crate Rust
+                <strong>zenon-rs</strong> does what{' '}
+                <code>go-zenon-v1</code> does, in a strictly acyclic 16-crate Rust
                 workspace—delivering byte-identical wire, storage-hash, VM, and
                 spork parity with zero <code>unsafe</code> in the node core.
               </p>
@@ -130,7 +130,8 @@ export default function Home(): ReactNode {
                   </span>
                   {'\n'}
                   <span className={styles.termPrompt}>$ </span>
-                  curl -s localhost:35997 -d &apos;
+                  curl -s localhost:35997 -H &apos;Content-Type:
+                  application/json&apos; -d &apos;
                   {`{"jsonrpc":"2.0","id":1,"method":"ledger.getFrontierMomentum","params":[]}`}
                   &apos;
                 </code>
@@ -148,19 +149,19 @@ export default function Home(): ReactNode {
             </span>
           </div>
           <div className={styles.stat}>
-            <span className={styles.statLabel}>Mainnet Verified (v1)</span>
-            <span className={styles.statValue}>10.83M+</span>
+            <span className={styles.statLabel}>Mainnet Synced</span>
+            <span className={styles.statValue}>14.9M</span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Formal Laws</span>
             <span className={`${styles.statValue} ${styles.statQsr}`}>
-              302 Laws
+              307 Laws
             </span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Mutants Caught</span>
             <span className={`${styles.statValue} ${styles.statZnn}`}>
-              208 / 208
+              250 / 250
             </span>
           </div>
           <div className={styles.stat}>
@@ -208,10 +209,10 @@ export default function Home(): ReactNode {
               <tr>
                 <td>Live Mainnet Parity</td>
                 <td>
-                  v1 genesis-to-tip sync (14.76M+ momentums) differentially
-                  hashed against <code>go-zenon</code>
+                  Genesis-to-tip sync (14.9M momentums), then the same
+                  JSON-RPC questions to <code>go-zenon-v1</code>
                 </td>
-                <td className={styles.mono}>10,835,383 verified · 0 diffs</td>
+                <td className={styles.mono}>279,839 answers · 0 diffs</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>
@@ -219,10 +220,10 @@ export default function Home(): ReactNode {
               <tr>
                 <td>Golden-Vector Oracle</td>
                 <td>
-                  13 deterministic JSON vector suites generated from{' '}
-                  <code>go-zenon/dev</code>
+                  14 deterministic JSON vector suites generated from{' '}
+                  <code>go-zenon-v1</code>
                 </td>
-                <td className={styles.mono}>13 / 13 suites byte-exact</td>
+                <td className={styles.mono}>14 / 14 suites byte-exact</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>
@@ -234,7 +235,7 @@ export default function Home(): ReactNode {
                   faults
                 </td>
                 <td className={styles.mono}>
-                  302 laws · 208 mutants · 48 faults
+                  307 laws · 250 mutants · 48 faults
                 </td>
                 <td>
                   <span className="znn-chip znn-chip-ok">ALL PROOFS CHECK</span>
@@ -243,10 +244,11 @@ export default function Home(): ReactNode {
               <tr>
                 <td>6-Node Mixed Adversarial Fuzzing</td>
                 <td>
-                  3 Go + 3 Rust Pillars across 10 phases: live sporks, ABI fuzz,
-                  SIGKILL, 3v3 competing reorgs
+                  3 <code>go-zenon-v1</code> + 3 Rust Pillars across 11 phases:
+                  live sporks, ABI fuzz, hostile peer, SIGKILL, 3v3 competing
+                  reorgs, sync from the other kind
                 </td>
-                <td className={styles.mono}>420 momentums · 0 chain splits</td>
+                <td className={styles.mono}>107,651 answers · 187 attacks · 0 diffs</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>

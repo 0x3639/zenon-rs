@@ -1,34 +1,75 @@
 //! Per-connection JSON-RPC 2.0 message/batch handler and subscription lifecycle manager.
 //!
-//! 1:1 port of Go `rpc/server/handler.go`.
+//! Requests are answered as go-zenon-v1 does (`internal/rpc/batch.go`). The connection keeps the
+//! structure of Go `rpc/server/handler.go`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::value::RawValue;
-use tokio::sync::{mpsc, OwnedSemaphorePermit};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
+use zenon_common::errors::format_panic_payload;
+use zenon_common::panics::Recover;
 use zenon_common::sync::Mutex;
 
-use crate::rpc::server::errors::RpcCallError;
+use crate::rpc::server::admission::{
+    AdmissionLimiter, AdmissionPermit, CallSlots, DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
+};
+use crate::rpc::server::decode::Name;
+use crate::rpc::server::envelope::{encode_error, encode_reply, refused_id, Request};
+use crate::rpc::server::errors::{RpcCallError, INTERNAL_ERROR_CODE};
 use crate::rpc::server::json::{
-    encode_batch, error_message, parse_positional_params, parse_subscription_name, JsonRpcMessage,
-    SubscriptionResult, MAX_BATCH_RESPONSE_BYTES, NOTIFICATION_METHOD_SUFFIX,
+    parse_message, JsonRpcMessage, SubscriptionResult, MAX_BATCH_REQUESTS,
+    MAX_BATCH_RESPONSE_BYTES, NOTIFICATION_METHOD_SUFFIX, SUBSCRIBE_METHOD_SUFFIX,
+    UNSUBSCRIBE_METHOD_SUFFIX,
 };
 use crate::rpc::server::metrics::RpcMetrics;
-use crate::rpc::server::service::{check_max_args, decode_arg, Args, RpcContext, ServiceRegistry};
+use crate::rpc::server::raw::{array_elements, RawJson, NULL};
+use crate::rpc::server::service::{
+    decode_arg, decode_params, Args, Callback, Params, RpcContext, ServiceRegistry,
+};
 use crate::rpc::server::subscription::{
-    ClientSubEntry, IdGenerator, Notifier, Subscription, SubscriptionId,
+    ClientSubEntry, ConnSubscriptions, IdGenerator, Notifier, SubscriptionId,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED, ERR_SUBSCRIPTION_NOT_FOUND,
-    ERR_TOO_MANY_SUBSCRIPTIONS,
 };
 use crate::rpc::server::types::JsonWriter;
-use zenon_common::{zdebug, zwarn};
+use zenon_common::{zdebug, zerror};
 
 /// Maximum concurrently executing calls per persistent connection (TCP/WebSocket/InProc).
 pub const MAX_CONCURRENT_CALLS_PER_CONN: usize = 64;
+
+/// How long the calls of one payload may take (`DefaultRequestTimeout`). Less than the 30 s that an
+/// HTTP reply has to be written in, so that a call that takes too long is still answered.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// What one connection, or one HTTP request, may use.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnLimits {
+    /// Calls of all connections together.
+    pub calls: AdmissionLimiter,
+    pub subscriptions: usize,
+    /// Size of the reply to a batch above which the rest of it is refused.
+    pub batch_response_bytes: usize,
+    /// Time for the calls of one payload together.
+    pub request_timeout: Duration,
+}
+
+impl Default for ConnLimits {
+    fn default() -> Self {
+        Self {
+            calls: AdmissionLimiter::new(DEFAULT_MAX_CONCURRENT_WS_REQUESTS),
+            subscriptions: DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
+            batch_response_bytes: MAX_BATCH_RESPONSE_BYTES,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+}
 
 /// Pending outgoing client request tracked by `Handler`.
 pub(crate) struct RequestOp {
@@ -38,21 +79,27 @@ pub(crate) struct RequestOp {
     pub pending_sub: Option<ClientSubEntry>,
 }
 
-struct SubState {
-    server_subs: HashMap<SubscriptionId, Arc<Subscription>>,
-    pending_subs: usize,
-    max_server_subs: usize,
+/// What a method name stands for.
+enum Target<'a> {
+    /// Subscribes to a stream of `namespace`, whose streams take up to `max_args` arguments.
+    Subscribe {
+        namespace: &'a str,
+        max_args: usize,
+    },
+    Unsubscribe,
+    Method(Callback),
 }
 
 struct CallProc {
     ctx: RpcContext,
     notifiers: Vec<Arc<Notifier>>,
+    /// What every call that would run fails with instead.
+    refusal: Option<RpcCallError>,
 }
 
 /// Handles JSON-RPC messages for a single connection (or single HTTP request).
 pub(crate) struct Handler {
     reg: Arc<ServiceRegistry>,
-    idgen: IdGenerator,
     conn: Arc<dyn JsonWriter>,
     metrics: Arc<RpcMetrics>,
     root_cancel: CancellationToken,
@@ -61,9 +108,9 @@ pub(crate) struct Handler {
 
     resp_wait: Mutex<HashMap<String, Arc<Mutex<RequestOp>>>>,
     client_subs: Mutex<HashMap<String, ClientSubEntry>>,
-    sub_state: Mutex<SubState>,
+    subscriptions: Arc<ConnSubscriptions>,
     call_tasks: tokio::sync::Mutex<JoinSet<()>>,
-    max_batch_response_bytes: AtomicUsize,
+    limits: ConnLimits,
 }
 
 impl Handler {
@@ -73,21 +120,23 @@ impl Handler {
         idgen: IdGenerator,
         reg: Arc<ServiceRegistry>,
         metrics: Arc<RpcMetrics>,
-        max_server_subs: usize,
+        limits: ConnLimits,
         allow_subscribe: bool,
     ) -> Arc<Self> {
-        let max_subs = if max_server_subs < 1 {
-            DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN
-        } else {
-            max_server_subs
-        };
         let root_cancel = base_ctx.cancel.child_token();
         let mut ctx = base_ctx;
         ctx.cancel = root_cancel.clone();
+        // A call may end before its connection does. Its reply can still be read then.
+        ctx.reader_gone.get_or_insert_with(|| root_cancel.clone());
 
+        let subscriptions = ConnSubscriptions::new(
+            Arc::clone(&conn),
+            root_cancel.clone(),
+            idgen,
+            limits.subscriptions,
+        );
         Arc::new(Self {
             reg,
-            idgen,
             conn,
             metrics,
             root_cancel,
@@ -95,13 +144,9 @@ impl Handler {
             base_ctx: ctx,
             resp_wait: Mutex::new(HashMap::new()),
             client_subs: Mutex::new(HashMap::new()),
-            sub_state: Mutex::new(SubState {
-                server_subs: HashMap::new(),
-                pending_subs: 0,
-                max_server_subs: max_subs,
-            }),
+            subscriptions,
             call_tasks: tokio::sync::Mutex::new(JoinSet::new()),
-            max_batch_response_bytes: AtomicUsize::new(MAX_BATCH_RESPONSE_BYTES),
+            limits,
         })
     }
 
@@ -127,19 +172,28 @@ impl Handler {
 
     pub fn register_client_sub(&self, sub_id: String, entry: ClientSubEntry) -> Result<(), String> {
         let mut subs = self.client_subs.lock();
-        if let Some(existing) = subs.get(&sub_id) {
-            if !existing.forward_done.is_cancelled() {
-                return Err(
-                    crate::rpc::server::subscription::ERR_DUPLICATE_SUBSCRIPTION_ID.to_owned(),
-                );
-            }
+        // An entry is left behind when its subscription ends.
+        subs.retain(|_, sub| !sub.forward_done.is_cancelled());
+        if subs.contains_key(&sub_id) {
+            return Err(crate::rpc::server::subscription::ERR_DUPLICATE_SUBSCRIPTION_ID.to_owned());
         }
         subs.insert(sub_id, entry);
         Ok(())
     }
 
-    /// Executes non-call messages inline; returns `true` if handled.
-    pub fn handle_immediate(&self, msg: &JsonRpcMessage) -> bool {
+    /// Hands the replies and subscription notifications in `payload` to the calls and
+    /// subscriptions of this side of the connection. Returns whether there was nothing else in it.
+    pub fn take_replies(&self, payload: &[u8]) -> bool {
+        if self.resp_wait.lock().is_empty() && self.client_subs.lock().is_empty() {
+            return false;
+        }
+        // What cannot be read is no reply. It is up to the caller to refuse it.
+        let messages = parse_message(payload).map_or_else(|_| Vec::new(), |(msgs, _)| msgs);
+        let taken = messages.iter().filter(|msg| self.take_reply(msg)).count();
+        taken > 0 && taken == messages.len()
+    }
+
+    fn take_reply(&self, msg: &JsonRpcMessage) -> bool {
         if msg.is_notification() && msg.method.ends_with(NOTIFICATION_METHOD_SUFFIX) {
             self.handle_subscription_result(msg);
             return true;
@@ -201,344 +255,300 @@ impl Handler {
         let _ = op_guard.resp_tx.send(Ok(msg.clone()));
     }
 
-    /// Processes a single incoming message on a tracked background task.
-    pub async fn handle_msg(
+    /// Answers `value`, one JSON value, on a tracked background task. It holds `slots` while the
+    /// calls run, and `reply_slot` until the client has taken the reply.
+    pub async fn handle_payload(
         self: &Arc<Self>,
-        msg: JsonRpcMessage,
-        slot: Option<OwnedSemaphorePermit>,
+        value: Vec<u8>,
+        reply_slot: AdmissionPermit,
+        slots: CallSlots,
     ) {
-        if self.handle_immediate(&msg) {
-            return;
-        }
         let h = Arc::clone(self);
-        let mut tasks = self.call_tasks.lock().await;
-        tasks.spawn(async move {
-            let _slot = slot;
-            let mut cp = CallProc {
-                ctx: h.child_ctx(),
-                notifiers: Vec::new(),
-            };
-            let answer = h.handle_call_msg(&mut cp, &msg).await;
-            h.add_subscriptions(&cp.notifiers);
-            if let Some(ans) = answer {
-                let _ = h
-                    .conn
-                    .write_json(cp.ctx.cancel.clone(), None, ans.encode())
-                    .await;
-            }
-            for n in cp.notifiers {
-                let _ = n.activate().await;
-            }
+        self.call_tasks.lock().await.spawn(async move {
+            let mut cp = h.call_proc();
+            let answer = h.answer_in_time(&mut cp, &value);
+            let internal = RpcCallError::new(INTERNAL_ERROR_CODE, "internal error");
+            let crashed = h.refuse(&value, internal);
+            let reply = h.contain_panics(answer, crashed).await;
+            // However slowly the client reads, others need these.
+            drop((value, slots));
+            h.write_reply(cp, reply, reply_slot).await;
         });
     }
 
-    /// Processes a single message synchronously (used by HTTP `serve_single_request`).
-    pub async fn handle_msg_sync(self: &Arc<Self>, msg: JsonRpcMessage) -> Option<JsonRpcMessage> {
-        if self.handle_immediate(&msg) {
-            return None;
-        }
-        let mut cp = CallProc {
-            ctx: self.child_ctx(),
-            notifiers: Vec::new(),
-        };
-        let answer = self.handle_call_msg(&mut cp, &msg).await;
-        self.add_subscriptions(&cp.notifiers);
-        for n in cp.notifiers {
-            let _ = n.activate().await;
-        }
-        answer
-    }
-
-    /// Processes a batch of messages sequentially on a tracked background task.
-    pub async fn handle_batch(
-        self: &Arc<Self>,
-        msgs: Vec<JsonRpcMessage>,
-        slot: Option<OwnedSemaphorePermit>,
-    ) {
-        if msgs.is_empty() {
-            let h = Arc::clone(self);
-            let mut tasks = self.call_tasks.lock().await;
-            tasks.spawn(async move {
-                let _slot = slot;
-                let err_msg = error_message(&RpcCallError::invalid_request("empty batch"));
-                let _ = h
-                    .conn
-                    .write_json(h.root_cancel.clone(), None, err_msg.encode())
-                    .await;
-            });
+    /// Answers `value`, one JSON value, for which there were no slots: as if every call in it that
+    /// would have run had failed (go-zenon-v1 `Dispatcher.rejectPayload`).
+    pub async fn refuse_payload(self: &Arc<Self>, value: Vec<u8>, reply_slot: AdmissionPermit) {
+        let reply = self.refuse(&value, RpcCallError::too_many_calls()).await;
+        if reply.is_none() {
             return;
         }
-
-        let mut calls = Vec::with_capacity(msgs.len());
-        for msg in msgs {
-            if !self.handle_immediate(&msg) {
-                calls.push(msg);
-            }
-        }
-        if calls.is_empty() {
-            return;
-        }
-
-        let h = Arc::clone(self);
-        let mut tasks = self.call_tasks.lock().await;
-        tasks.spawn(async move {
-            let _slot = slot;
-            let mut cp = CallProc {
-                ctx: h.child_ctx(),
-                notifiers: Vec::new(),
-            };
-            let answers = h.execute_batch_calls(&mut cp, &calls).await;
-            h.add_subscriptions(&cp.notifiers);
-            if !answers.is_empty() {
-                let _ = h
-                    .conn
-                    .write_json(cp.ctx.cancel.clone(), None, encode_batch(&answers))
-                    .await;
-            }
-            for n in cp.notifiers {
-                let _ = n.activate().await;
-            }
-        });
+        let (h, cp) = (Arc::clone(self), self.call_proc());
+        self.call_tasks
+            .lock()
+            .await
+            .spawn(async move { h.write_reply(cp, reply, reply_slot).await });
     }
 
-    /// Processes a batch synchronously (used by HTTP `serve_single_request`).
-    pub async fn handle_batch_sync(self: &Arc<Self>, msgs: Vec<JsonRpcMessage>) -> Option<String> {
-        if msgs.is_empty() {
-            let err_msg = error_message(&RpcCallError::invalid_request("empty batch"));
-            return Some(err_msg.encode());
-        }
-        let mut calls = Vec::with_capacity(msgs.len());
-        for msg in msgs {
-            if !self.handle_immediate(&msg) {
-                calls.push(msg);
-            }
-        }
-        if calls.is_empty() {
-            return None;
-        }
-        let mut cp = CallProc {
-            ctx: self.child_ctx(),
-            notifiers: Vec::new(),
+    /// Answers `value` as if every call in it that would have run had failed with `why`.
+    async fn refuse(&self, value: &[u8], why: RpcCallError) -> Option<Vec<u8>> {
+        let mut cp = self.call_proc();
+        cp.refusal = Some(why);
+        self.answer(&mut cp, value).await
+    }
+
+    /// Gives the reply of `answer`, or if it panics that of `crashed`: a panic that is not of a
+    /// handler must not leave the client waiting. If that panics too, the connection is closed
+    /// (go-zenon-v1 `wsConn.dispatchCall`).
+    pub(crate) async fn contain_panics(
+        &self,
+        answer: impl Future<Output = Option<Vec<u8>>>,
+        crashed: impl Future<Output = Option<Vec<u8>>>,
+    ) -> Option<Vec<u8>> {
+        let conn = self.conn.remote_addr();
+        let what = match Recover(pin!(answer)).await {
+            Ok(reply) => return reply,
+            Err(payload) => format_panic_payload(&*payload),
         };
-        let answers = self.execute_batch_calls(&mut cp, &calls).await;
-        self.add_subscriptions(&cp.notifiers);
-        for n in cp.notifiers {
-            let _ = n.activate().await;
+        zerror!(target: zenon_common::logs::targets::RPC, conn = %conn, panic = %what, "WS RPC dispatch crashed outside a method handler");
+        let what = match Recover(pin!(crashed)).await {
+            Ok(reply) => return reply,
+            Err(payload) => format_panic_payload(&*payload),
+        };
+        zerror!(target: zenon_common::logs::targets::RPC, conn = %conn, panic = %what, "WS RPC internal error reply crashed; closing connection");
+        self.conn.abort(RpcCallError::Transport(what));
+        None
+    }
+
+    async fn write_reply(&self, cp: CallProc, reply: Option<Vec<u8>>, _slot: AdmissionPermit) {
+        if let Some(reply) = reply {
+            let cancel = self.root_cancel.clone();
+            let _ = self.conn.write_json(cancel, None, reply).await;
         }
-        if answers.is_empty() {
-            None
-        } else {
-            Some(encode_batch(&answers))
+        for n in cp.notifiers {
+            n.activate();
         }
     }
 
-    async fn execute_batch_calls(
+    /// Answers `value`, one JSON value, and returns the reply. `None` if it gets none.
+    pub async fn answer_payload(&self, value: &[u8]) -> Option<Vec<u8>> {
+        self.answer_in_time(&mut self.call_proc(), value).await
+    }
+
+    fn call_proc(&self) -> CallProc {
+        CallProc {
+            ctx: self.base_ctx.for_call(),
+            notifiers: Vec::new(),
+            refusal: None,
+        }
+    }
+
+    /// Like [`Self::answer`], but the calls are told when their time is up. What runs by then is
+    /// still waited for, as in go-zenon-v1: it holds what it has until it returns.
+    async fn answer_in_time(&self, cp: &mut CallProc, value: &[u8]) -> Option<Vec<u8>> {
+        let ctx = cp.ctx.clone();
+        let in_time = || Instant::now() + self.limits.request_timeout;
+        let deadline = ctx.deadline.unwrap_or_else(in_time);
+        if deadline <= Instant::now() {
+            ctx.expire();
+        }
+        let mut answer = std::pin::pin!(self.answer(cp, value));
+        tokio::select! {
+            biased;
+            reply = &mut answer => reply,
+            () = tokio::time::sleep_until(deadline) => {
+                ctx.expire();
+                answer.await
+            }
+        }
+    }
+
+    async fn answer(&self, cp: &mut CallProc, value: &[u8]) -> Option<Vec<u8>> {
+        match value.first() {
+            Some(b'{') => {
+                let (id, outcome) = self.answer_request(cp, value).await?;
+                Some(encode_reply(id, &outcome))
+            }
+            Some(b'[') => self.answer_batch(cp, value).await,
+            _ => Some(refusal("invalid request: expected JSON object or array")),
+        }
+    }
+
+    /// Answers a request object with its id and the outcome. `None` if it gets no reply.
+    async fn answer_request<'a>(
         &self,
         cp: &mut CallProc,
-        calls: &[JsonRpcMessage],
-    ) -> Vec<JsonRpcMessage> {
-        let mut answers = Vec::with_capacity(calls.len());
-        let mut response_bytes = 0usize;
+        object: &'a [u8],
+    ) -> Option<(&'a [u8], Result<RawJson, RpcCallError>)> {
+        match Request::new(object) {
+            Request::Reply => None,
+            Request::Invalid { id, error } => Some((id, Err(error))),
+            Request::Call { id, method, params } => {
+                let outcome = self.handle_call(cp, &method, params, id.is_none()).await;
+                Some((id?, outcome))
+            }
+        }
+    }
 
-        for (i, msg) in calls.iter().enumerate() {
+    /// Answers the elements of an array one after the other. Once the reply would exceed the
+    /// budget, that element's answer and all later ones are replaced by a short error, and
+    /// nothing more is executed. Once the time is up, nothing more is executed either, but every
+    /// call gets its answer.
+    async fn answer_batch(&self, cp: &mut CallProc, batch: &[u8]) -> Option<Vec<u8>> {
+        let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS) else {
+            return Some(refusal(&format!(
+                "batch exceeds maximum of {MAX_BATCH_REQUESTS} calls"
+            )));
+        };
+        if elements.is_empty() {
+            return Some(refusal("empty batch request"));
+        }
+        let too_large = RpcCallError::batch_response_too_large();
+        let mut over_budget = false;
+        let mut out = vec![b'['];
+        for (i, &(start, end)) in elements.iter().enumerate() {
             if i > 0 {
                 // Inline (non-blocking-pool) calls complete without suspending: yield between
                 // items so a 1,000-call batch cannot monopolize this worker thread.
                 tokio::task::yield_now().await;
             }
-            if cp.ctx.is_cancelled() {
-                zdebug!(target: zenon_common::logs::targets::RPC, skipped = calls.len() - i, "Batch stopped, its context ended");
+            if cp.ctx.is_expired() {
+                cp.refusal = Some(RpcCallError::deadline_exceeded());
+            } else if cp.ctx.is_cancelled() {
+                zdebug!(target: zenon_common::logs::targets::RPC, skipped = elements.len() - i, "Batch stopped, its context ended");
                 break;
             }
-            if let Some(answer) = self.handle_call_msg(cp, msg).await {
-                response_bytes = response_bytes.saturating_add(answer.payload_size());
-                answers.push(answer);
-            }
-            if cp.ctx.is_cancelled() {
-                if i + 1 < calls.len() {
-                    zdebug!(target: zenon_common::logs::targets::RPC, skipped = calls.len() - i - 1, "Batch stopped, its context ended");
-                }
-                break;
-            }
-            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed) {
-                if cp.ctx.is_cancelled() {
-                    zdebug!(target: zenon_common::logs::targets::RPC, skipped = calls.len() - i - 1, "Batch stopped, its context ended");
-                    break;
-                }
-                zwarn!(target: zenon_common::logs::targets::RPC, response_bytes = response_bytes, skipped = calls.len() - i - 1, "Batch response too large");
-                let budget_err = RpcCallError::batch_response_too_large();
-                let invalid_err = RpcCallError::invalid_request("invalid request");
-                for rest in &calls[i + 1..] {
-                    if rest.is_notification() {
-                        continue;
-                    } else if rest.is_call() {
-                        answers.push(rest.error_response(&budget_err));
-                    } else if rest.has_valid_id() {
-                        answers.push(rest.error_response(&invalid_err));
-                    } else {
-                        answers.push(error_message(&invalid_err));
+            let element = &batch[start..end];
+            let separator = if out.len() > 1 { "," } else { "" };
+            let answer = if over_budget {
+                refused_id(element).map(|id| encode_error(id, &too_large))
+            } else {
+                let answered = if element[0] == b'{' {
+                    self.answer_request(cp, element).await
+                } else {
+                    let error = RpcCallError::invalid_request("invalid batch element");
+                    Some((NULL, Err(error)))
+                };
+                answered.map(|(id, outcome)| {
+                    let answer = encode_reply(id, &outcome);
+                    let size = out.len() + separator.len() + answer.len() + "]".len();
+                    if size <= self.limits.batch_response_bytes {
+                        return answer;
                     }
-                }
-                break;
+                    zdebug!(target: zenon_common::logs::targets::RPC, response_bytes = size, skipped = elements.len() - i - 1, "Batch response too large");
+                    over_budget = true;
+                    encode_error(id, &too_large)
+                })
+            };
+            if let Some(answer) = answer {
+                out.extend_from_slice(separator.as_bytes());
+                out.extend_from_slice(&answer);
             }
         }
-        answers
-    }
-
-    fn child_ctx(&self) -> RpcContext {
-        let mut ctx = self.base_ctx.clone();
-        ctx.cancel = self.root_cancel.child_token();
-        ctx
-    }
-
-    async fn handle_call_msg(
-        &self,
-        cp: &mut CallProc,
-        msg: &JsonRpcMessage,
-    ) -> Option<JsonRpcMessage> {
-        if msg.is_notification() {
-            let _ = self.handle_call(cp, msg).await;
+        if out.len() == 1 {
             return None;
         }
-        if msg.is_call() {
-            let resp = self.handle_call(cp, msg).await;
-            return Some(resp);
-        }
-        if msg.has_valid_id() {
-            return Some(msg.error_response(&RpcCallError::invalid_request("invalid request")));
-        }
-        Some(error_message(&RpcCallError::invalid_request(
-            "invalid request",
-        )))
+        out.push(b']');
+        Some(out)
     }
 
-    async fn handle_call(&self, cp: &mut CallProc, msg: &JsonRpcMessage) -> JsonRpcMessage {
-        if msg.is_subscribe() {
-            return self.handle_subscribe(cp, msg).await;
-        }
-        if msg.is_unsubscribe() {
-            return self.handle_unsubscribe(msg);
-        }
-        let Some(cb) = self.reg.callback(&msg.method) else {
-            return msg.error_response(&RpcCallError::method_not_found(&msg.method));
+    async fn handle_call(
+        &self,
+        cp: &mut CallProc,
+        method: &str,
+        params: Params,
+        unanswered: bool,
+    ) -> Result<RawJson, RpcCallError> {
+        let Some(target) = self.target(method) else {
+            return Err(RpcCallError::method_not_found(method));
         };
-        let args = match parse_positional_params(msg.params.as_ref()) {
-            Ok(a) => a,
-            Err(e) => return msg.error_response(&e),
-        };
-        let answer = match cb
-            .call_method(cp.ctx.clone(), &msg.method, Args::new(args))
-            .await
-        {
-            Ok(res) => msg.response(&res),
-            Err(err) => msg.error_response(&err),
-        };
-        self.metrics.inc_request(answer.error.is_none());
-        answer
-    }
-
-    async fn handle_subscribe(&self, cp: &mut CallProc, msg: &JsonRpcMessage) -> JsonRpcMessage {
-        if !self.allow_subscribe {
-            return msg.error_response(&RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
+        if let Some(refusal) = &cp.refusal {
+            return Err(refusal.clone());
         }
-        let sub_name = match parse_subscription_name(msg.params.as_ref()) {
-            Ok(n) => n,
-            Err(e) => return msg.error_response(&RpcCallError::invalid_params(e)),
-        };
-        let namespace = msg.namespace();
-        let Some(cb) = self.reg.subscription(namespace, &sub_name) else {
-            return msg.error_response(&RpcCallError::subscription_not_found(namespace, &sub_name));
-        };
-        let mut all_args = match parse_positional_params(msg.params.as_ref()) {
-            Ok(a) => a,
-            Err(e) => return msg.error_response(&e),
-        };
-        if !all_args.is_empty() {
-            all_args.remove(0); // strip subscription name
-        }
-        // Go counts the subscription name as argument 0 in error messages.
-        let all_args = Args::with_offset(all_args, 1);
-
-        if let Err(err) = self.reserve_subscription() {
-            return msg.error_response(&err);
-        }
-
-        let notifier = Notifier::new(Arc::clone(&self.conn), Arc::clone(&self.idgen), namespace);
-        let ctx = cp.ctx.clone().with_notifier(Arc::clone(&notifier));
-
-        let answer = match cb.call_subscription(ctx, &msg.method, all_args).await {
-            Ok(sub) => msg.response(&sub.id),
-            Err(err) => msg.error_response(&err),
-        };
-
-        // Go parity (`TestSubscriptionCreatedBeforeErrorHoldsSlot`): if the service
-        // created a subscription via `notifier.create_subscription()` before returning an
-        // error, the handler still records it so the reservation converts rather than leaks.
-        if notifier.take_subscription().is_none() {
-            self.release_subscription();
-            return answer;
-        }
-        cp.notifiers.push(notifier);
-        answer
-    }
-
-    fn handle_unsubscribe(&self, msg: &JsonRpcMessage) -> JsonRpcMessage {
-        let args = match parse_positional_params(msg.params.as_ref()) {
-            Ok(a) => a,
-            Err(e) => return msg.error_response(&e),
-        };
-        let args = Args::new(args);
-        if let Err(e) = check_max_args(&args, 1) {
-            return msg.error_response(&e);
-        }
-        let sub_id: SubscriptionId = match decode_arg(&args, 0) {
-            Ok(id) => id,
-            Err(e) => return msg.error_response(&e),
-        };
-        let mut state = self.sub_state.lock();
-        if let Some(sub) = state.server_subs.remove(&sub_id) {
-            sub.close_unsubscribed();
-            msg.response(&true)
-        } else {
-            msg.error_response(&RpcCallError::default_code(ERR_SUBSCRIPTION_NOT_FOUND))
-        }
-    }
-
-    fn reserve_subscription(&self) -> Result<(), RpcCallError> {
-        let mut state = self.sub_state.lock();
-        if state.server_subs.len() + state.pending_subs >= state.max_server_subs {
-            return Err(RpcCallError::default_code(ERR_TOO_MANY_SUBSCRIPTIONS));
-        }
-        state.pending_subs += 1;
-        Ok(())
-    }
-
-    fn release_subscription(&self) {
-        let mut state = self.sub_state.lock();
-        state.pending_subs = state.pending_subs.saturating_sub(1);
-    }
-
-    fn add_subscriptions(&self, notifiers: &[Arc<Notifier>]) {
-        if notifiers.is_empty() {
-            return;
-        }
-        let mut state = self.sub_state.lock();
-        for n in notifiers {
-            state.pending_subs = state.pending_subs.saturating_sub(1);
-            if let Some(sub) = n.take_subscription() {
-                state.server_subs.insert(sub.id.clone(), sub);
+        cp.ctx.check()?;
+        match target {
+            Target::Subscribe {
+                namespace,
+                max_args,
+            } => {
+                let (cb, args) = self.requested_subscription(namespace, max_args, &params)?;
+                self.handle_subscribe(cp, namespace, method, &cb, args)
+                    .await
+            }
+            Target::Unsubscribe => self.handle_unsubscribe(&params),
+            Target::Method(cb) => {
+                let mut ctx = cp.ctx.clone();
+                ctx.unanswered = unanswered;
+                let outcome = cb.call_method(ctx, method, params).await;
+                self.metrics.inc_request(outcome.is_ok());
+                outcome
             }
         }
     }
 
-    fn cancel_server_subscriptions(&self, err: &str) {
-        let subs: Vec<Arc<Subscription>> = {
-            let mut state = self.sub_state.lock();
-            state.server_subs.drain().map(|(_, s)| s).collect()
+    fn target<'a>(&self, method: &'a str) -> Option<Target<'a>> {
+        // The namespace that `method` subscribes to or unsubscribes from, if it has any streams.
+        let streams = |suffix: &str| {
+            let namespace = method.strip_suffix(suffix)?;
+            let max_args = self.reg.max_subscription_args(namespace)?;
+            Some((namespace, max_args))
         };
-        for sub in subs {
-            sub.close_with_err(err.to_owned());
+        if let Some((namespace, max_args)) = streams(SUBSCRIBE_METHOD_SUFFIX) {
+            return Some(Target::Subscribe {
+                namespace,
+                max_args,
+            });
         }
+        if streams(UNSUBSCRIBE_METHOD_SUFFIX).is_some() {
+            return Some(Target::Unsubscribe);
+        }
+        self.reg.callback(method).map(Target::Method)
+    }
+
+    /// Finds the subscription that a subscribe call names in argument 0, and its arguments.
+    fn requested_subscription(
+        &self,
+        namespace: &str,
+        max_args: usize,
+        params: &Params,
+    ) -> Result<(Callback, Args), RpcCallError> {
+        if !self.allow_subscribe {
+            return Err(RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
+        }
+        let Name(name) = decode_arg(&decode_params(params, 1, max_args)?, 0)?;
+        match self.reg.subscription(namespace, &name) {
+            Some((cb, args)) => Ok((cb, decode_params(params, args, args)?)),
+            None => Err(RpcCallError::subscription_not_found(&name)),
+        }
+    }
+
+    async fn handle_subscribe(
+        &self,
+        cp: &mut CallProc,
+        namespace: &str,
+        method: &str,
+        cb: &Callback,
+        args: Args,
+    ) -> Result<RawJson, RpcCallError> {
+        let notifier = Notifier::new(&self.subscriptions, namespace);
+        let ctx = cp.ctx.clone().with_notifier(Arc::clone(&notifier));
+        let subscribed = cb.call_subscription(ctx, method, args).await;
+
+        if notifier.has_subscription() {
+            cp.notifiers.push(notifier);
+        }
+        Ok(RawJson::from_serialize(&subscribed?.id)?)
+    }
+
+    fn handle_unsubscribe(&self, params: &Params) -> Result<RawJson, RpcCallError> {
+        let Name(sub_id) = decode_arg(&decode_params(params, 1, 1)?, 0)?;
+        if !self.allow_subscribe {
+            return Err(RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
+        }
+        if !self.subscriptions.end(&SubscriptionId(sub_id)) {
+            return Err(RpcCallError::default_code(ERR_SUBSCRIPTION_NOT_FOUND));
+        }
+        Ok(RawJson::from_serialize(&true)?)
     }
 
     /// Removes `op` from `resp_wait` and, if any of its expected replies are still
@@ -595,22 +605,22 @@ impl Handler {
     /// subscriptions created during drain.
     pub async fn close(&self, err: RpcCallError, skip_ids: Option<&[String]>) {
         self.cancel_all_requests(&err, skip_ids);
-        self.close_tasks_and_subs(&err).await;
+        self.close_tasks_and_subs().await;
     }
 
     /// Cancels active call contexts and server subscriptions, awaits in-flight call tasks,
     /// and sweeps any subscriptions created during drain — WITHOUT re-running
     /// `cancel_all_requests` (used when `cancel_all_requests` already ran atomically under
     /// `CodecSession::state`).
-    pub(crate) async fn close_tasks_and_subs(&self, err: &RpcCallError) {
+    pub(crate) async fn close_tasks_and_subs(&self) {
         self.root_cancel.cancel();
-        let err_str = err.to_string();
-        self.cancel_server_subscriptions(&err_str);
+        self.subscriptions.end_all();
         {
             let mut tasks = self.call_tasks.lock().await;
             while tasks.join_next().await.is_some() {}
         }
-        self.cancel_server_subscriptions(&err_str);
+        self.subscriptions.end_all();
+        self.subscriptions.finished().await;
     }
 
     /// Reaps any completed background call tasks without blocking.
@@ -618,11 +628,9 @@ impl Handler {
         let mut tasks = self.call_tasks.lock().await;
         while tasks.try_join_next().is_some() {}
     }
+}
 
-    /// Helper for tests that want a custom batch response byte limit.
-    #[cfg(test)]
-    pub fn set_max_batch_response_bytes_for_test(&self, limit: usize) {
-        self.max_batch_response_bytes
-            .store(limit, Ordering::Relaxed);
-    }
+/// The answer to a payload that is refused as a whole.
+fn refusal(reason: &str) -> Vec<u8> {
+    encode_error(NULL, &RpcCallError::invalid_request(reason))
 }

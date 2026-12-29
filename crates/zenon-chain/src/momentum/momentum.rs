@@ -1,8 +1,12 @@
 //! Momentum lookups, height ranges, and `PrefetchMomentum` (`chain/momentum/momentum.go`).
 
+use std::fmt::Display;
+
 use zenon_common::storage::KvRead;
-use zenon_common::types::Hash;
-use zenon_nom::{deserialize_momentum, DetailedMomentum, Momentum};
+use zenon_common::types::{is_embedded_address, AccountHeader, Address, Hash, HashHeight};
+use zenon_nom::{
+    deserialize_momentum, deserialize_momentum_header, DetailedMomentum, Momentum, MomentumHeader,
+};
 
 use crate::error::ChainError;
 use crate::store::{read_entry_by_hash, read_entry_by_height, read_frontier_identifier};
@@ -53,6 +57,35 @@ impl<S: KvRead> MomentumStore<S> {
         parse_momentum(read_entry_by_height(&self.kv, height))
     }
 
+    /// Identifier of the frontier momentum ([`HashHeight::ZERO`] if empty), without decoding
+    /// that momentum.
+    pub fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        read_frontier_identifier(&self.kv)
+    }
+
+    /// [`Self::get_momentum_by_height`] without the content: for callers that need the identity
+    /// of many momentums, whose content may list thousands of blocks each.
+    pub fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        let Some(data) = read_entry_by_height(&self.kv, height)? else {
+            return Ok(None);
+        };
+        Ok(Some(deserialize_momentum_header(&data)?))
+    }
+
+    /// [`Self::get_momentum_by_hash`] without the content.
+    pub fn get_momentum_header_by_hash(
+        &self,
+        hash: Hash,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        let Some(data) = read_entry_by_hash(&self.kv, hash)? else {
+            return Ok(None);
+        };
+        Ok(Some(deserialize_momentum_header(&data)?))
+    }
+
     /// Returns up to `count` momentums around `height` with exact Go `uint64` wraparound parity.
     pub fn get_momentums_by_height(
         &self,
@@ -72,21 +105,51 @@ impl<S: KvRead> MomentumStore<S> {
 
     /// Loads all confirmed account blocks referenced in `momentum.content` into a [`DetailedMomentum`].
     pub fn prefetch_momentum(&self, momentum: &Momentum) -> Result<DetailedMomentum, ChainError> {
+        self.listed_blocks(momentum, |_| false)
+    }
+
+    /// Like [`Self::prefetch_momentum`], but passes over the blocks that lost their place. These
+    /// are blocks of contracts (see [`Self::get_account_block`]), and neither a rollback nor the
+    /// rebuild of the chain cache needs them (`PruneTargetsAtHeight`).
+    pub(crate) fn stored_blocks_of(
+        &self,
+        momentum: &Momentum,
+    ) -> Result<DetailedMomentum, ChainError> {
+        self.listed_blocks(momentum, is_embedded_address)
+    }
+
+    fn listed_blocks(
+        &self,
+        momentum: &Momentum,
+        may_be_missing: impl Fn(Address) -> bool,
+    ) -> Result<DetailedMomentum, ChainError> {
+        let failed = |reason: &dyn Display| {
+            ChainError::Other(format!(
+                "error while prefetching account-blocks for insert-momentum event. {reason}"
+            ))
+        };
         let mut account_blocks = Vec::with_capacity(momentum.content.len());
         for header in &momentum.content {
-            let block = self.get_account_block(*header).map_err(|err| {
-                ChainError::Other(format!(
-                    "error while prefetching account-blocks for insert-momentum event. {err}"
-                ))
-            })?;
-            let Some(block) = block else {
-                return Err(ChainError::Other(format!(
-                    "error while prefetching account-blocks for insert-momentum event. missing account block for header {header:?}"
-                )));
-            };
-            account_blocks.push(block);
+            let AccountHeader {
+                address,
+                hash_height: HashHeight { hash, height },
+            } = *header;
+            let block = self.get_account_block_by_height(address, height);
+            match block.map_err(|err| failed(&err))? {
+                Some(block) if block.hash == hash => account_blocks.push(block),
+                _ if may_be_missing(address) => {}
+                Some(other) => {
+                    return Err(failed(&format_args!(
+                        "account-block at height {height} of {address} is {}, not {hash}",
+                        other.hash
+                    )))
+                }
+                None => {
+                    let reason = format_args!("missing account block for header {header:?}");
+                    return Err(failed(&reason));
+                }
+            }
         }
-
         Ok(DetailedMomentum::new(momentum.clone(), account_blocks))
     }
 

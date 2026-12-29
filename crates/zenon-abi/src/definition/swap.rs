@@ -61,7 +61,7 @@ pub fn get_swap_assets_key(key_id_hash: Hash) -> Vec<u8> {
     key_id_hash.bytes().to_vec()
 }
 
-fn parse_swap_assets(data: &[u8], key: &[u8]) -> Result<SwapAssets, DefinitionError> {
+pub(super) fn parse_swap_assets(data: &[u8], key: &[u8]) -> Result<SwapAssets, DefinitionError> {
     let mut vals = decode_var_values(&ABI_SWAP, SWAP_ENTRY_VARIABLE_NAME, data)?;
     Ok(SwapAssets {
         znn: abi_next!(vals),

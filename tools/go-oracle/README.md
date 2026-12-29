@@ -1,58 +1,107 @@
-# `go-oracle` — Differential Conformance Test Vector Generator
+# `go-oracle`: golden vectors from go-zenon-v1
 
-`tools/go-oracle` is a standalone Go CLI that imports and executes the real `github.com/zenon-network/go-zenon` packages from a pinned `go-zenon/dev` checkout/snapshot (`175f30560fa7347880f0c98cabb1ad27ba849f06`) to generate deterministic, language-independent golden test vectors under `testdata/vectors/`.
+`tools/go-oracle` generates the JSON golden vectors in `testdata/vectors/` by running the real code of [go-zenon-v1](https://github.com/0x3639/go-zenon-v1), branch `dev`, commit `5bc3368fc87ada94394dfddb98320757bac3db65`. No byte, hash, error text or verdict in those files is written by hand.
 
-Every byte, hash, protobuf/RLP payload, `Patch.Dump()`, election schedule, ABI encoding, PoW threshold, genesis checksum, and VM state transition in `testdata/vectors/` is produced directly by executing `go-zenon/dev` — never hand-fabricated.
+## Regenerating vectors
 
-## Regenerating Vectors
-
-Prerequisites:
-- Go `>= 1.26` (tested with `/opt/homebrew/bin/go` `go1.27.1`).
-- A local read-only checkout or snapshot of `github.com/zenon-network/go-zenon` at commit `175f30560fa7347880f0c98cabb1ad27ba849f06`.
-
-`tools/go-oracle/go.mod` contains **no hardcoded machine-local `replace` paths**. Use `./run.sh`, which verifies the exact upstream commit (`.upstream-dev-commit` or `git rev-parse HEAD`) and creates a temporary `GOWORK` workspace file without modifying `go.mod`, `go.sum`, or the snapshot (and works offline with `GOPROXY=off`):
+You need Go and a git checkout of go-zenon-v1 that contains the commit above. The checkout is only read: which branch it is on, and local changes in it, do not matter.
 
 ```bash
-cd tools/go-oracle
+# Generate all vector files into testdata/vectors
+GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-oracle/run.sh
 
-# Generate all golden vector files into ../../testdata/vectors
-GO_ZENON_DIR=/path/to/go-zenon-dev ./run.sh
+# Only some files, into another directory
+GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-oracle/run.sh --only abi.json,nom.json --out /tmp/vectors
 
-# Static verification (go vet ./...)
-GO_ZENON_DIR=/path/to/go-zenon-dev ./run.sh --vet
+# gofmt and go vet
+GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-oracle/run.sh --vet
 
-# Run Bend plasma/rewards scenarios + all 8 real `go run -overlay` fault injections
-GO_ZENON_DIR=/path/to/go-zenon-dev ./run.sh --verify-faults
+# Generate twice and require that both runs and testdata/vectors are identical
+GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-oracle/run.sh --check-repro
 
-# Byte-for-byte reproducibility verification (2 independent runs + diff vs testdata/vectors)
-GO_ZENON_DIR=/path/to/go-zenon-dev ./run.sh --check-repro
+# Without Go: has the generator or a vector changed since the vectors were made?
+tools/go-oracle/run.sh --check-sums
 ```
 
-`--check-repro` compares every generated file with `testdata/vectors/` but skips the vendored `testdata/vectors/wycheproof_*.json` suites (for example the 325-case ChaCha20-Poly1305 set used by `zenon-p2p`'s Noise tests): they are upstream Wycheproof data, not go-zenon outputs, so no fresh generation contains them. The check fails if go-oracle ever generates a file with that reserved name.
+`--go-zenon-v1-dir <path>` does the same as the environment variable.
 
-You can also pass `--go-zenon-dir /path/to/go-zenon-dev` instead of the `GO_ZENON_DIR` environment variable, or forward `-out /tmp/custom-dir` to `go run .`. `run.sh` defaults `GOTOOLCHAIN=local` so Go does not attempt a remote download of `go1.27.4`.
+A full run into `testdata/vectors` also writes `go-oracle.sha256`, the hashes of the generator and of its vectors. CI has no go-zenon-v1 and only does `--check-sums`. After any change in this directory, a comment included, make a full run and commit the list. A change of the Bend models in `test/bend/plasma` or `test/bend/rewards`, whose traces are in one of the files, does not show there.
 
-## Generated Vector Files (`testdata/vectors/`)
+[`tools/go-v1-wallet`](../go-v1-wallet/run.sh) opens the keyfiles of `wallet.json`, too. When that file has changed, run it as well.
 
-| File | Generator | Coverage |
+go-zenon-v1 keeps its packages under `internal/`, so they can only be imported from inside its module. `run.sh` therefore
+
+1. exports the commit with `git archive` into a temporary directory,
+2. copies the generator to `tools/go-oracle` in that copy, and `exports/p2p_legacy/oracle_export.go` to `internal/p2p/legacy/`, where it gives the generator access to unexported wire codecs,
+3. builds and runs the generator there, and deletes the directory.
+
+That is why this directory has no `go.mod`.
+
+**Go version.** `run.sh` selects `go1.26.11` and refuses anything but Go 1.26, the version go-zenon-v1 is released with. Go 1.27's `encoding/json` writes other bytes for text that is not UTF-8. Set `GOTOOLCHAIN` to choose another 1.26 release.
+
+**Files of others.** `testdata/vectors/wycheproof_*.json` are third-party files (325 ChaCha20-Poly1305 cases for the Noise tests in `zenon-p2p`), and `rpc_v1_*.json` are answers of the RPC server, which [`tools/rpc-oracle-v1`](../rpc-oracle-v1/README.md) makes. This generator writes neither, both checks skip them, and it fails if the generator ever produces such a name.
+
+## Files
+
+| File | Generator | Content |
 | --- | --- | --- |
-| `crypto_types.json` | `gen_crypto_types.go` | SHA3-256 (`crypto.Hash`), Keccak-256 (`crypto.Keccak256`), SHA-256 (`crypto.HashSHA256`), `types.Hash` hex/proto/invalid-deproto, Bech32 `Address` (zero, all 12 embedded contracts, `CommunitySporkAddress`, `PubKeyToAddress`, parse/error cases), `ZenonTokenStandard` (`ZNN`, `QSR`, `EMPTY`, derivation, parse/error cases), `HashHeight` (40B raw + proto + JSON), `AccountHeader` (60B raw + proto + JSON), `ImplementedSpork` IDs (all 8) + `definition.Spork` ABI storage/JSON, `PillarDelegation` + `SortPDByWeight` + `Merge`/`Reduce` + `ElectionDataProto` + `ConsensusPointProto`, `common.BigIntToBytes` / `BytesToBigInt`, plus **157 M4 crypto/codec parity vectors**: `secp256k1.RecoverPubkey` (23: low-S, high-S, `recid=2/3`, `r/s/v`/length errors), `secp256k1.DecompressPubkey` (15: padded post-spork & unpadded pre-spork leading-zero X/Y, off-curve, prefixes/lengths), BIP-340 Schnorr via `btcec/v2/schnorr` (19: valid, bad msg/key/r/s/lengths), Go `crypto/ed25519.Verify` (16: valid, tampered, `s>=L`, identity, non-canonical `A` vs `R`), `filippo.io/edwards25519` PTLC point locks (21: all 14 small-order encodings, undecodable, torsion-mixed), secp256k1 `verifyPointScalar` (14), Go `encoding/base64.StdEncoding` (35: non-zero trailing pad bits incl. 65B `=` & 64B `==` sigs, `\r`/`\n` placements, malformed padding/garbage), and Bech32 `pad=true` / Bech32m decode cases (14: 31-sym `z1` & 15-sym `zts1`). |
-| `patch_db.json` | `gen_patch_db.go` | 16 direct `db.Patch.Dump()` & `db.PatchHash()` golden vectors (empty, 0B/1B puts & deletes, overwrite/delete order sensitivity, multi-byte uvarint boundary lengths `0, 1, 127, 128, 129, 16383, 16384` for both Put and Delete), `PrefixPatchValues`, `RemoveKeys`, `MemDB.Snapshot().Changes()` + `RollbackPatch` roundtrip, and 12 `NewPatchFromDump` malformed-input checks. |
-| `wallet.json` | `gen_wallet.go` | 3 BIP-39 wallets (128-bit & 256-bit entropy -> mnemonic -> seed -> SLIP-0010 Ed25519 derivation `m/44'/73404'/0'..'5'`, 18 derived accounts, 36 Ed25519 sign/verify + tamper checks), custom & invalid derivation paths, mock genesis keypairs, 2 deterministic AES-256-GCM / Argon2id (`t=1, m=65536 KiB, p=4, keyLen=32`, AAD `"zenon"`) `KeyFile` vectors verified through `wallet.ReadKeyFile` + `KeyFile.Decrypt`, 8 negative/edge `KeyFile` cases, and **5 short-salt (`0B, 1B, 4B, 7B`) `argon2.IDKey` vectors (`short_salt_argon2_cases`)** verified end-to-end through `wallet.ReadKeyFile` + `Decrypt`. |
-| `nom.json` | `gen_nom.go` | 10 `AccountBlock` vectors (empty nil vs zero `Amount`, genesis receive, user send, user send with data+PoW+`2^255-1`, user receive, `Plasma.Fuse` contract call, `ContractReceive` with 2 `ContractSend` descendants, invalid sig, wrong producer), 5 `AccountBlock` JSON edge cases (`MaxAmountDigits=77`, `MaxDescendantDepth=10000`), `MomentumContent` canonical sorting, 6 `Momentum` vectors (v1 empty/content/prices-ignored-in-hash, v2 Dynamic Plasma floor & elevated, invalid sig), and 2 `DetailedMomentum` vectors — all with exact protobuf wire hex, `ComputeHash()`, signature validity, and Go JSON. |
-| `rlp.json` | `gen_rlp.go` | RLP wire encodings (`go-ethereum/rlp`): `HashHeight`, nested `AccountHeader` `[addr, [hash, height]]`, 1-element list `Nonce` `[[8B]]`; 13 `AccountBlock` vectors (nil/0 `Amount` -> `0x80`, minimal unsigned BE boundaries `1, 127, 128, 255, 256, u64::MAX, 2^255-1, 2^256-1`, populated send/receive, `ContractReceive` with 2 descendants) + negative `Amount` encode rejection; 6 `Momentum` vectors (v1/v2, `rlp:"-"` cached `Timestamp`/`producer` ignored, all 4 `rlp:"optional"` trailing-zero combinations for `NextFusionPrice`/`NextWorkPrice`); `DetailedMomentum` single & batch + all 6 malformed/nil RLP rejection vectors (`protocol/handler_decode_test.go`); all 9 P2P eth/61 messages (`code 0..8`) with both raw RLP and libp2p `/znn/eth/1` `[be_u32(code) \|\| be_u32(len) \|\| RLP]` frames. |
-| `p2p.json` | `gen_p2p.go`, `p2p_helper.go` | Full devp2p / discv4 / RLPx / libp2p wire-parity vectors generated directly via real `go-zenon/dev` `p2p/{discover,legacy,libp2p}` (read-only `-overlay` + `GODEBUG=cryptocustomrand=1` deterministic stream): **6 discv4 packets** (`ping_ipv4`, `ping_ipv6`, `pong_ipv4`, `findnode`, `neighbors_two_nodes`, `neighbors_empty` with raw bytes, MAC, 65B sig, RLP payload, and recovered `NodeID`), **3 `protoHandshake`** RLP vectors, **15 `[1]DiscReason`** encodings (`0..12, 16, 255`), **8 `DiscReason` decode edge cases** (both `rlp.DecodeBytes` and `rlp.Decode(bytes.NewReader)` incl. lenient `c20304` and `c10300`), **5 `discover.Node`** RLP + `enode://` vectors (IPv4/IPv6/diff ports/zero IP), **6 `nodeDB` `makeKey`/`splitKey`** vectors + **16 `storeInt64`/`fetchInt64` zigzag varints** (`0..MinInt64/MaxInt64`), **4 `NodeID <-> PeerID`** pairs (`PeerIDFromECDSA`/`nodeIDFromPeerID` incl. 1-byte scalar left-padding & leading-zero X coord), and a **full deterministic RLPx transcript** (`auth` 194B plaintext / 307B ECIES packet, `authResp` 97B plaintext / 210B ECIES packet, `ECDHE`/`AES`/`MAC`/`Token` secrets, initial FIPS-202 `Sha3_256` Egress/Ingress MAC sums, and **7 bidirectional encrypted frames** covering handshake, `Ping`/`Pong`, multi-block padded subprotocol, exact-32B unpadded subprotocol, and `DiscQuitting`). |
-| `consensus.json` | `gen_consensus.go` | 12 Go `math/rand` v1 `Perm(n)` reference outputs; 14 `ElectionAlgorithm.SelectProducers` schedules (empty -> `ErrNoActivePillars`, `< NodeCount` wrap-fill, `== NodeCount`, `> NodeCount` top + random split, unsorted tied-weight tie-break, small `5/2` and Alphanet `30/15` configs across heights `0..1000000`); 3 `consensus/storage.Point` vectors (canonical name-sorted proto + decoded comparison per L5, including `>u64` weights), 2 `Point.LeftAppend` cases (overlap+disjoint merge & hash-mismatch error), 2 `Point.Unmarshal` edge cases (absent `PrevHash`/`EndHash` preserves receiver hashes; invalid length error); 3 `ElectionData` proto vectors. |
-| `chain.json` | `gen_chain.go` | Dual-ledger `chain/` differential vectors executed against real `go-zenon/dev` `chain/{account,momentum,cache,cache/storage}`: **7-step `AddAccountBlockTransaction` scenario** (`GenesisReceive`, `UserSend` to user & embedded `PlasmaContract`, `UserReceive`, `ContractReceive` with 2 `ContractSend` descendants to user & `PillarContract` + `SequencerPopFront`, empty-patch batched skip, nil-patch rejection) with exact `goleveldb.Batch.Dump()` + `PatchHash`/`ChangesHash`, balances (account + momentum ZNN cache), confirmation heights, `GetBlockWhichReceives`, mailbox unreceived/received, and sequencer state; **5 `CacheExtractor` cases** (fused/spork/chain-plasma puts + unrelated skip, `Delete` -> present-empty `[0x00]`, chain-plasma unchanged dedupe, empty `AccountBlocks` skip, `pruneAccountCache`) + **213-op `CacheDbManager`/`CacheStore` lifecycle** (`0x55` `full_delete=true` vs present-empty `[0x00]`, `0x77` rollback restore on `Pop`, exact 100-height retention where 100th pop succeeds & 101st fails with `leveldb: not found`, Height-1 spork always `false`, active/inactive/future sporks, `Stop` idempotency, raw `0x55`+`0x77` KV dumps & SHA3-256 digests); and **momentum query vectors** (`16` `GetMomentumsByHeight` cases incl. `u64::MAX` wraparounds `(2, true, u64::MAX-1)` & `(u64::MAX, false, u64::MAX)`, `3` `GetMomentumsByHash`, hole-below-frontier error, and `21` `GetMomentumBeforeTime` cases covering sub-second, exact boundaries, duplicate seconds, and large gaps). |
-| `abi.json` | `gen_abi.go` | All **12 embedded contracts** (84 methods + 32 storage variables) with SHA3-256 4-byte selectors, canonical `PackMethod`/`PackVariable` hex, and roundtrip checks; 9 elementary/compound ABI type edge cases; **10 PR #339 / PL-8 canonical vs non-canonical padding & trailing-bytes cases** tested across raw `UnpackValues`, `CheckNoTrailingBytes`, and `Supervisor.ApplyBlock` (pre-DP & post-DP); 5 issue #269 aliased dynamic array cases; 9 invalid decode cases (bad bool words, truncated inputs, out-of-bounds offsets); plus **5 C1 non-UTF-8 ABI `string` vectors (`non_utf8_method_cases` [3] & `non_utf8_storage_cases` [2])** covering `Accelerator.CreateProject`, `Accelerator.AddPhase`, `Common.VoteByName` (`ValidateSendBlock == nil` & byte-exact repack), and stored `definition.Project` / `definition.PillarVote` (raw storage key/value, round-trip, and Go `json.Marshal` lossy UTF-8 `\uFFFD` JSON). |
-| `pow_dp.json` | `gen_pow_dp.go` | All 27 pre-DP and post-DP plasma constants; 14 PoW difficulty thresholds comparing post-DP unsigned `uint64` vs pre-DP legacy `int64` wraparound (**PR #346** for `difficulty >= 2^63`); 12 deterministic `CheckPoWNonce` vs `CheckPoWNonceLegacy` nonce checks; pre- vs post-DP `DifficultyToPlasma`, `GetDifficultyForPlasma`, and `FusedAmountToPlasma` conversions; 13 `NextFusionPrice`/`NextWorkPrice` steps + 20-step ramp/decay trajectory; `ComputeBasePlasma`, `ValidPrice` (including `>u64` big-int guard), `HigherPrice`, and pre-/post-DP `GetBasePlasmaForAccountBlock`. |
-| `genesis.json` | `gen_genesis.go` | Mainnet Alphanet embedded genesis (`ChainIdentifier=1`, momentum hash `9e204601d1b7b1427fe12bc82622e610d8a6ad43c40abf020eb66e538bb8eeb0`, 14,094 content headers, full protobuf bytes hex) and Mock genesis (`ChainIdentifier=100`, momentum hash `0385d849ee33b94c8783288c148e3ae741c2ecec98b08b3f59d6bcc219168fe5`, full `GenesisConfig` JSON, momentum proto/JSON, and all 18 height-1 genesis `AccountBlock`s with balances). |
-| `vm_scenarios.json` | `gen_vm_scenarios.go` | **16 end-to-end deterministic VM & mock-chain traces** (63 steps total): basic ZNN send/receive, failed contract call refund (`Pillar.Register` without QSR), `Plasma` fuse/early-cancel/cancel, `Token` issue/mint/burn, `Pillar` deposit/register/delegate/undelegate/early-revoke/revoke, `Spork` unauthorized/create/activate + v1->v2 transition, `HTLC` SHA3 unlock + SHA256 reclaim, `PTLC` Ed25519 unlock + deterministic BIP340 Schnorr unlock + reclaim, `Stake` double-cancel pre- vs post-spork, **PR #346** PoW spork gate (admission vs in-momentum + pre-spork MA bypass), **PR #347** Bridge `ChangeTssECDSAPubKey` off-curve & short-coordinate pre- vs post-spork + `AllowKeyGen` rotation, post-DP receive-data & trailing-bytes rules, issue #271 `EmbeddedRefundSpork` contract-to-contract refund queue recovery, and **multi-epoch (epochs 0 & 1) Pillar/Stake/Sentinel reward settlement + `CollectReward` (ZNN, QSR, dual ZNN+QSR, `ErrNothingToWithdraw`) with raw little-endian `RewardDepositHistory` / `PillarEpochHistory` storage keys & `ChangesHash`/`PatchHash`**. |
-| `bend_plasma_rewards_traces.json` | `gen_bend_traces.go`, `fault_overlay.go` | **10 Go-vs-Bend 2.0.40 line-for-line verified differential traces** (6 `plasma` + 4 `rewards`) executing `test/bend/plasma/trace.bend` and `test/bend/rewards/trace.bend` against live `go-zenon/dev` (`zenon/mock`, `verifier.AccountBlock`, `verifier.Momentum`, `dp`, `pow`, `vm`, embedded contracts) with `10/10` exact `node_line == model_line`, plus **all 8 real `go run -overlay` fault injections** (`faulted_node_line != model_line`, read-only snapshot never modified): `zero-plasma` (`plasma-zero-accepted`), `cancel-refuse-no-amplification` (`plasma-cancel-keeps-fused`), `post-spork-pow-cap` (`plasma-post-spork-no-pow-cap`), `dp-multiplier` (`plasma-dp-price-skipped` via real `verifier.Momentum`), `same-account-skip` (`content_selector.go:325-335` per-address skip parity), `confirm-then-tick` (stateless post-spork `Confirm` + `Tick` parity), `delegation-conservation` (`rewards-undelegate-keeps-del`), `double-claim` (`rewards-double-claim`, zero `CollectReward` in setup), `revoked-gets-zero` (`rewards-revoked-earns`), and `epoch-ratchet` (`rewards-epoch-resettled`, zero `Update` in setup via `SettleStake` from epoch 0). |
+| `crypto_types.json` | `gen_crypto_types.go` | SHA3-256, Keccak-256 and SHA-256; hashes, addresses, token standards, hash-heights, account headers and sporks in text, bytes, protobuf and JSON, with refused inputs; pillar delegations and consensus points; big integers. Also secp256k1 recovery and decompression, BIP-340, Ed25519 verification, PTLC point locks, base64 and Bech32 edge cases |
+| `patch_db.json` | `gen_patch_db.go` | `storage.Patch` dumps and hashes, prefixing, key removal, changes and rollback of a store, refused dumps |
+| `wallet.json` | `gen_wallet.go` | BIP-39 wallets and SLIP-0010 accounts with signatures, custom and invalid paths, keyfiles (AES-256-GCM, Argon2id), keyfiles that are refused |
+| `nom.json` | `gen_nom.go` | Account blocks, momentums and detailed momentums: protobuf, hash, signature verdict, JSON. Amounts at the limits in JSON, protobuf and RLP |
+| `rlp.json` | `gen_rlp.go` | RLP of the same types, malformed batches, and all 9 eth/61 messages with their `/znn/eth/1` frames. `code` is the code on the wire (`0x10..0x18`) |
+| `p2p.json` | `gen_p2p.go`, `exports/p2p_legacy/` | Discovery v4 packets, protocol handshakes, disconnect reasons, enode records and URLs, node database keys, node id to peer id, a full RLPx transcript, Noise payloads, Identify and Kademlia messages |
+| `consensus.json` | `gen_consensus.go` | `math/rand` permutations, producer elections, consensus points and election data |
+| `chain.json` | `gen_chain.go`, `state_chain.go` | Adding account blocks to the state (patches, balances, mailboxes, headers), the plasma and spork cache with its rollback window, momentum queries by height, hash and time |
+| `abi.json` | `gen_abi.go` | All 83 methods and 32 stored variables of the 12 embedded contracts, padding and trailing-byte rules, aliased arrays, refused input, text that is not UTF-8 |
+| `pow_dp.json` | `gen_pow_dp.go` | PoW targets and nonces before and after DynamicPlasma, plasma conversions, resource prices, price comparison. `price_limits`: prices past 64 bits, and targets, denominators and prices of zero |
+| `genesis.json` | `gen_genesis.go`, `mock_genesis.go` | Mainnet genesis (`9e204601…b8eeb0`) and the mock genesis with its config and all 18 account blocks. `plasma_variables`: the mock genesis with `PlasmaConfig.Variables`, stored or refused |
+| `vm_scenarios.json` | `gen_vm_scenarios.go`, `gen_pillar_epochs.go`, `mock_chain.go` | 16 scenarios on a full mock chain: every block, momentum, balance, stored entry and error of transfers, refunds and all embedded contracts, before and after the sporks that change them. `pillar_epochs`: weights and rewards of epochs in which a delegation moves |
+| `vm_hardening.json` | `gen_vm_hardening.go`, `gen_vm_calls.go` | The contract rules DynamicPlasmaSpork switches on, before and after it. `chains`: bridge calls on whole chains that cross the spork, as a list of steps to replay. `calls`: calls on contract states that no chain reaches, each with the writes that produce the state |
+| `bend_plasma_rewards_traces.json` | `gen_bend_traces.go`, `fault_overlay.go` | The traces of the Bend `plasma` and `rewards` models next to those of the node, and 8 faults built into the node with `go build -overlay` that each trace must show |
 
-## Consuming Vectors from Rust Crates
+`execdiff/` is another tool, which compares whole chains between go-zenon-v1 and zenon-rs. It has a README of its own.
 
-Load vectors from unit/integration tests using `CARGO_MANIFEST_DIR`:
+`mock_genesis.go` and `mock_chain.go` hold the test network the scenarios run on: genesis accounts, keys, a clock and the steps a pillar takes per slot.
+
+## Conventions
+
+- Every file starts with `meta`: `generator`, `upstream_repo`, `upstream_branch`, `upstream_commit`, `domain`.
+- `*_hex` is lower-case hexadecimal without `0x`. Keyfile JSON is kept as go-zenon-v1 writes it, with `0x`.
+- `*_dec` and integer ABI arguments are decimal strings.
+- Error fields hold the exact `err.Error()` text; absent or `null` means no error.
+
+### Fields without a function behind them
+
+The schema is older than go-zenon-v1. Where it has no function for a field, the generator computes the value itself, next to a comment that says so:
+
+- `patch_db.json`: `prefix_patches` (go-zenon-v1 does not prefix patches);
+- `crypto_types.json`: averaging of delegation weights over an epoch, the JSON of a stored spork, whose type is private to the RPC package, and the JSON and text of a `PillarDelegation`, which go-zenon-v1 never renders;
+- `nom.json`: `descendant_blocks_hash_hex`, which `ComputeHash` computes inline;
+- `abi.json`: the JSON of stored projects and votes;
+- `chain.json`: the range selection of `momentum_queries`, which is inlined in several RPC methods; which cache rows a momentum prunes (`extractAccountAcks`, private to the chain package); and whether a cached spork is active at a height (the rule of `IsSporkActiveAtHeight`, applied to the cache's own record);
+- `pow_dp.json`: `GetDifficultyForPlasma`, inlined in the RPC method;
+- `p2p.json`: the RLPx session token, which go-zenon-v1 does not derive.
+
+## Behaviour worth knowing
+
+1. **SHA3-256 and Keccak-256.** Block hashes, ABI selectors, PoW, addresses and patch hashes use FIPS-202 SHA3-256. Keccak-256 is used for devp2p and for EVM bridge signatures. RLPx uses both: Keccak-256 for the secrets, SHA3-256 for the frame MACs.
+2. **Field order.** `HashHeight` is `hash || height`, `AccountHeader` is `address || height || hash`.
+3. **Patches.** A dump is a list of records without a header: put is `01 || uvarint(len) || key || uvarint(len) || value`, delete is `00 || uvarint(len) || key`. go-zenon-v1's `Patch` keeps the last write of each key and dumps in key order.
+4. **RLP.** Amounts are minimal big-endian (zero is `80`), `Nonce` is a list of one element, `AccountHeader` is `[address, [hash, height]]`. A momentum omits trailing zero price fields, so prices `(0, 1000)` write both and `(1000, 0)` only the first.
+5. **Amounts.** A block amount is 32 bytes padded on the left in protobuf; weights are minimal bytes and zero is empty. Decoding refuses more than 32 bytes, in protobuf and in RLP.
+6. **Little-endian keys.** `RewardDepositHistory` and `PillarEpochHistory` store the epoch in little-endian.
+7. **Prices in momentums.** The hash covers `NextFusionPrice` and `NextWorkPrice` from version 2 on. Protobuf always carries them.
+8. **ABI.** Fixed-size arrays of dynamic types are encoded inline without an offset. Decoding `int256` ignores the sign. Dirty padding and trailing bytes pass the decoder; the block is refused later because re-encoding the call changes its hash.
+9. **PoW before DynamicPlasma.** `CheckPoWNonceLegacy` reads the difficulty as signed, so from `2^63` on the target wraps around. New blocks may not use that; blocks in old momentums are still checked that way.
+10. **Bridge keys before DynamicPlasma.** `ChangeTssECDSAPubKey` hashes and stores coordinates without leading zeros. After the spork they are padded.
+11. **Decoders that accept more than one form.** Bech32m checksums and non-zero padding bits in Bech32; line breaks and non-zero trailing bits in base64; non-canonical public keys in Ed25519 (but not a non-canonical `R`).
+12. **Disconnect reasons.** The payload may be a list or a bare number. Anything malformed counts as "breach of protocol".
+13. **Reward grace period.** go-zenon-v1 reads `EpochUpdateGracePeriodSec <= 0` as the default of one hour, so the reward scenarios use 1 second.
+14. **Bend units.** Bend numbers have 48 bits, so one unit of plasma in the traces is 1050 real plasma and one unit of difficulty is 1 575 000. Digests are those of real nonces, scaled the same way.
+15. **Randomness.** `gen_p2p.go` replaces `crypto/rand.Reader` with a SHA3-256 stream, so that keys and nonces are the same in every run.
+
+## Using the vectors in Rust
 
 ```rust
 use std::path::PathBuf;
@@ -63,40 +112,3 @@ fn vector_path(name: &str) -> PathBuf {
         .join(name)
 }
 ```
-
-### Serialization Conventions
-
-- **Envelope**: Every file begins with `"meta": { "generator", "upstream_repo", "upstream_branch", "upstream_commit", "domain" }`.
-- **Raw bytes**: Lowercase hexadecimal **without** `0x` prefix (`*_hex` fields). Go's `KeyFile` JSON (`keyfile_json`) preserves Go's `0x`-prefixed `hexutil.Bytes` verbatim.
-- **Arbitrary-precision integers**: Base-10 decimal strings (`*_dec` fields and `ABIArgValue` integer entries) to avoid IEEE-754 precision loss.
-- **Addresses & Token Standards**: Lowercase Bech32 strings (`z1...`, `zts1...`).
-- **Errors**: Optional string fields (`Option<String>` in Rust); absent/`null` means `Ok(())`, present string is Go's exact `err.Error()` text.
-
-### Subtle Go Behaviors Captured by These Vectors
-
-1. **SHA3-256 vs Keccak-256**: Protocol hashes (`types.NewHash`, ABI 4-byte method selectors, PoW, `PubKeyToAddress`, `NewZenonTokenStandard`, `PatchHash`) use FIPS-202 **SHA3-256** (`sha3.New256()`), NOT Ethereum's legacy Keccak-256 (`crypto.Keccak256` is only for devp2p and EVM bridge signatures).
-2. **`HashHeight.Bytes()` vs `AccountHeader.Bytes()` field order**: `HashHeight.Bytes()` is `hash(32) || height_be(8)` (40B), whereas `AccountHeader.Bytes()` is `address(20) || height_be(8) || hash(32)` (60B).
-3. **`Patch.Dump()` wire format (`goleveldb.Batch.Dump()`)**: Flat concatenation of records with **NO 12-byte WAL header**: `Put` = `[0x01] || uvarint(len(k)) || k || uvarint(len(v)) || v`, `Delete` = `[0x00] || uvarint(len(k)) || k`; empty patch dumps to `[]` (`PatchHash = SHA3-256("")`). Operation insertion order is preserved verbatim.
-4. **RLP wire quirks**: `AccountBlock.Amount` uses minimal unsigned big-endian (`0`/`nil` -> `0x80`, negative rejected on encode); `Nonce` encodes as a 1-element list `[[8B]]`; `AccountHeader` encodes as nested `[addr, [hash, height]]`; `Momentum` skips `Timestamp`/`producer` (`rlp:"-"`) and trims trailing zero `rlp:"optional"` fields (`NextFusionPrice`, `NextWorkPrice`) — so `(0, 1000)` emits `0x80` for `NextFusionPrice` while `(1000, 0)` omits `NextWorkPrice`. Neither `DetailedMomentum` nor its `Momentum` field carries `rlp:"nil"`.
-5. **`Point.Marshal` nondeterminism & `ElectionAlgorithm` RNG**: `consensus/storage.Point.Marshal()` iterates a Go `map`, so multi-pillar proto byte order is non-deterministic in Go (compare decoded structs; `consensus.json` emits canonical name-sorted proto). `ElectionAlgorithm` uses Go `math/rand` v1 (`rand.NewSource(int64(proofHeight)).Perm(n)`), with ties broken by ascending pillar name.
-6. **Little-endian epoch history keys**: `RewardDepositHistory` (`0x84 || addr(20B) || le_u64(epoch)`) and `PillarEpochHistory` (`0x05 || le_u64(epoch) || name`) encode `epoch` in **little-endian** (`epoch=1` -> `0100000000000000`).
-7. **`big.Int` protobuf encoding differs by struct**: `AccountBlockProto.Amount` uses `common.BigIntToBytes` (32-byte left-padded big-endian; values `>= 2^256` are NOT truncated), whereas `PillarDelegationProto.Weight` / `ConsensusPointProto` use minimal `big.Int.Bytes()` (`0` encodes as empty bytes `""`).
-8. **Momentum v1 ignores `NextFusionPrice`/`NextWorkPrice` in `ComputeHash()`**: Even if populated and serialized into `MomentumProto`, they are only hashed when `Version >= 2`.
-9. **ABI quirks (`vm/abi`)**:
-   - Fixed-size arrays of dynamic types (e.g., `string[2]`) encode inline without an outer offset word (unlike standard Ethereum ABI).
-   - `readInteger` decodes `int256` via `new(big.Int).SetBytes(word)` (unsigned `2^256 - 1` for `-1`), while `int8/16/32/64` sign-extend natively.
-   - Raw `UnpackMethod` ignores dirty padding on `address`, `tokenStandard`, `uint*`/`int*`, and trailing bytes in strings, but rejects bad `bool` words and aliased dynamic arrays whose decoded length sum exceeds input length.
-   - **PR #339 / PL-8**: Non-canonical padding of canonical length passes `CheckNoTrailingBytes` but is rejected by `Supervisor.ApplyBlock` with `ErrABHashInvalid` when `ValidateSendBlock`'s canonical re-pack changes `ComputeHash()`. Trailing bytes post-DP fail earlier with `ErrABDataTrailingBytes`.
-10. **PR #346 PoW `int64` wraparound**: `CheckPoWNonceLegacy` casts `uint64` difficulty to `int64`, wrapping `difficulty >= 2^63` (at `MaxUint64`, threshold becomes `0`, accepting any nonce). Pre-DP, strict admission rejects `difficulty >= 2^63`, while in-momentum verification uses `CheckPoWNonceLegacy` for historical replay. Post-DP, rejected everywhere.
-11. **PR #347 Bridge short-coordinate ECDSA keys**: Pre-DP, `ChangeTssECDSAPubKey` uses unpadded `X.Bytes() || Y.Bytes()` (`< 65` bytes when X or Y has a leading `0x00` byte) for both the admin `TimeChallenge` hash and stored `DecompressedTssECDSAPubKey`, and admits off-curve 33B keys on send (rolling back in `ReceiveBlock` with status `2`). Post-DP, off-curve keys fail at `applySend` and decompressed keys are left-padded to exactly 65 bytes.
-12. **Crypto & codec parity nuances (`crypto_types.json`)**:
-    - `btcsuite/btcd/btcutil@v1.1.3` `bech32.Decode` discards the checksum version, so `types.ParseAddress` and `types.ParseZTS` accept **both Bech32 and Bech32m** on decode (while `formatBech32` always emits BIP-173 Bech32), and pass `pad = true` to `ConvertBits(decoded, 5, 8, true)` (accepting 31-symbol `z1...` addresses and 15-symbol `zts1...` tokens).
-    - Go `crypto/ed25519.Verify` accepts non-canonical `A` (ZIP-215 `SetBytes` reduction + identity/small-order keys), while rejecting non-canonical `R` (`bytes.Equal(sig[:32], R.Bytes())` compares canonical compressed bytes). PTLC Ed25519 locks additionally reject small-order points via `MultByCofactor == identity` (accepting torsion-mixed `prime + order_8` points).
-    - Go `encoding/base64.StdEncoding.DecodeString` ignores `\r`/`\n` anywhere and accepts non-zero trailing pad bits (e.g. `QUJ=`, `QR==`, 65B ECDSA `=` and 64B Ed25519 `==` sigs with trailing pad bits set), while requiring canonical `=` padding and rejecting spaces/tabs/trailing garbage.
-13. **Bend Plasma PoW scaling & honest digest mapping (`bend_plasma_rewards_traces.json`)**:
-    - Bend's 48-bit immediate `Nat` ceiling (`2^48 - 1`) is satisfied losslessly by scaling `1 model plasma unit = 1050 real plasma` (`0.5 QSR`) and `1 model difficulty unit = diffModelScale = 1,575,000` (`PoWDifficultyPerPlasma * 1050`, so `pow_rate = 1`), giving `pow_space = floor(2^64 / 1,575,000) = 11,712,218,459,498`, `half_space = floor(2^63 / 1,575,000) = 5,856,109,229,749`, and `max_diff_dp = dp.MaxDifficultyForAccountBlock / 1,575,000 = 200,000,000`.
-    - Every Bend `Submit`/`Confirm` action receives the **real scaled digest** `powDigest64(ab) / diffModelScale` computed directly from `ab.Nonce` (zero synthetic `pow_space` or constant substitutions): `valid_unsigned` mines a real nonce passing `pow.CheckPoWNonce`; `valid_legacy` mines a real nonce passing `pow.CheckPoWNonceLegacy` for `diff = 2^63` (target `2` in both Go and Bend, so the `plasma-post-spork-no-pow-cap` overlay genuinely flips steps 2 and 7 from `R -> A` against real `verifier/account_block.go`); and `bad_nonce` deterministically selects the first nonce whose real hash fails both `pow.CheckPoWNonce` and Bend's scaled `Pow.target`.
-14. **P2P / RLPx / discv4 wire nuances (`p2p.json`)**:
-    - **RLPx MAC hash vs secret KDF**: `p2p/legacy/rlpx.go` derives `sharedSecret`/`AES`/`MAC`/`Token` with legacy **Keccak-256** (`crypto.Keccak256`), whereas `EgressMAC`/`IngressMAC` use **FIPS-202 SHA3-256** (`golang.org/x/crypto/sha3.New256()`). `p2p.json` pins initial and per-frame `Sha3_256` MAC sums so any Keccak/SHA3 mixup fails immediately.
-    - **Lenient `[1]DiscReason` decoding (`p2p/legacy/peer.go:288`)**: `handle(discMsg)` executes `rlp.Decode(msg.Payload, &reason)` and ignores the error. On `c2 03 04` (extra list element), Go populates `reason[0] = 3` before returning `"rlp: input list has too many elements for [1]p2p.DiscReason"`; on `c1 03 00` (trailing byte after list), `rlp.Decode` on `*bytes.Reader` succeeds with `reason[0] = 3` and `err == nil` (whereas `rlp.DecodeBytes` rejects with `"rlp: input contains more than one value"`).
-    - **Deterministic Go 1.26+ `ecdsa.GenerateKey` / `ecies.Encrypt`**: `gen_p2p.go` sets `GODEBUG=cryptocustomrand=1` on the overlay subprocess and uses a deterministic SHA3-256 reader that ignores 1-byte `randutil.MaybeReadByte` probes, keeping `p2p.json` 100% byte-for-byte reproducible across runs.
