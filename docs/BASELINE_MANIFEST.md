@@ -607,7 +607,7 @@ A new, empty node joined the public network over the legacy P2P stack with the d
 |---|---:|---:|---:|
 | Tip | `14,915,967` | `14,916,324` | `14,916,987` |
 | Time to the tip | `63 min 33 s` | `26 min 9 s` | `29 min 59 s` |
-| Momentums per second | `3,911` | `9,507` | `8,291` |
+| Momentums per second | `3,911` | `9,507` | `8,290` |
 | Largest resident memory | `1.12 GiB` | `1.46 GiB` | `1.19 GiB` |
 | CPU time | `88 min` | `34 min` | not measured |
 | Disk | `13.7 GiB` | `27.0 GiB` | `26.9 GiB` |

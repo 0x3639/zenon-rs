@@ -80,8 +80,8 @@ impl Node {
     ///
     /// Acquires the data-directory `.lock`, builds the Zenon core (rejecting legacy data
     /// directories, opening the store and binding it to its genesis), opens the producer
-    /// keyfile, and assembles the dual-stack P2P switcher with its event-driven
-    /// `Libp2pSpork` activation hook. On any failure after the lock is taken, every partially
+    /// keyfile, and assembles the dual-stack P2P switcher, which asks the chain itself whether
+    /// `Libp2pSpork` is active. On any failure after the lock is taken, every partially
     /// initialized resource is released before returning.
     pub fn new(mut conf: Config) -> Result<Arc<Self>, NodeError> {
         conf.normalize();

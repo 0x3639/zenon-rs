@@ -52,7 +52,7 @@ On 2026-12-28 a release `znnd` synced the live Zenon mainnet from genesis to tip
 | Momentums | `14,916,324` | `14,900,000`+ |
 | Time to the tip | `26 min 9 s` | `63 min 33 s` |
 | Largest resident memory | `1.2–1.5 GiB` | `1.1–1.3 GiB` |
-| Disk | `26.9 GiB` | `13.8 GiB` |
+| Disk | `26.9–27.0 GiB` | `13.7–13.8 GiB` |
 
 Both nodes then got the same `279,839` JSON-RPC questions of 51 methods: every answer was equal, byte for byte. Details are in `docs/BASELINE_MANIFEST.md` §9.
 

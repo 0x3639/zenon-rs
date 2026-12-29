@@ -248,7 +248,7 @@ export default function Home(): ReactNode {
                   live sporks, ABI fuzz, hostile peer, SIGKILL, 3v3 competing
                   reorgs, sync from the other kind
                 </td>
-                <td className={styles.mono}>107,168 answers · 171 attacks · 0 diffs</td>
+                <td className={styles.mono}>106,484 answers · 171 attacks · 0 diffs</td>
                 <td>
                   <span className="znn-chip znn-chip-ok">PASS</span>
                 </td>
