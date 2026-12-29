@@ -59,7 +59,7 @@ async fn retries_alternate_announcer_after_timeout() {
     e.rec.expect(&[]);
     e.expect_announcers(h, honest, &[]);
 
-    e.f.enqueue(honest, e.child(h)).unwrap();
+    e.f.enqueue_requested(honest, e.child(h)).unwrap();
     assert_eq!(e.f.queued_len(), 1);
     e.expect_announces(0, &[]);
     e.clock.advance(2 * FETCH_TIMEOUT);
@@ -95,7 +95,7 @@ async fn falls_back_to_remaining_announcer_on_disconnect() {
     e.rec.expect(&[]);
     e.expect_announcers(h, honest, &[]);
 
-    e.f.enqueue(honest, e.child(h)).unwrap();
+    e.f.enqueue_requested(honest, e.child(h)).unwrap();
     e.expect_announces(0, &[]);
 }
 
@@ -209,8 +209,8 @@ async fn delivery_releases_every_announcer() {
     }
     e.expect_announces(1, &[(a, 1), (b, 1), (c, 1)]);
 
-    // Any peer's delivery ends the fetch, here an alternate's gossip.
-    e.f.enqueue(c, e.child(h)).unwrap();
+    // The delivery of any announcer ends the fetch, here of an alternate.
+    e.f.enqueue_requested(c, e.child(h)).unwrap();
     e.expect_announces(0, &[]);
 
     // Announcing the queued momentum records nothing.

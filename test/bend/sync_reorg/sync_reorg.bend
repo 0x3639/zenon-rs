@@ -577,8 +577,10 @@ type FailureKind is Data:
   # An account-block of the momentum panics the VM.
   FailVmRunPanic{}
   FailInternalOrStore{}
-  # The momentum timestamp is ahead of the local clock.
+  # The momentum timestamp is ahead of the local clock, and the momentum is forged besides.
   FailClockDependent{}
+  # Only the momentum timestamp is ahead of the local clock.
+  FailMomentumEarly{}
   # An account-block names a block or momentum the momentum does not follow on.
   FailContextVerdict{}
   # The parent of the momentum is unknown. hash_ok: its bytes are what its hash names.
@@ -611,6 +613,8 @@ def Failure.quarantines(+f: FailureKind) -> Bool:
     case FailBatchInconclusive{}:
       False{}
     case FailImportDeferred{_}:
+      False{}
+    case FailMomentumEarly{}:
       False{}
     case _:
       True{}
@@ -918,3 +922,111 @@ def Budget.look_up_misses.settle(+c: Charge, +misses: Nat, +max_debt: Nat) -> Ch
 # Both charges for `misses` unknown hashes: as a lookup before the work, as a miss after it.
 def Budget.look_up_misses(+b: Bucket, +misses: Nat, +max_debt: Nat) -> Charge:
   Budget.look_up_misses.settle(Budget.charge(b, Nat.mul(misses, Budget.lookup_cost(False{})), max_debt), misses, max_debt)
+
+# =============================================================================
+# S6: Relayed Momentums & Momentums Ahead Of The Clock
+# =============================================================================
+# go-zenon-v1 spec/08-NETWORK-SYNC-PILLAR-RPC-CLI.md 2.2 (Relayed momentums) and internal/protocol:
+#   - markEarly, applyBatchInternal   reorg.go
+#   - SetRelayed                      peer.go
+#   - syncTargetLocked, SyncInfo      downloader.go
+
+# How a momentum came to the node.
+type Arrival is Data:
+  # A peer served it when it was asked for it.
+  OnRequest{}
+  # A peer passed it on. go-zenon does so before it checks more than the parent.
+  PassedOn{}
+
+# The peer answers for what it served, and nobody for what was passed on. What the hash decides is
+# remembered either way.
+def Guard.receive(
+  +how: Arrival,
+  +st: GuardState,
+  +f: FailureKind,
+  +mom_hash: Nat,
+  +peer: Nat,
+  +now: Nat,
+  +ttl: Nat
+) -> GuardState:
+  match how st:
+    case OnRequest{} GuardState{rej, quar}:
+      Guard.record(GuardState{rej, quar}, f, mom_hash, peer, now, ttl)
+    case PassedOn{} GuardState{rej, quar}:
+      GuardState{Guard.apply_add(Failure.poisons(f), rej, mom_hash, now, ttl), quar}
+
+# Who made a momentum whose timestamp is ahead of the local clock.
+type Maker is Data:
+  # The producer elected for its slot signed it, and nothing in it contradicts the signature.
+  MadeByElected{}
+  Forged{}
+  # This node could not find out who is elected.
+  Undecided{}
+
+def Early.failure(+made: Maker) -> FailureKind:
+  match made:
+    case MadeByElected{}:
+      FailMomentumEarly{}
+    case Forged{}:
+      FailClockDependent{}
+    case Undecided{}:
+      FailInternalOrStore{}
+
+# What is known about the chain of a peer: the height it holds, the height of the highest momentum
+# it passed on, and whether the node was left without that one.
+type PeerHead is Data:
+  PeerHead{held: Nat, relayed: Nat, unimported: Bool}
+
+def PeerHead.max(+a: Nat, +b: Nat) -> Nat:
+  match a b:
+    case 0n _:
+      b
+    case 1n+x 0n:
+      1n+x
+    case 1n+x 1n+y:
+      1n+PeerHead.max(x, y)
+
+def PeerHead.pass_on.go(+higher: Bool, +held: Nat, +relayed: Nat, +unimported: Bool, +parent: Nat) -> PeerHead:
+  match higher:
+    case True{}:
+      PeerHead{PeerHead.max(held, parent), 1n+parent, False{}}
+    case False{}:
+      PeerHead{PeerHead.max(held, parent), relayed, unimported}
+
+# The peer passes on a momentum at height 1+parent, so it holds the parent.
+def PeerHead.pass_on(+p: PeerHead, +parent: Nat) -> PeerHead:
+  match p:
+    case PeerHead{held, relayed, unimported}:
+      PeerHead.pass_on.go(Nat.is_lt(relayed, 1n+parent), held, relayed, unimported, parent)
+
+def PeerHead.leave_out.go(+same: Bool, +held: Nat, +relayed: Nat, +unimported: Bool) -> PeerHead:
+  match same:
+    case True{}:
+      PeerHead{held, relayed, True{}}
+    case False{}:
+      PeerHead{held, relayed, unimported}
+
+# A momentum of this height that the peer passed on was not imported.
+def PeerHead.leave_out(+p: PeerHead, +height: Nat) -> PeerHead:
+  match p:
+    case PeerHead{held, relayed, unimported}:
+      PeerHead.leave_out.go(Nat.is_eq(relayed, height), held, relayed, unimported)
+
+# The node is behind the peer. A pillar does not produce then.
+def PeerHead.lags(+p: PeerHead, +local: Nat) -> Bool:
+  match p:
+    case PeerHead{held, _, _}:
+      Nat.is_lt(local, held)
+
+def PeerHead.goal.go(+behind: Bool, +next: Bool, +held: Nat, +relayed: Nat) -> Nat:
+  match behind next:
+    case False{} True{}:
+      relayed
+    case _ _:
+      held
+
+# The height a sync session with the peer aims for from the local height.
+def PeerHead.goal(+p: PeerHead, +local: Nat) -> Nat:
+  match p:
+    case PeerHead{held, relayed, unimported}:
+      PeerHead.goal.go(Nat.is_lt(local, held), Bool.and(unimported, Nat.is_eq(relayed, 1n+held)), held, relayed)

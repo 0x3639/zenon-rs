@@ -18,7 +18,7 @@ mod integrated {
     use zenon_common::{zdebug, zerror, zinfo, zwarn};
     use zenon_nom::{
         decode_account_blocks, decode_detailed_momentum, decode_detailed_momentums,
-        encode_detailed_momentum, DetailedMomentum,
+        encode_detailed_momentum, DetailedMomentum, Momentum,
     };
     use zenon_p2p::{DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer, Protocol};
 
@@ -31,7 +31,7 @@ mod integrated {
         Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer, MAX_HASH_FETCH,
     };
     use crate::error::ProtocolError;
-    use crate::fetcher::{Fetcher, FetcherConfig};
+    use crate::fetcher::{Fetcher, FetcherConfig, Refusal};
     use crate::interfaces::{ChainBridge, ChainManager, SyncInfo, SyncState, TxPool};
     use crate::peer::{broadcast_fanout, ensure_momentum_wire_cache, Peer, PeerSet};
     use crate::peer_broadcast::{BroadcastMsg, EnqueueResult};
@@ -254,6 +254,7 @@ mod integrated {
                 let w_request = Weak::clone(weak);
                 let w_import = Weak::clone(weak);
                 let w_failed = Weak::clone(weak);
+                let w_relay = Weak::clone(weak);
                 let w_bcast = Weak::clone(weak);
 
                 let fetcher = Arc::new(Fetcher::new(FetcherConfig {
@@ -277,13 +278,18 @@ mod integrated {
                             }
                         })
                     }),
-                    import_block: Arc::new(move |d| match w_import.upgrade() {
-                        Some(pm) => pm.import_gossiped(d),
+                    import_block: Arc::new(move |d, requested| match w_import.upgrade() {
+                        Some(pm) => pm.import_gossiped(d, requested),
                         None => Err(ProtocolError::ShuttingDown),
                     }),
                     import_failed: Arc::new(move |id, err| {
                         if let Some(pm) = w_failed.upgrade() {
                             pm.reject_peer(id, err);
+                        }
+                    }),
+                    relay_failed: Arc::new(move |id, momentum, err| {
+                        if let Some(pm) = w_relay.upgrade() {
+                            pm.relay_failed(id, momentum, err);
                         }
                     }),
                     on_imported: Arc::new(move |d| {
@@ -342,6 +348,20 @@ mod integrated {
             );
             if let Some(peer) = peer {
                 peer.p2p.disconnect(DiscReason::USELESS_PEER);
+            }
+        }
+
+        /// Notes that a momentum `id` passed on was not imported (`relayFailed`).
+        ///
+        /// The peer is not at fault, and may still hold a valid momentum at that height: this one
+        /// can be an altered copy with the same hash, which the peer will not send again. So the
+        /// downloader may ask for it, unless the momentum is valid and only early.
+        fn relay_failed(&self, id: &str, momentum: &Momentum, err: &ProtocolError) {
+            if err.is_momentum_early() {
+                return;
+            }
+            if let Some(peer) = self.peers.peer(id) {
+                peer.set_relayed_unimported(momentum.height);
             }
         }
 
@@ -738,14 +758,16 @@ mod integrated {
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     ensure_momentum_wire_cache(&mut detailed.momentum);
 
-                    let hash = detailed.momentum.hash;
                     let height = detailed.momentum.height;
 
-                    p.mark_block(hash);
-                    p.advance_head(hash, height);
+                    p.mark_block(detailed.momentum.hash);
+                    p.set_relayed(&detailed.momentum);
 
                     if let Err(refusal) = self.fetcher.enqueue(&p.id, Arc::new(detailed)) {
                         zdebug!(target: targets::PROTOCOL, peer_id = %p.id, momentum = height, reason = ?refusal, "gossiped momentum not queued");
+                        if refusal != Refusal::Canonical {
+                            p.set_relayed_unimported(height);
+                        }
                     }
                     Ok(())
                 }

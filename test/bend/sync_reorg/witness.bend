@@ -1,7 +1,7 @@
 import Base
 import ./sync_reorg.bend as M
 
-# Concrete witnesses for all 35 sync_reorg mutants in test/bend/mutants.py.
+# Concrete witnesses for all 49 sync_reorg mutants in test/bend/mutants.py.
 # Self-contained (imports only Base and ./sync_reorg.bend).
 # Every witness evaluates to True on the verified model and False on its mutant.
 
@@ -297,6 +297,64 @@ def w_stage4b_both_sides_forget_header_verdict() -> Bool:
 def w_quarantine_only_spares_peer() -> Bool:
   penalty(M.Stage4b.pipeline_batch([M.BatchItem{10n, 100n, 1n, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}]), False{}, True{})
 
+# For momentums ahead of the clock and relayed ones: hash 42, peer 7, time 100, and heights.
+
+# 36. early-momentum-quarantines-peer
+def w_early_momentum_quarantines_peer() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.Early.failure(M.MadeByElected{}), 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
+
+# 37. early-momentum-poisons-rejected
+def w_early_momentum_poisons_rejected() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.Early.failure(M.MadeByElected{}), 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
+
+# 38. forged-early-momentum-spares-peer
+def w_forged_early_momentum_spares_peer() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.Early.failure(M.Forged{}), 42n, 7n, 100n, 3600n), False{}, True{}, 42n, 7n, 100n)
+
+# 39. undecided-producer-quarantines-peer
+def w_undecided_producer_quarantines_peer() -> Bool:
+  check_guard(M.Guard.record(M.GuardState{Nil{}, Nil{}}, M.Early.failure(M.Undecided{}), 42n, 7n, 100n, 3600n), False{}, False{}, 42n, 7n, 100n)
+
+# 40. relay-quarantines-peer
+def w_relay_quarantines_peer() -> Bool:
+  check_guard(M.Guard.receive(M.PassedOn{}, M.GuardState{Nil{}, Nil{}}, M.FailCommittedConsensus{}, 42n, 7n, 100n, 3600n), True{}, False{}, 42n, 7n, 100n)
+
+# 41. relayed-verdict-is-forgotten
+def w_relayed_verdict_is_forgotten() -> Bool:
+  check_guard(M.Guard.receive(M.PassedOn{}, M.GuardState{Nil{}, Nil{}}, M.FailCommittedConsensus{}, 42n, 7n, 100n, 3600n), True{}, False{}, 42n, 7n, 100n)
+
+# 42. request-spares-peer
+def w_request_spares_peer() -> Bool:
+  check_guard(M.Guard.receive(M.OnRequest{}, M.GuardState{Nil{}, Nil{}}, M.FailCommittedConsensus{}, 42n, 7n, 100n, 3600n), True{}, True{}, 42n, 7n, 100n)
+
+# 43. relay-advertises-the-momentum-itself: the peer holds 9, and so does the node.
+def w_relay_advertises_the_momentum_itself() -> Bool:
+  Bool.not(M.PeerHead.lags(M.PeerHead.pass_on(M.PeerHead{4n, 4n, False{}}, 9n), 9n))
+
+# 44. relay-lowers-the-head
+def w_relay_lowers_the_head() -> Bool:
+  M.PeerHead.lags(M.PeerHead.pass_on(M.PeerHead{9n, 9n, False{}}, 4n), 6n)
+
+# 45. left-out-momentum-is-never-sought
+def w_left_out_momentum_is_never_sought() -> Bool:
+  Nat.is_eq(M.PeerHead.goal(M.PeerHead.leave_out(M.PeerHead.pass_on(M.PeerHead{4n, 4n, False{}}, 9n), 10n), 9n), 10n)
+
+# 46. relayed-momentum-is-sought-at-once: the fetcher has it.
+def w_relayed_momentum_is_sought_at_once() -> Bool:
+  Nat.is_eq(M.PeerHead.goal(M.PeerHead.pass_on(M.PeerHead{4n, 4n, False{}}, 9n), 9n), 9n)
+
+# 47. left-out-momentum-is-sought-across-a-gap: the peer holds 4, nobody knows what is between.
+def w_left_out_momentum_is_sought_across_a_gap() -> Bool:
+  Nat.is_eq(M.PeerHead.goal(M.PeerHead{4n, 9n, True{}}, 6n), 4n)
+
+# 48. new-relay-counts-as-left-out: 9 was left out, 10 is new.
+def w_new_relay_counts_as_left_out() -> Bool:
+  Nat.is_eq(M.PeerHead.goal(M.PeerHead.pass_on(M.PeerHead{8n, 9n, True{}}, 9n), 9n), 9n)
+
+# 49. any-failure-leaves-out-the-last-relay: 8 failed, not 10.
+def w_any_failure_leaves_out_the_last_relay() -> Bool:
+  Nat.is_eq(M.PeerHead.goal(M.PeerHead.leave_out(M.PeerHead{9n, 10n, False{}}, 8n), 9n), 9n)
+
 def main() -> IO(Unit):
   do IO<Unit>:
     IO.print("preverify-checks-sig-before-empty " ++ Bool.show(w_preverify_checks_sig_before_empty()) ++ "\n")
@@ -334,3 +392,17 @@ def main() -> IO(Unit):
     IO.print("stage4b-both-sides-remember-bad-signature " ++ Bool.show(w_stage4b_both_sides_remember_bad_signature()) ++ "\n")
     IO.print("stage4b-both-sides-forget-header-verdict " ++ Bool.show(w_stage4b_both_sides_forget_header_verdict()) ++ "\n")
     IO.print("quarantine-only-spares-peer " ++ Bool.show(w_quarantine_only_spares_peer()) ++ "\n")
+    IO.print("early-momentum-quarantines-peer " ++ Bool.show(w_early_momentum_quarantines_peer()) ++ "\n")
+    IO.print("early-momentum-poisons-rejected " ++ Bool.show(w_early_momentum_poisons_rejected()) ++ "\n")
+    IO.print("forged-early-momentum-spares-peer " ++ Bool.show(w_forged_early_momentum_spares_peer()) ++ "\n")
+    IO.print("undecided-producer-quarantines-peer " ++ Bool.show(w_undecided_producer_quarantines_peer()) ++ "\n")
+    IO.print("relay-quarantines-peer " ++ Bool.show(w_relay_quarantines_peer()) ++ "\n")
+    IO.print("relayed-verdict-is-forgotten " ++ Bool.show(w_relayed_verdict_is_forgotten()) ++ "\n")
+    IO.print("request-spares-peer " ++ Bool.show(w_request_spares_peer()) ++ "\n")
+    IO.print("relay-advertises-the-momentum-itself " ++ Bool.show(w_relay_advertises_the_momentum_itself()) ++ "\n")
+    IO.print("relay-lowers-the-head " ++ Bool.show(w_relay_lowers_the_head()) ++ "\n")
+    IO.print("left-out-momentum-is-never-sought " ++ Bool.show(w_left_out_momentum_is_never_sought()) ++ "\n")
+    IO.print("relayed-momentum-is-sought-at-once " ++ Bool.show(w_relayed_momentum_is_sought_at_once()) ++ "\n")
+    IO.print("left-out-momentum-is-sought-across-a-gap " ++ Bool.show(w_left_out_momentum_is_sought_across_a_gap()) ++ "\n")
+    IO.print("new-relay-counts-as-left-out " ++ Bool.show(w_new_relay_counts_as_left_out()) ++ "\n")
+    IO.print("any-failure-leaves-out-the-last-relay " ++ Bool.show(w_any_failure_leaves_out_the_last_relay()) ++ "\n")

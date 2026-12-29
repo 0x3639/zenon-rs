@@ -1,11 +1,12 @@
 import Base
 import ./sync_reorg.bend as M
 
-# 20 universal laws for Phase 6 sync pipeline, Stage-2 pre-verification,
+# 24 universal laws for Phase 6 sync pipeline, Stage-2 pre-verification,
 # Stage-4b off-thread ChangesHash ordering/unwind/C3 disposition,
 # UncommittedBodyError anti-poisoning, a penalty for every fault of the sender,
 # strict > 30-block reorg cap, side-chain restore vs prefix retention,
-# non-blocking ImportDeferred, and the peer request budget (8x DB miss, 4 s pacing, bounded debt).
+# non-blocking ImportDeferred, the peer request budget (8x DB miss, 4 s pacing, bounded debt), and
+# relayed momentums, for which nobody answers.
 
 def bool_eq(+a: Bool, +b: Bool) -> Bool:
   match a b:
@@ -311,6 +312,39 @@ def quarantines_peer_spares_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +qu
 def quarantines_peer_and_poisons_hash(+f: M.FailureKind, +rej: +List<M.TtlEntry>, +quar: +List<M.TtlEntry>, +mom_hash: Nat, +peer: Nat, +now: Nat, +ttl: Nat) -> Bool:
   says = Bool.and(M.Failure.poisons(f), M.Failure.quarantines(f))
   Bool.and(says, check_guard_both(mom_hash, peer, now, M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, 1n+ttl)))
+
+# Whatever happens to the hash, the quarantine of the peer is what it was, now and at time t.
+def check_quarantine_same(+quar: +List<M.TtlEntry>, +peer: Nat, +t: Nat, +st: M.GuardState) -> Bool:
+  match st:
+    case M.GuardState{_, quar1}:
+      bool_eq(M.TtlSet.has(quar1, peer, t), M.TtlSet.has(quar, peer, t))
+
+def check_same_hashes(+mom_hash: Nat, +t: Nat, +a: M.GuardState, +b: M.GuardState) -> Bool:
+  match a b:
+    case M.GuardState{rej_a, _} M.GuardState{rej_b, _}:
+      bool_eq(M.TtlSet.has(rej_a, mom_hash, t), M.TtlSet.has(rej_b, mom_hash, t))
+
+# A session with the peer would have something to aim for from the local height.
+def has_goal(+p: M.PeerHead, +local: Nat) -> Bool:
+  Nat.is_lt(local, M.PeerHead.goal(p, local))
+
+# After a momentum above all that the peer passed on before, a session is still only for what the
+# peer holds.
+def check_new(+p: M.PeerHead, +parent: Nat, +local: Nat) -> Bool:
+  match p:
+    case M.PeerHead{held, relayed, unimported}:
+      after = M.PeerHead.pass_on(M.PeerHead{held, relayed, unimported}, parent)
+      Bool.or(Bool.not(Nat.is_lt(relayed, 1n+parent)), bool_eq(has_goal(after, local), Bool.or(Nat.is_lt(local, held), Nat.is_lt(local, parent))))
+
+# Once a momentum at `height` was not imported, there is a goal iff the peer holds more than the
+# node, or the last momentum it passed on is that one or was left out before, follows on what the
+# peer holds and is above the local head.
+def check_left_out(+p: M.PeerHead, +height: Nat, +local: Nat) -> Bool:
+  match p:
+    case M.PeerHead{held, relayed, unimported}:
+      after = M.PeerHead.leave_out(M.PeerHead{held, relayed, unimported}, height)
+      next = Bool.and(Bool.or(unimported, Nat.is_eq(relayed, height)), Nat.is_eq(relayed, 1n+held))
+      bool_eq(has_goal(after, local), Bool.or(Nat.is_lt(local, held), Bool.and(next, Nat.is_lt(local, relayed))))
 
 # The batch stops at i. The peer is blamed for it, and the hash is remembered or not.
 def blamed_at(+o: M.BatchOutcome, +i: Nat, +remembered: Bool) -> Bool:
@@ -622,3 +656,61 @@ law stage4b_blames_the_peer_and_remembers_only_what_the_hash_decides:
   static = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreStaticInvalid{}, ab, mom, post}, rest}), 0n, False{})
   producer = blamed_at(M.Stage4b.pipeline_batch(Con{M.BatchItem{h, mh, clen, M.PreNone{}, True{}, True{}, M.PostProducerInvalid{}}, rest}), 0n, False{})
   {Bool.and(header, Bool.and(static, producer)) == True{} : Bool}
+
+# =============================================================================
+# S6 Laws (21-24): Relayed Momentums & Momentums Ahead Of The Clock
+# =============================================================================
+
+# Law 21: A timestamp ahead of the local clock excuses only what the elected producer signed. Then
+# nobody pays and nothing is remembered, however the momentum came: it can be valid moments later,
+# or on another node. A forged one is held against the peer that served it, but not remembered. If
+# this node can't tell who is elected, that is its own failure.
+law momentum_ahead_of_the_clock_blames_only_a_forger:
+  for +rej: +List<M.TtlEntry>
+  for +quar: +List<M.TtlEntry>
+  for +mom_hash: Nat
+  for +peer: Nat
+  for +now: Nat
+  for +ttl: Nat
+  c_genuine = spares_peer_and_hash(M.Early.failure(M.MadeByElected{}), rej, quar, mom_hash, peer, now, ttl)
+  c_forged = quarantines_peer_spares_hash(M.Early.failure(M.Forged{}), rej, quar, mom_hash, peer, now, ttl)
+  c_undecided = spares_peer_and_hash(M.Early.failure(M.Undecided{}), rej, quar, mom_hash, peer, now, ttl)
+  {Bool.and(c_genuine, Bool.and(c_forged, c_undecided)) == True{} : Bool}
+
+# Law 22: Whatever is wrong with a momentum, the peer that merely passed it on never pays, and its
+# hash is remembered exactly if it would be had the peer served it. A peer that served it on request
+# is treated as laws 10 to 12, 20 and 21 say.
+law nobody_answers_for_a_relayed_momentum:
+  for +f: M.FailureKind
+  for +rej: +List<M.TtlEntry>
+  for +quar: +List<M.TtlEntry>
+  for +mom_hash: Nat
+  for +peer: Nat
+  for +now: Nat
+  for +ttl: Nat
+  for +t: Nat
+  recorded = M.Guard.record(M.GuardState{rej, quar}, f, mom_hash, peer, now, ttl)
+  passed_on = M.Guard.receive(M.PassedOn{}, M.GuardState{rej, quar}, f, mom_hash, peer, now, ttl)
+  c_peer = check_quarantine_same(quar, peer, t, passed_on)
+  c_hash = check_same_hashes(mom_hash, t, passed_on, recorded)
+  c_served = {M.Guard.receive(M.OnRequest{}, M.GuardState{rej, quar}, f, mom_hash, peer, now, ttl) == recorded : M.GuardState}
+  {Bool.and(c_peer, c_hash) == True{} : Bool} & c_served
+
+# Law 23: Passing on a momentum shows that the peer holds the parent and no more. The node lags
+# behind a peer iff that one holds more, so momentums that nobody holds can't keep a pillar from
+# producing.
+law relayed_momentum_advertises_its_parent_only:
+  for +p: M.PeerHead
+  for +parent: Nat
+  for +local: Nat
+  {bool_eq(M.PeerHead.lags(M.PeerHead.pass_on(p, parent), local), Bool.or(M.PeerHead.lags(p, local), Nat.is_lt(local, parent))) == True{} : Bool}
+
+# Law 24: The last momentum a peer passed on is worth a session of its own iff the node was left
+# without it and it follows on what the peer holds. It can be an altered copy of the one the peer
+# has there. A new one is left to the fetcher first.
+law relayed_momentum_is_sought_only_if_left_out:
+  for +p: M.PeerHead
+  for +parent: Nat
+  for +height: Nat
+  for +local: Nat
+  {Bool.and(check_new(p, parent, local), check_left_out(p, height, local)) == True{} : Bool}

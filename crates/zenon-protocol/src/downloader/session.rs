@@ -17,10 +17,10 @@ use super::cache::CachedBlock;
 use super::schedule::BlockJob;
 use super::stage::{Stage, MAX_STAGED};
 use super::{
-    Downloader, HeaderSlot, ImportFailure, ImportOutcome, Session, State, SyncPeer, Window,
-    HASH_TTL, HEADER_LOOKAHEAD_CAP, IMPORT_PIPELINE_DEPTH, MAX_BLOCK_PROCESS, MAX_HASH_FETCH,
-    MAX_QUEUED_HASHES, MIN_HEADER_LOOKAHEAD, MIN_HEADER_WINDOW_PIPELINES, SESSION_TICK,
-    STALL_TIMEOUT,
+    Downloader, HeaderSlot, ImportFailure, ImportOutcome, PeerRecord, Session, State, SyncPeer,
+    Window, EARLY_MOMENTUM_BACKOFF, HASH_TTL, HEADER_LOOKAHEAD_CAP, IMPORT_PIPELINE_DEPTH,
+    MAX_BLOCK_PROCESS, MAX_HASH_FETCH, MAX_QUEUED_HASHES, MIN_HEADER_LOOKAHEAD,
+    MIN_HEADER_WINDOW_PIPELINES, SESSION_TICK, STALL_TIMEOUT,
 };
 use crate::attribution::BatchAttribution;
 use crate::chain_bridge::MAX_SIDE_CHAIN_ROLLBACK_DEPTH;
@@ -142,7 +142,10 @@ struct Ready {
 struct Run {
     downloader: Arc<Downloader>,
     origin: Arc<dyn SyncPeer>,
+    started: Instant,
     target: u64,
+    /// The relayed momentum the session is for, if any.
+    relayed: Option<Hash>,
     importer: Importer,
     /// The batches with the importer, in its order. They are kept until their results are in, so
     /// that an import that is put off can go on where it stopped.
@@ -169,21 +172,25 @@ impl Downloader {
         hashes.iter().all(|hash| (self.config.has_momentum)(*hash))
     }
 
-    /// Runs one session against `origin`, until the local head reaches the height it advertised
-    /// at the start.
+    /// Runs one session against `origin`, until the local head reaches the height it was known to
+    /// hold at the start, or that of the momentum it relayed.
     pub async fn synchronise_with(
         self: &Arc<Self>,
         origin: Arc<dyn SyncPeer>,
     ) -> Result<(), ProtocolError> {
         let height = (self.config.height)();
-        // The height after the target must still be one.
-        let target = origin.height().min(u64::MAX - 1);
-        if target <= height {
-            return Ok(());
-        }
         let now = self.now();
-        {
+        let (target, relayed) = {
             let mut state = self.state.lock();
+            let aim = match state.peers.get(origin.id()) {
+                Some(rec) => rec.sync_target(height, now),
+                None => PeerRecord::new(Arc::clone(&origin)).sync_target(height, now),
+            };
+            // The height after the target must still be one.
+            let target = aim.goal.min(u64::MAX - 1);
+            if target <= height {
+                return Ok(());
+            }
             if state.session.is_some() {
                 return Err(ProtocolError::Busy);
             }
@@ -191,10 +198,12 @@ impl Downloader {
             state.session = Some(Session {
                 origin: Arc::from(origin.id()),
                 target,
+                origin_held: aim.held,
                 next_header: height + 1,
                 last_progress: now,
                 overlap_counted: false,
                 origin_rejected: false,
+                origin_not_ready: false,
                 origin_gone: false,
                 origin_verified: false,
                 origin_retry_at: None,
@@ -202,7 +211,8 @@ impl Downloader {
                 header_pipelines: MIN_HEADER_WINDOW_PIPELINES,
                 window: Window::default(),
             });
-        }
+            (target, aim.relayed)
+        };
         // Before the importer, so that one is stopped first.
         let _session = SessionGuard(Arc::clone(self));
         zdebug!(
@@ -215,7 +225,9 @@ impl Downloader {
         let mut run = Run {
             downloader: Arc::clone(self),
             origin,
+            started: now,
             target,
+            relayed,
             importer: Importer::start(self),
             submitted: VecDeque::new(),
             deferred_until: None,
@@ -248,6 +260,9 @@ impl Run {
                 self.deferred_until = None;
                 self.drop_canonical_front();
             }
+            if self.origin_not_ready(now) {
+                return Ok(());
+            }
             self.check_timers(now)?;
             // All planned at once, so what arrives while the requests are sent waits for the next
             // turn, which first looks who delivered it.
@@ -266,6 +281,19 @@ impl Run {
                 () = downloader.woken(SESSION_TICK) => {}
             }
         }
+    }
+
+    /// Reports whether the origin answered that it does not hold the momentum it relayed, and
+    /// takes note of it.
+    fn origin_not_ready(&self, now: Instant) -> bool {
+        let mut state = self.downloader.state.lock();
+        if state.session.as_ref().is_none_or(|s| !s.origin_not_ready) {
+            return false;
+        }
+        if let (Some(rec), Some(hash)) = (state.peers.get_mut(self.origin.id()), self.relayed) {
+            rec.relay_miss(hash, now, now.saturating_duration_since(self.started));
+        }
+        true
     }
 
     /// Ends the session when its origin is out or nothing moves, and gives up late requests.
@@ -299,7 +327,13 @@ impl Run {
             .headers
             .front()
             .is_some_and(|slot| now.saturating_duration_since(slot.sent_at) >= 2 * HASH_TTL);
-        stalled |= idle && (unanswered || session.header_timeouts >= 2);
+        // Once is enough when all it was asked for is a momentum it relayed.
+        let late = if self.target > session.origin_held {
+            1
+        } else {
+            2
+        };
+        stalled |= idle && (unanswered || session.header_timeouts >= late);
         if stalled {
             // The only peer is better than none.
             if others {
@@ -566,6 +600,12 @@ impl Run {
             };
         }
         let origin = self.origin.id();
+        if err.is_momentum_early() {
+            // Nobody is at fault, but asking again right away would only bring the same momentum.
+            let until = downloader.now() + EARLY_MOMENTUM_BACKOFF;
+            downloader.state.lock().back_off(origin, until);
+            return Err(err);
+        }
         let culprit = match culprit {
             Some(id) => id,
             None if err.is_batch_misplaced() => {

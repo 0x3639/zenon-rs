@@ -632,8 +632,8 @@
   {
     "name": "gossip_the_hour_of_a_refused_momentum_begins_anew",
     "file": "crates/zenon-protocol/src/chain_bridge.rs",
-    "find": "            // Not remembered anew: the hour begins with the verdict.\n",
-    "replace": "            self.rejected.add(momentums[index].momentum.hash);\n",
+    "find": "        // Not remembered anew: the hour begins with the verdict.\n",
+    "replace": "        self.rejected.add(momentums[index].momentum.hash);\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "chain_bridge::tests::a_refused_momentum_is_remembered_by_its_hash_for_an_hour"

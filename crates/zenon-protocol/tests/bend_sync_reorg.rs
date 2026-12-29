@@ -1,5 +1,5 @@
 //! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
-//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 20 Lean-verified laws, 35 witnessed mutants)
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 24 Lean-verified laws, 49 witnessed mutants)
 //! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
 //! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
 //!
@@ -34,6 +34,11 @@
 //!    Real `RequestBudget` on a stepped clock: `8x` miss cost, waits of up to 4 s to the
 //!    nanosecond, service on debt beyond them, and refusals, which are charged as well and
 //!    stop at the largest debt.
+//! 6. `bend_sync_reorg_s6_relayed_momentums`:
+//!    Real `ProtocolManager`, `Fetcher` and `ChainBridgeImpl` with a peer at the other end of a
+//!    pipe, which passes a momentum on or serves it when asked: whom a forged, an early and an
+//!    invalid momentum is held against, and whether its hash is remembered. And the real `Peer` and
+//!    `Downloader`: what passed-on momentums say about the chain of a peer.
 
 #![forbid(unsafe_code)]
 
@@ -42,7 +47,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -52,6 +57,7 @@ use zenon_chain::{Chain, Genesis};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
+use zenon_common::rand::WyRand;
 use zenon_common::ticker::{new_ticker, Ticker};
 use zenon_common::time::{unix_secs_to_system_time, MockClock};
 use zenon_common::types::{
@@ -66,17 +72,30 @@ use zenon_consensus::{
 use zenon_genesis::mock::{embedded_genesis, MockKeyPair, PILLAR1, PILLAR2, PILLAR3, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
-    AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction, Nonce,
-    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+    encode_detailed_momentum, encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum,
+    MomentumContent, MomentumTransaction, Nonce, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+};
+use zenon_p2p::discover::NodeId;
+use zenon_p2p::{
+    msg_pipe, Cap, DiscReason, Msg, MsgPipeRw, MsgReader, MsgWriter, Peer as P2pPeer, RemoteAddr,
 };
 use zenon_pow::pow;
-use zenon_protocol::chain_bridge::{new_chain_bridge_with_clock, reject_if_validation_with};
-use zenon_protocol::clock::{FatalHandler, SteppedClock};
+use zenon_protocol::chain_bridge::{
+    new_chain_bridge_with_clock, reject_if_validation_with, ChainBridgeImpl,
+};
+use zenon_protocol::clock::{tokio_now, FatalHandler, SteppedClock};
+use zenon_protocol::downloader::{Downloader, DownloaderConfig, SyncPeer};
 use zenon_protocol::error::ProtocolError;
-use zenon_protocol::interfaces::ChainManager;
+use zenon_protocol::handler::ProtocolManager;
+use zenon_protocol::interfaces::{ChainManager, SyncState};
+use zenon_protocol::peer::Peer;
 use zenon_protocol::pipeline::{
     preverify_account_block_cached, ChangesHashKind, ChangesHashTask, DeferSyncSchedule,
     PipelineControl, PreverifyPool, Stage4ItemOutcome, Stage4bBatchTracker, VerifyingKeyCache,
+};
+use zenon_protocol::protocol::{
+    decode_hash_list, encode_hash_list, StatusData, BLOCKS_MSG, GET_BLOCKS_MSG,
+    NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, PROTOCOL_VERSIONS, STATUS_MSG,
 };
 use zenon_protocol::quarantine::PeerQuarantine;
 use zenon_protocol::request_budget::{
@@ -277,6 +296,8 @@ fn assert_traces_match(suite: &str, bend_queries: &[String], rust_lines: &[Strin
 
 struct Pillar1Consensus {
     ticker: Arc<dyn Ticker>,
+    /// It can't tell who is elected.
+    down: AtomicBool,
 }
 
 impl Pillar1Consensus {
@@ -286,7 +307,15 @@ impl Pillar1Consensus {
                 unix_secs_to_system_time(0),
                 params.epoch_duration,
             )),
+            down: AtomicBool::new(false),
         })
+    }
+
+    fn elected(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err(ConsensusError::NoMomentumStore);
+        }
+        Ok(momentum.public_key == PILLAR1.public.as_slice())
     }
 }
 
@@ -313,7 +342,7 @@ impl PillarReader for Pillar1Consensus {
 
 impl ConsensusVerifier for Pillar1Consensus {
     fn verify_momentum_producer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
-        Ok(momentum.public_key == PILLAR1.public.as_slice())
+        self.elected(momentum)
     }
 
     fn verify_momentum_producer_at(
@@ -321,7 +350,7 @@ impl ConsensusVerifier for Pillar1Consensus {
         _frontier: HashHeight,
         momentum: &Momentum,
     ) -> Result<bool, ConsensusError> {
-        Ok(momentum.public_key == PILLAR1.public.as_slice())
+        self.elected(momentum)
     }
 }
 
@@ -344,6 +373,7 @@ impl Consensus for Pillar1Consensus {
     fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
         Arc::new(Self {
             ticker: Arc::clone(&self.ticker),
+            down: AtomicBool::new(self.down.load(Ordering::Relaxed)),
         })
     }
     fn fixed_pillar_reader(&self, _identifier: HashHeight) -> Arc<dyn PillarReader> {
@@ -524,6 +554,39 @@ fn node_verifier(
         }),
         Arc::clone(params),
     )
+}
+
+/// A bridge on a chain of `frontier_h` momentums. Its clock for what it remembers stands still.
+fn open_test_bridge(
+    tag: &str,
+    frontier_h: u64,
+) -> (
+    ScratchDir,
+    Arc<Chain>,
+    Arc<Pillar1Consensus>,
+    Arc<ChainBridgeImpl>,
+) {
+    let (dir, chain, params) = open_test_chain(tag, frontier_h, false);
+    let consensus = Pillar1Consensus::new(&params);
+    let consensus_dyn: Arc<dyn Consensus> = consensus.clone();
+    let supervisor = new_supervisor_with_params(
+        Some(Arc::clone(&chain)),
+        Some(Arc::clone(&consensus_dyn)),
+        Arc::clone(&params),
+    );
+    let verifier = node_verifier(&chain, consensus_dyn, &params);
+    let fatal: FatalHandler =
+        Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}"));
+    chain.on_halt(|msg, err| panic!("the chain is halted: {msg}: {err}"));
+    let bridge = new_chain_bridge_with_clock(
+        Arc::clone(&chain),
+        consensus.clone(),
+        Arc::new(verifier),
+        Arc::new(supervisor),
+        fatal,
+        SteppedClock::new().now_fn(),
+    );
+    (dir, chain, consensus, Arc::new(bridge))
 }
 
 /// What the node says to the momentums that extend `chain`: its verifier and its election.
@@ -1752,7 +1815,14 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
             ProtocolError::batch_inconclusive(shape()),
             100,
         ),
-        // 10. Deferred import -> NEVER poisons, NEVER quarantines!
+        // 10. Signed by the elected producer, but ahead of the clock -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailMomentumEarly{}",
+            &detailed_empty,
+            ProtocolError::MomentumEarly,
+            100,
+        ),
+        // 11. Deferred import -> NEVER poisons, NEVER quarantines!
         (
             "M.FailImportDeferred{30n}",
             &detailed_nonempty,
@@ -1814,32 +1884,6 @@ fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
 fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
     let mut bend_queries = Vec::new();
     let mut rust_lines = Vec::new();
-
-    let make_bridge = |tag: &str, frontier_h: u64| {
-        let (dir, chain, params) = open_test_chain(tag, frontier_h, false);
-        let consensus = Pillar1Consensus::new(&params);
-        let consensus_dyn: Arc<dyn Consensus> = consensus.clone();
-        let consensus_ver: Arc<dyn ConsensusVerifier> = consensus;
-        let supervisor = new_supervisor_with_params(
-            Some(Arc::clone(&chain)),
-            Some(Arc::clone(&consensus_dyn)),
-            Arc::clone(&params),
-        );
-        let verifier = node_verifier(&chain, consensus_dyn, &params);
-        let clock = SteppedClock::new();
-        let fatal: FatalHandler =
-            Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}"));
-        chain.on_halt(|msg, err| panic!("the chain is halted: {msg}: {err}"));
-        let bridge = new_chain_bridge_with_clock(
-            Arc::clone(&chain),
-            consensus_ver,
-            Arc::new(verifier),
-            Arc::new(supervisor),
-            fatal,
-            clock.now_fn(),
-        );
-        (dir, chain, bridge)
-    };
 
     let build_side_chain = |chain: &Chain,
                             target_h: u64,
@@ -1981,7 +2025,7 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
             committed_probe,
         ));
 
-        let (_dir, chain, bridge) = make_bridge(c.tag, c.frontier_h);
+        let (_dir, chain, _consensus, bridge) = open_test_bridge(c.tag, c.frontier_h);
         let prev_override = if !c.target_exists || !c.target_hash_eq {
             Some(Hash::new(b"non-matching-prev-hash"))
         } else {
@@ -2381,4 +2425,307 @@ async fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
     for outcome in ["served:0:-", "served:4000000000:", "refused:", "exceeded:"] {
         assert!(seen.contains(outcome), "no step ends as {outcome}");
     }
+}
+
+// =============================================================================
+// S6: Relayed Momentums & Momentums Ahead Of The Clock
+// =============================================================================
+
+#[derive(Debug)]
+struct RemoteStub(NodeId);
+
+impl std::fmt::Display for RemoteStub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl P2pPeer for RemoteStub {
+    fn id(&self) -> NodeId {
+        self.0
+    }
+    fn name(&self) -> String {
+        "stub".into()
+    }
+    fn caps(&self) -> Vec<Cap> {
+        Vec::new()
+    }
+    fn remote_addr(&self) -> RemoteAddr {
+        RemoteAddr::Custom {
+            network: "tcp".into(),
+            addr: "0.0.0.0:0".into(),
+        }
+    }
+    fn disconnect(&self, _: DiscReason) {}
+}
+
+/// How the peer hands over the momentum.
+#[derive(Clone, Copy, PartialEq)]
+enum Arrival {
+    OnRequest,
+    PassedOn,
+}
+
+/// What is wrong with the momentum.
+#[derive(Clone, Copy, PartialEq)]
+enum Flaw {
+    /// It is ahead of the clock, and signed by the elected producer or not. `Undecided`: the node
+    /// can't tell who is elected.
+    Early,
+    EarlyBySomeoneElse,
+    EarlyAndAltered,
+    EarlyUndecided,
+    /// It is due, but its changes hash is not that of an empty momentum.
+    ChangesHash,
+    /// Nothing, but the node can't tell who is elected.
+    Undecided,
+}
+
+const FLAWS: [(Flaw, &str); 6] = [
+    (Flaw::Early, "M.Early.failure(M.MadeByElected{})"),
+    (Flaw::EarlyBySomeoneElse, "M.Early.failure(M.Forged{})"),
+    (Flaw::EarlyAndAltered, "M.Early.failure(M.Forged{})"),
+    (Flaw::EarlyUndecided, "M.Early.failure(M.Undecided{})"),
+    (Flaw::ChangesHash, "M.FailCommittedConsensus{}"),
+    (Flaw::Undecided, "M.FailInternalOrStore{}"),
+];
+
+/// The next momentum of `chain`, with the flaw.
+fn flawed_momentum(chain: &Chain, flaw: Flaw) -> DetailedMomentum {
+    let store = chain.get_frontier_momentum_store().unwrap();
+    let head = store.get_frontier_momentum().unwrap().unwrap();
+    let due = matches!(flaw, Flaw::ChangesHash | Flaw::Undecided);
+    let timestamp = if due {
+        head.timestamp_unix + 10
+    } else {
+        chain.params().clock.now_unix() as u64 + 30
+    };
+    let changes_hash = if flaw == Flaw::ChangesHash {
+        Hash::new(b"other")
+    } else {
+        Patch::new().hash()
+    };
+    let mut momentum = make_signed_momentum(
+        chain.chain_identifier(),
+        head.height + 1,
+        head.hash,
+        timestamp,
+        Vec::new(),
+        changes_hash,
+    );
+    match flaw {
+        Flaw::EarlyBySomeoneElse => {
+            momentum.signature = PILLAR2.sign(momentum.hash.bytes()).to_vec();
+            momentum.public_key = PILLAR2.public.to_vec();
+        }
+        Flaw::EarlyAndAltered => momentum.signature[0] ^= 1,
+        _ => {}
+    }
+    DetailedMomentum {
+        momentum,
+        account_blocks: Vec::new(),
+    }
+}
+
+/// The next message with this code.
+async fn receive(remote: &MsgPipeRw, code: u64) -> Vec<u8> {
+    loop {
+        let mut msg = remote.read_msg().await.expect("the connection is open");
+        let raw = msg.read_all();
+        if msg.code == code {
+            return raw;
+        }
+    }
+}
+
+/// Whether a real node remembers the hash of the momentum, and whether it quarantines the peer.
+async fn receive_trace(tag: &str, how: Arrival, flaw: Flaw) -> String {
+    let (_dir, chain, consensus, bridge) = open_test_bridge(tag, 5);
+    let detailed = flawed_momentum(&chain, flaw);
+    let undecided = matches!(flaw, Flaw::EarlyUndecided | Flaw::Undecided);
+    consensus.down.store(undecided, Ordering::Relaxed);
+
+    let pm = ProtocolManager::new(1, 1, bridge.clone());
+    pm.fetcher().start();
+    let (remote, net) = msg_pipe();
+    let stub = Arc::new(RemoteStub(NodeId([7; 64])));
+    let peer = pm.new_peer(u64::from(PROTOCOL_VERSIONS[0]), 1, stub, net);
+    let handled = tokio::spawn({
+        let (pm, peer) = (Arc::clone(&pm), Arc::clone(&peer));
+        async move { pm.handle(peer).await }
+    });
+    let (td, current_block, genesis_block) = bridge.status().unwrap();
+    let status = StatusData {
+        protocol_version: PROTOCOL_VERSIONS[0],
+        network_id: 1,
+        td,
+        current_block,
+        genesis_block,
+    };
+    receive(&remote, STATUS_MSG).await;
+    let send = |code, raw| remote.write_msg(Msg::from_bytes(code, raw));
+    send(STATUS_MSG, status.rlp_encode()).await.unwrap();
+
+    let hash = detailed.momentum.hash;
+    if how == Arrival::OnRequest {
+        let announced = encode_hash_list(&[hash]);
+        send(NEW_BLOCK_HASHES_MSG, announced).await.unwrap();
+        let asked = receive(&remote, GET_BLOCKS_MSG).await;
+        assert_eq!(decode_hash_list(&asked, 1).unwrap(), [hash]);
+        let reply = encode_detailed_momentums(std::slice::from_ref(&detailed)).unwrap();
+        send(BLOCKS_MSG, reply).await.unwrap();
+    } else {
+        let raw = encode_detailed_momentum(&detailed).unwrap();
+        send(NEW_BLOCK_MSG, raw).await.unwrap();
+    }
+    // The time of the runtime stands still as long as anything is left to do.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let quarantined = pm.quarantined(&peer.id);
+    let dropped = pm.peers().peer(&peer.id).is_none();
+    assert_eq!(dropped, quarantined, "only then it is dropped");
+    pm.stop().await;
+    handled.abort();
+
+    let (_, refused) = bridge.insert_chain(&[Arc::new(detailed)]);
+    let refused = refused.expect("it is as bad as before");
+    format!(
+        "recv rej {} quar {}",
+        bend_show(refused.is_side_chain_known_invalid()),
+        bend_show(quarantined),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum HeadStep {
+    /// The peer passes on a momentum on top of one at this height.
+    Relay(u64),
+    /// A momentum of this height that it passed on was not imported.
+    LeftOut(u64),
+}
+
+/// Local heights the head of a peer is looked at from.
+const LOCAL_HEIGHTS: std::ops::Range<u64> = 0..8;
+
+fn head_query(held: u64, steps: &[HeadStep]) -> String {
+    let steps: Vec<String> = steps
+        .iter()
+        .map(|step| match step {
+            HeadStep::Relay(parent) => format!("T.HeadRelay{{{parent}n}}"),
+            HeadStep::LeftOut(height) => format!("T.HeadLeftOut{{{height}n}}"),
+        })
+        .collect();
+    let locals: Vec<String> = LOCAL_HEIGHTS.map(|local| format!("{local}n")).collect();
+    format!(
+        "T.QHead{{{held}n, [{}], [{}]}}",
+        locals.join(", "),
+        steps.join(", ")
+    )
+}
+
+/// What a real node that knows only this peer makes of it at each of the local heights.
+fn head_trace(held: u64, steps: &[HeadStep]) -> String {
+    let (_remote, net) = msg_pipe();
+    let version = u64::from(PROTOCOL_VERSIONS[0]);
+    let stub = Arc::new(RemoteStub(NodeId([7; 64])));
+    let peer = Arc::new(Peer::new(version, 1, stub, net));
+    peer.advance_head(Hash::new(b"held"), held);
+
+    let local = Arc::new(AtomicU64::new(0));
+    let height = Arc::clone(&local);
+    let downloader = Downloader::new(DownloaderConfig {
+        height: Arc::new(move || height.load(Ordering::Relaxed)),
+        has_momentum: Arc::new(|_| false),
+        import: Arc::new(|_, _| unreachable!("no session is started")),
+        quarantine: Arc::new(PeerQuarantine::new(Duration::from_secs(1), 1, tokio_now())),
+        spill_dir: None,
+        min_peers: 1,
+        drop_peer: Arc::new(|id| panic!("{id} is dropped")),
+        reject_peer: Arc::new(|id, err| panic!("{id} is refused: {err}")),
+        fatal: Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}")),
+        now: tokio_now(),
+    });
+    downloader.register_peer(Arc::clone(&peer) as Arc<dyn SyncPeer>);
+
+    let mut trace = String::from("head");
+    for step in steps {
+        match *step {
+            HeadStep::Relay(parent) => {
+                let previous = Hash::new(&parent.to_be_bytes());
+                let height = parent + 1;
+                let relayed =
+                    make_signed_momentum(1, height, previous, height, Vec::new(), Hash::ZERO);
+                peer.set_relayed(&relayed);
+            }
+            HeadStep::LeftOut(height) => peer.set_relayed_unimported(height),
+        }
+        trace.push(' ');
+        for height in LOCAL_HEIGHTS {
+            local.store(height, Ordering::Relaxed);
+            let behind = match downloader.sync_info().state {
+                SyncState::Syncing => true,
+                SyncState::SyncDone => false,
+                other => panic!("unexpected state {other:?}"),
+            };
+            let has_goal = downloader.select_sync_peer().is_some();
+            trace.push(match (behind, has_goal) {
+                (true, true) => 'b',
+                (false, true) => 's',
+                (false, false) => '-',
+                (true, false) => panic!("behind a peer that is not asked"),
+            });
+        }
+    }
+    trace
+}
+
+#[tokio::test(start_paused = true)]
+async fn bend_sync_reorg_s6_relayed_momentums() {
+    let mut bend_queries = Vec::new();
+    let mut rust_lines = Vec::new();
+    for (how, bend_how) in [
+        (Arrival::OnRequest, "M.OnRequest{}"),
+        (Arrival::PassedOn, "M.PassedOn{}"),
+    ] {
+        for (n, (flaw, bend_fail)) in FLAWS.into_iter().enumerate() {
+            bend_queries.push(format!(
+                "T.QReceive{{{bend_how}, {bend_fail}, 42n, 7n, 100n, 3600n}}"
+            ));
+            let tag = format!("s6_{}_{n}", u8::from(how == Arrival::PassedOn));
+            rust_lines.push(receive_trace(&tag, how, flaw).await);
+        }
+    }
+    assert_traces_match("s6_receive", &bend_queries, &rust_lines);
+
+    let every_step = || (0..6).flat_map(|h| [HeadStep::Relay(h), HeadStep::LeftOut(h + 1)]);
+    let mut cases = Vec::new();
+    for first in every_step() {
+        for second in every_step() {
+            cases.push((0, vec![first, second, HeadStep::LeftOut(4)]));
+            cases.push((3, vec![first, second, HeadStep::Relay(2)]));
+        }
+    }
+    let mut rng = WyRand::from_seed(6);
+    for _ in 0..40 {
+        let steps: Vec<HeadStep> = (0..12)
+            .map(|_| {
+                let height = rng.range_u64(0, 5);
+                if rng.range_u64(0, 1) == 0 {
+                    HeadStep::Relay(height)
+                } else {
+                    HeadStep::LeftOut(height + 1)
+                }
+            })
+            .collect();
+        cases.push((rng.range_u64(0, 3), steps));
+    }
+    let bend_queries: Vec<String> = cases
+        .iter()
+        .map(|(held, steps)| head_query(*held, steps))
+        .collect();
+    let rust_lines: Vec<String> = cases
+        .iter()
+        .map(|(held, steps)| head_trace(*held, steps))
+        .collect();
+    assert_traces_match("s6_head", &bend_queries, &rust_lines);
+    assert!(rust_lines.iter().any(|line| line.contains("bs-")));
 }

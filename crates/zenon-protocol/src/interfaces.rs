@@ -12,6 +12,7 @@ use zenon_common::types::Hash;
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
 };
+use zenon_vm::verifier::PreverifiedMomentum;
 
 use crate::error::Error;
 use crate::rebroadcast::DueBlocks;
@@ -142,11 +143,22 @@ pub trait ChainManager: Send + Sync {
     /// avoiding redundant hash/Ed25519/PoW recomputation on the Stage-4 writer thread.
     fn insert_preverified_chain(
         &self,
-        items: &[zenon_vm::verifier::PreverifiedMomentum],
+        items: &[PreverifiedMomentum],
     ) -> (usize, bool, Option<Error>) {
         let wrapped: Vec<Arc<DetailedMomentum>> =
             items.iter().map(|p| Arc::new(p.detailed.clone())).collect();
         self.insert_chain_moved(&wrapped)
+    }
+    /// Inserts a momentum that a peer merely passed on. Nobody answers for it, so before any work
+    /// on its account-blocks, which is what `preverify` does, it has to turn out to be signed by
+    /// the producer elected for its slot (`checkRelayed`).
+    fn insert_relayed(
+        &self,
+        _detailed: &Arc<DetailedMomentum>,
+        preverify: &dyn Fn() -> Vec<PreverifiedMomentum>,
+    ) -> Result<(), Error> {
+        let (_, _, err) = self.insert_preverified_chain(&preverify());
+        err.map_or(Ok(()), Err)
     }
     /// Non-blocking Stage-3 MVCC snapshot prefetch hint warming `HotStateCache` before Stage 4.
     fn prefetch_hint(&self, _detailed: &DetailedMomentum) {}

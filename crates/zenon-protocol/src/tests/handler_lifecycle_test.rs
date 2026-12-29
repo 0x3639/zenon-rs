@@ -432,8 +432,7 @@ async fn reject_peer_removes_admitted_connection() {
 
 struct RelayStub {
     parent: Momentum,
-    inserted: Notify,
-    inserted_flag: AtomicBool,
+    inserted: AtomicUsize,
 }
 
 impl TxPool for RelayStub {
@@ -468,8 +467,7 @@ impl ChainManager for RelayStub {
         Ok((head.height, head.hash, Hash::ZERO))
     }
     fn insert_chain(&self, momentums: &[Arc<DetailedMomentum>]) -> InsertChainResult {
-        self.inserted_flag.store(true, Ordering::SeqCst);
-        self.inserted.notify_waiters();
+        self.inserted.fetch_add(1, Ordering::SeqCst);
         let rejected = Error::wrap(
             ProtocolError::side_chain_rejected(
                 momentums[0].momentum.identifier(),
@@ -485,8 +483,9 @@ impl ChainManager for RelayStub {
     }
 }
 
-/// A peer that delivers an invalid momentum is quarantined and disconnected
-/// whether it answered the sync session or gossiped it (go-zenon-v1 `ImportBlock`).
+/// A peer that delivers an invalid momentum the fetcher asked it for is quarantined and
+/// disconnected (go-zenon-v1 `ImportBlock`), but not one that merely passed it on: go-zenon
+/// forwards a momentum before it checks it.
 #[tokio::test]
 async fn fetcher_verdict_quarantines_the_deliverer() {
     let clock = SteppedClock::new();
@@ -506,8 +505,7 @@ async fn fetcher_verdict_quarantines_the_deliverer() {
 
     let stub = Arc::new(RelayStub {
         parent,
-        inserted: Notify::new(),
-        inserted_flag: AtomicBool::new(false),
+        inserted: AtomicUsize::new(0),
     });
     let pm = ProtocolManager::new_with_clock(
         1,
@@ -515,32 +513,29 @@ async fn fetcher_verdict_quarantines_the_deliverer() {
         Arc::clone(&stub) as Arc<dyn ChainBridge>,
         clock.now_fn(),
     );
-    let relayer = new_stub_peer(1);
-    pm.peers.register(Arc::clone(&relayer)).unwrap();
-    let bystander = new_stub_peer(2);
-    pm.peers.register(Arc::clone(&bystander)).unwrap();
+    let relay = new_stub_peer(1);
+    pm.peers.register(Arc::clone(&relay)).unwrap();
+    let server = new_stub_peer(2);
+    pm.peers.register(Arc::clone(&server)).unwrap();
 
+    let block = Arc::new(DetailedMomentum::new(block, Vec::new()));
+    pm.fetcher.enqueue(&relay.id, Arc::clone(&block)).unwrap();
+    pm.fetcher.enqueue_requested(&server.id, block).unwrap();
     pm.fetcher.start();
-    pm.fetcher
-        .enqueue(
-            &relayer.id,
-            Arc::new(DetailedMomentum::new(block, Vec::new())),
-        )
-        .unwrap();
 
     timeout(Duration::from_secs(10), async {
-        while !stub.inserted_flag.load(Ordering::SeqCst) {
-            stub.inserted.notified().await;
+        while stub.inserted.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("fetcher did not import momentum within 10s");
+    .expect("fetcher did not import both copies within 10s");
 
     pm.fetcher.stop().await;
-    assert!(pm.quarantined(&relayer.id));
-    assert!(pm.peers.peer(&relayer.id).is_none());
-    assert!(!pm.quarantined(&bystander.id));
-    assert!(pm.peers.peer(&bystander.id).is_some());
+    assert!(pm.quarantined(&server.id));
+    assert!(pm.peers.peer(&server.id).is_none());
+    assert!(!pm.quarantined(&relay.id));
+    assert!(pm.peers.peer(&relay.id).is_some());
     pm.stop().await;
 }
 
@@ -734,8 +729,9 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
         current_head: Arc::new(move || head),
         has_momentum: Arc::new(|_| false),
         request_blocks: Arc::new(|_, _| Box::pin(async { Ok(()) })),
-        import_block: Arc::new(|_| panic!("boom-fetcher-insert")),
+        import_block: Arc::new(|_, _| panic!("boom-fetcher-insert")),
         import_failed: Arc::new(|_, _| {}),
+        relay_failed: Arc::new(|_, _, _| {}),
         on_imported: Arc::new(|_| {}),
         fatal: rec.handler,
         now: tokio_now(),

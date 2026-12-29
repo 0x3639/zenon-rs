@@ -123,7 +123,8 @@ impl Downloader {
     /// what is new. Hash lists are newest first. Returns how many hashes were queued.
     ///
     /// An origin whose reply for heights above the local head holds nothing new cannot serve
-    /// the chain it advertised, and is dropped.
+    /// the chain it advertised, and is dropped. An empty reply for a momentum it only relayed is
+    /// what an honest one answers that does not hold it, and merely ends the session.
     pub fn deliver_hashes(&self, id: &str, hashes: &[Hash]) -> usize {
         let (generation, from, count, sent_at) = {
             let state = self.state.lock();
@@ -205,6 +206,9 @@ impl Downloader {
                 }
                 false
             } else if duplicate {
+                false
+            } else if hashes.is_empty() && from > session.origin_held {
+                session.origin_not_ready = true;
                 false
             } else if from > local_height {
                 session.origin_rejected = true;
@@ -307,6 +311,7 @@ impl Downloader {
         }
 
         let deliverer: Arc<str> = Arc::from(id);
+        let from_origin = deliverer == session.origin;
         let answered = taken.len();
         let mut added = 0;
         for dm in taken {
@@ -314,6 +319,9 @@ impl Downloader {
             let Some(&height) = window.queued.get(&hash) else {
                 continue;
             };
+            if from_origin {
+                session.origin_held = session.origin_held.max(height);
+            }
             if !window.cache.contains(&hash) {
                 let block = CachedBlock {
                     bytes: momentum_bytes(&dm),

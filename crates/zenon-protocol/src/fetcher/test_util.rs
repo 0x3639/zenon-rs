@@ -194,12 +194,15 @@ pub(super) struct Env {
     pub(super) lookups: Arc<AtomicUsize>,
     on_lookup: Arc<Mutex<Option<OnLookup>>>,
     pub(super) imported: Arc<Mutex<Vec<Hash>>>,
+    /// Failed imports of requested momentums, by the peer that served them.
     pub(super) failures: Arc<Mutex<Vec<(String, String)>>>,
+    /// Failed imports of gossiped momentums, by the peer that passed them on.
+    pub(super) relay_failures: Arc<Mutex<Vec<(String, Hash)>>>,
 }
 
 impl Env {
     pub(super) fn new() -> Self {
-        Self::with_import(Arc::new(|_| Ok(())))
+        Self::with_import(Arc::new(|_, _| Ok(())))
     }
 
     pub(super) fn with_import(import_block: ImportFn) -> Self {
@@ -212,6 +215,7 @@ impl Env {
         let on_lookup: Arc<Mutex<Option<OnLookup>>> = Arc::default();
         let imported: Arc<Mutex<Vec<Hash>>> = Arc::default();
         let failures: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let relay_failures: Arc<Mutex<Vec<(String, Hash)>>> = Arc::default();
 
         let is_synced = Arc::clone(&synced);
         let (c_known, c_lookups, c_hook) = (
@@ -221,6 +225,7 @@ impl Env {
         );
         let c_rec = Arc::clone(&rec);
         let c_failures = Arc::clone(&failures);
+        let c_relay_failures = Arc::clone(&relay_failures);
         let c_imported = Arc::clone(&imported);
         let f = Fetcher::new(FetcherConfig {
             is_synced: Arc::new(move || is_synced.load(Ordering::SeqCst)),
@@ -244,6 +249,13 @@ impl Env {
                     .unwrap()
                     .push((peer.to_owned(), err.to_string()));
             }),
+            relay_failed: Arc::new(move |peer, momentum, _| {
+                assert_eq!(current_lock_rank(), None, "failure reported under a lock");
+                c_relay_failures
+                    .lock()
+                    .unwrap()
+                    .push((peer.to_owned(), momentum.hash));
+            }),
             on_imported: Arc::new(move |dm| {
                 assert_eq!(current_lock_rank(), None, "import reported under a lock");
                 c_imported.lock().unwrap().push(dm.momentum.hash);
@@ -262,6 +274,7 @@ impl Env {
             on_lookup,
             imported,
             failures,
+            relay_failures,
         }
     }
 

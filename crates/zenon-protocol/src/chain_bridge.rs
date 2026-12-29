@@ -30,10 +30,10 @@ use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, AccountHeader, Address, Hash, HashHeight};
 use zenon_common::{zdebug, zerror, zinfo, zlog};
-use zenon_consensus::{Consensus, ConsensusVerifier};
+use zenon_consensus::{Consensus, ConsensusError, ConsensusVerifier};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
-    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
 use zenon_store::{height_by_hash_key, Patch, PinnedStagedView};
 use zenon_vm::verifier::{self, PreverifiedMomentum, Verifier, VerifierError};
@@ -63,6 +63,12 @@ pub const MAX_PEER_EMBEDDED_ACK_GAP: u64 = 360;
 
 /// Maximum side-chain rollback depth admitted automatically by `insert_chain`.
 pub const MAX_SIDE_CHAIN_ROLLBACK_DEPTH: u64 = 30;
+
+/// How far ahead of the local clock a relayed momentum may be for its producer to be looked up
+/// (`RelayedMaxAhead`), in seconds. The schedule of a later slot may not be settled yet, and each
+/// lookup of one is stored.
+const RELAYED_MAX_AHEAD_SECS: u64 = 60;
+
 const _: () = assert!(MAX_SIDE_CHAIN_ROLLBACK_DEPTH <= zenon_chain::cache::CACHE_REORG_DEPTH);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -337,17 +343,23 @@ impl ChainBridgeImpl {
         Ok(())
     }
 
-    /// Finds the first momentum whose hash was refused before.
-    fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<usize> {
+    /// The first momentum whose hash was refused before, and what to say about it.
+    fn first_remembered(
+        &self,
+        momentums: &[Arc<DetailedMomentum>],
+    ) -> Option<(usize, ProtocolError)> {
         let index = momentums
             .iter()
             .position(|detailed| self.rejected.has(detailed.momentum.hash))?;
+        let identifier = momentums[index].momentum.identifier();
         zinfo!(
             target: targets::PROTOCOL,
-            momentum_identifier = ?momentums[index].momentum.identifier(),
+            momentum_identifier = ?identifier,
             "batch carries a momentum rejected earlier, refusing before applying it"
         );
-        Some(index)
+        // Not remembered anew: the hour begins with the verdict.
+        let cause = ProtocolError::SideChainKnownInvalid;
+        Some((index, ProtocolError::side_chain_rejected(identifier, cause)))
     }
 
     fn reject(&self, detailed: &DetailedMomentum, cause: ProtocolError) -> ProtocolError {
@@ -373,14 +385,123 @@ impl ChainBridgeImpl {
         }
         let wrapped: Vec<Arc<DetailedMomentum>> =
             items.iter().map(|p| Arc::new(p.detailed.clone())).collect();
-        self.insert_chain_inner(&wrapped, Some(items), true)
+        self.insert_chain_inner(&wrapped, Some(items), true, false)
     }
 
+    /// [`ChainManager::insert_relayed`]. Unless the momentum extends the frontier, all of it is
+    /// left to the import, which finds out what it is under the insert lock.
+    fn insert_relayed_momentum(
+        &self,
+        detailed: &Arc<DetailedMomentum>,
+        preverify: &dyn Fn() -> Vec<PreverifiedMomentum>,
+    ) -> Result<(), ProtocolError> {
+        let batch = std::slice::from_ref(detailed);
+        self.chain.check_not_halted()?;
+        if let Some((_, refused)) = self.first_remembered(batch) {
+            return Err(refused);
+        }
+        let checked = self.check_relayed(&self.frontier_store()?, detailed)?;
+        let preverified = checked.then(preverify);
+        let (_, _, err) = self.insert_chain_inner(batch, preverified.as_deref(), false, !checked);
+        err.map_or(Ok(()), Err)
+    }
+
+    /// Checks a momentum that a peer merely relayed, if it extends the frontier of `store`, and
+    /// reports whether it does (`checkRelayed`).
+    ///
+    /// Nobody answers for a relayed momentum, so this comes before any work on its account-blocks:
+    /// otherwise anyone could have this node verify the blocks of worthless momentums for free.
+    fn check_relayed(
+        &self,
+        store: &MomentumStore<impl KvRead>,
+        detailed: &DetailedMomentum,
+    ) -> Result<bool, ProtocolError> {
+        let momentum = &detailed.momentum;
+        if momentum.previous() != store.get_frontier_identifier()? {
+            return Ok(false);
+        }
+        let now = self.chain.params().clock.now_unix() as u64;
+        let checked = if momentum.timestamp_unix > now.saturating_add(RELAYED_MAX_AHEAD_SECS) {
+            Err(verdict(VerifierError::MTimestampInTheFuture))
+        } else {
+            self.verify_signed(store, detailed)
+        };
+        match checked {
+            Ok(()) => Ok(true),
+            Err(err) => Err(self.reject_if_validation(detailed, err)),
+        }
+    }
+
+    /// Checks that `detailed`, which extends a momentum of `store`, is what the producer elected
+    /// for its slot signed (`verifySigned`): the header, with the fields its hash leaves out, and
+    /// that the account-blocks are the ones it lists. What is in them is not looked at: that is
+    /// most of the work of an import. An error that is no verdict is a failure of this node.
+    fn verify_signed(
+        &self,
+        store: &MomentumStore<impl KvRead>,
+        detailed: &DetailedMomentum,
+    ) -> Result<(), ProtocolError> {
+        let momentum = &detailed.momentum;
+        verifier::momentum_static_with_preverified(Some(momentum), None).map_err(verdict)?;
+        let priced = momentum.next_fusion_price != 0 || momentum.next_work_price != 0;
+        if momentum.version < DYNAMIC_PLASMA_MOMENTUM_VERSION && priced {
+            let err = verifier::uncommitted_body_error(VerifierError::MDataMustBeZero);
+            return Err(verdict(err));
+        }
+        verifier::blocks_match_content(&momentum.content, &detailed.account_blocks)
+            .map_err(verdict)?;
+        let previous = store
+            .get_momentum_header_by_height(momentum.previous().height)?
+            .filter(|previous| previous.hash == momentum.previous_hash)
+            .ok_or_else(|| {
+                ProtocolError::batch_misplaced(ProtocolError::msg(format!(
+                    "no momentum {} for {} to extend",
+                    fmt_hash_height(momentum.previous()),
+                    fmt_hash_height(momentum.identifier()),
+                )))
+            })?;
+        if momentum.timestamp_unix <= previous.timestamp_unix {
+            return Err(verdict(VerifierError::MTimestampNotIncreasing));
+        }
+        signed_by_elected(
+            self.consensus
+                .verify_momentum_producer_at(momentum.previous(), momentum),
+        )
+    }
+
+    /// Turns `err` into [`ProtocolError::MomentumEarly`] if it is the verdict that `detailed`,
+    /// which extends a momentum of `store`, is too far in the future, and nothing else is wrong
+    /// with who made it (`markEarly`).
+    ///
+    /// The verifier looks at the timestamp before anything that proves who made the momentum, so
+    /// that is checked here: a forgery is one on any clock, and `err` is returned as it is.
+    /// Account-blocks with altered contents are found once the momentum is imported.
+    fn mark_early(
+        &self,
+        store: &MomentumStore<impl KvRead>,
+        detailed: &DetailedMomentum,
+        err: ProtocolError,
+    ) -> ProtocolError {
+        if !matches!(
+            err.verifier_error(),
+            Some(VerifierError::MTimestampInTheFuture)
+        ) {
+            return err;
+        }
+        match self.verify_signed(store, detailed) {
+            Ok(()) => ProtocolError::MomentumEarly,
+            Err(forged) if forged.is_validation_tagged() => err,
+            Err(failed) => failed,
+        }
+    }
+
+    /// `unchecked`: the momentums were relayed, and [`Self::check_relayed`] did not check them.
     fn insert_chain_inner(
         &self,
         momentums: &[Arc<DetailedMomentum>],
         preverified: Option<&[PreverifiedMomentum]>,
         track_moved: bool,
+        unchecked: bool,
     ) -> (usize, bool, Option<ProtocolError>) {
         if momentums.is_empty() {
             return (0, false, Some(ProtocolError::msg("no momentums to insert")));
@@ -447,7 +568,7 @@ impl ChainBridgeImpl {
             }
         };
 
-        let (idx, err) = self.insert_chain_locked(&insert, batch, preverified, &store);
+        let (idx, err) = self.insert_chain_locked(&insert, batch, preverified, &store, unchecked);
 
         let moved = if track_moved {
             self.chain
@@ -478,6 +599,7 @@ impl ChainBridgeImpl {
         batch: &[Arc<DetailedMomentum>],
         preverified: Option<&[PreverifiedMomentum]>,
         store: &zenon_chain::momentum::MomentumStore<Arc<PinnedStagedView>>,
+        unchecked: bool,
     ) -> (usize, Option<ProtocolError>) {
         // Nothing is judged by a chain in an unknown state: what looks invalid there may not be.
         if let Err(err) = self.chain.check_not_halted() {
@@ -519,12 +641,7 @@ impl ChainBridgeImpl {
 
         // Refuse any batch carrying a candidate this node already rejected on a
         // consensus check before removing or applying anything.
-        if let Some(index) = self.first_remembered(momentums) {
-            // Not remembered anew: the hour begins with the verdict.
-            let refused = ProtocolError::side_chain_rejected(
-                momentums[index].momentum.identifier(),
-                ProtocolError::SideChainKnownInvalid,
-            );
+        if let Some((index, refused)) = self.first_remembered(momentums) {
             return (index + start, Some(refused));
         }
 
@@ -614,7 +731,7 @@ impl ChainBridgeImpl {
             }
             // 2. Head state-dependent checks against the store at target.
             if let Err(err) = self.verifier.momentum(&momentums[0]) {
-                let err = validation_failure(ProtocolError::from(err));
+                let err = self.mark_early(store, &momentums[0], verdict(err));
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
@@ -741,6 +858,12 @@ impl ChainBridgeImpl {
         }
 
         // Extension path.
+        if unchecked {
+            // The frontier moved to its parent just now.
+            if let Err(err) = self.check_relayed(store, &momentums[0]) {
+                return (start, Some(err));
+            }
+        }
         let (failed, _committed, err) = self.insert_momentums(insert, momentums, pv_slice);
         if let Some(err) = err {
             return (
@@ -808,6 +931,7 @@ impl ChainBridgeImpl {
             let mut candidate = supplied.momentum.clone();
             candidate.ensure_cache();
             if let Err(err) = self.check_before_execution(supplied, &candidate, pv) {
+                let err = self.mark_early(&frontier_store, supplied, err);
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
@@ -858,7 +982,6 @@ impl ChainBridgeImpl {
         candidate: &Momentum,
         preverified: Option<&PreverifiedMomentum>,
     ) -> Result<(), ProtocolError> {
-        let verdict = |err| validation_failure(ProtocolError::from(err));
         self.supervisor
             .verify_momentum(supplied)
             .map_err(|err| validation_failure(ProtocolError::from(err)))?;
@@ -875,11 +998,7 @@ impl ChainBridgeImpl {
         .map_err(|err| ProtocolError::uncommitted_body(candidate.identifier(), verdict(err)))?;
         verifier::momentum_static_with_preverified(Some(candidate), preverified)
             .map_err(verdict)?;
-        match self.consensus.verify_momentum_producer(candidate) {
-            Err(err) => Err(ProtocolError::from(verifier::internal_error(err))),
-            Ok(false) => Err(verdict(VerifierError::MProducerInvalid)),
-            Ok(true) => Ok(()),
-        }
+        signed_by_elected(self.consensus.verify_momentum_producer(candidate))
     }
 
     fn receive_patch_key(
@@ -1363,7 +1482,7 @@ impl ChainManager for ChainBridgeImpl {
     }
 
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
-        let (idx, _moved, err) = self.insert_chain_inner(chain, None, false);
+        let (idx, _moved, err) = self.insert_chain_inner(chain, None, false, false);
         (idx, err)
     }
 
@@ -1371,7 +1490,7 @@ impl ChainManager for ChainBridgeImpl {
         &self,
         chain: &[Arc<DetailedMomentum>],
     ) -> (usize, bool, Option<ProtocolError>) {
-        self.insert_chain_inner(chain, None, true)
+        self.insert_chain_inner(chain, None, true, false)
     }
 
     fn insert_preverified_chain(
@@ -1379,6 +1498,14 @@ impl ChainManager for ChainBridgeImpl {
         items: &[PreverifiedMomentum],
     ) -> (usize, bool, Option<ProtocolError>) {
         ChainBridgeImpl::insert_preverified_chain(self, items)
+    }
+
+    fn insert_relayed(
+        &self,
+        detailed: &Arc<DetailedMomentum>,
+        preverify: &dyn Fn() -> Vec<PreverifiedMomentum>,
+    ) -> Result<(), ProtocolError> {
+        self.insert_relayed_momentum(detailed, preverify)
     }
 
     fn prefetch_hint(&self, detailed: &DetailedMomentum) {
@@ -1394,6 +1521,20 @@ impl ChainManager for ChainBridgeImpl {
 
     fn drain_storage(&self) -> Result<(), ProtocolError> {
         self.chain.drain_storage().map_err(ProtocolError::from)
+    }
+}
+
+/// `err` as a verdict on a momentum, unless it is a failure of this node.
+fn verdict(err: VerifierError) -> ProtocolError {
+    validation_failure(ProtocolError::from(err))
+}
+
+/// What the `answer` to the question whether the elected producer signed a momentum means for it.
+fn signed_by_elected(answer: Result<bool, ConsensusError>) -> Result<(), ProtocolError> {
+    match answer {
+        Err(err) => Err(ProtocolError::from(verifier::internal_error(err))),
+        Ok(false) => Err(verdict(VerifierError::MProducerInvalid)),
+        Ok(true) => Ok(()),
     }
 }
 

@@ -61,7 +61,7 @@ async fn stop_waits_for_an_import() {
     let done = Arc::new(AtomicBool::new(false));
     let e = Env::with_import({
         let (gate, done) = (Arc::clone(&gate), Arc::clone(&done));
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             gate.pass();
             done.store(true, Ordering::SeqCst);
             Ok(())
@@ -80,13 +80,13 @@ async fn stop_waits_for_an_import_that_fails() {
     let gate = Arc::new(Gate::default());
     let e = Env::with_import({
         let gate = Arc::clone(&gate);
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             gate.pass();
             Err(ProtocolError::msg("unknown parent"))
         })
     });
     e.f.start();
-    e.f.enqueue(&peer(1), e.child(hash(1))).unwrap();
+    e.f.enqueue_requested(&peer(1), e.child(hash(1))).unwrap();
     stop_waits(&e, &gate).await;
     assert_eq!(e.failures.lock().unwrap().len(), 1);
 }
@@ -97,7 +97,7 @@ async fn stop_leaves_queued_momentums_alone() {
     let gate = Arc::new(Gate::default());
     let e = Env::with_import({
         let gate = Arc::clone(&gate);
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             gate.pass();
             Ok(())
         })

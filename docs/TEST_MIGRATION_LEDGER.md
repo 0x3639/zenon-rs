@@ -3269,3 +3269,49 @@ What else a commit does was looked at for work that grows with the store. `Heigh
 | `tests/offline.rs` `a_compacted_store_is_smaller_and_says_the_same` | 2,300 momentums instead of 2,000, and the store merges nothing beside: otherwise it had done already what the test wants to see |
 
 Mutations: 25 new ones in `sync_speed.json`; those of `p1c.json`, `p2a.json` and `store_views.json` follow the code.
+
+## 42. go-zenon-v1 Parity: Momentums That Are Passed On (`fix/gossip-relay-attribution`)
+
+Follows go-zenon-v1 PR #239 (`0839de28`). `go-zenon` up to v0.0.10 forwards a momentum before it looks at more than the parent. We quarantined whoever sent an invalid one, so a single invalid momentum could cost a node its connections to all honest nodes of `go-zenon`, for an hour. And we took the sender for a holder of the momentum, so one that nobody holds kept a pillar from producing until its sync had come to nothing.
+
+### 42.1 What Changed
+
+- A momentum that a peer passed on is held against nobody. If it is wrong, its hash is remembered as before, provided that the hash decides it. A peer that was asked for the momentum answers for it as before.
+- Such a message raises the known head of the peer to the parent of the momentum. `SyncInfo` and the pillar count known heads only.
+- Hash, signature, prices outside the hash, the list of account blocks, the time of the parent and the elected producer are checked before any work on the account blocks. More than a minute ahead of the clock, not even the producer is looked up.
+- At most 16 of a peer wait in the queue. A copy that was passed on neither ends the request for an announced momentum with the same hash nor keeps its answer out of the queue.
+- If the node was left without the momentum, a session may ask the peer for it, once the node has what the peer is known to hold. "I have nothing there" is no offence then. The peer is asked twice at most, with a pause of a second and ten times the time that its answer took.
+- A momentum ahead of the clock that the elected producer signed is held against nobody, however it came. In a session, its server is passed over for 30 s.
+
+`ReorgManager` of go-zenon-v1 tries again if the head has moved between the check and the insert lock. `check_relayed` reads from one snapshot, so all that can happen here is that the head moves to the parent of a momentum that was no child of it before. It is checked under the insert lock then.
+
+### 42.2 Bend
+
+Four new laws of `sync_reorg`, with 14 mutants. No law was changed.
+
+| Law | |
+|---|---|
+| 21, `momentum_ahead_of_the_clock_blames_only_a_forger` | Signed by the elected producer: nobody pays and nothing is remembered. Forged: its server pays. The node can't tell who is elected: nobody pays |
+| 22, `nobody_answers_for_a_relayed_momentum` | Whatever is wrong with it. Its hash is remembered as if it had been served |
+| 23, `relayed_momentum_advertises_its_parent_only` | The node is behind the peer only up to the parent |
+| 24, `relayed_momentum_is_sought_only_if_left_out` | A session has it as its goal only if the node was left without it, and it follows on what the peer holds |
+
+`bend_sync_reorg_s6_relayed_momentums` is new. It compares the model with a real `ProtocolManager`, `Fetcher` and `ChainBridgeImpl` at one end of a pipe, for six faults, each on request and passed on, and with a real `Peer` and `Downloader` for 328 sequences of messages, seen from eight local heights.
+
+### 42.3 Tests
+
+| Test in `zenon-protocol` | Change |
+|---|---|
+| `chain_bridge::tests::relay_network::*` (10) | New. `internal/protocol/gossip_relay_test.go`, the part with a network: a node with a real chain between peers, in the time of the runtime. `an_early_momentum_does_not_hide_one_on_another_fork` and `only_a_relayed_momentum_has_its_producer_checked_first` are our own |
+| `chain_bridge::tests::relayed_momentum::*` (8) | New. The same file, the part about the import; `a_side_chain_with_an_early_tail_keeps_what_is_due` and `an_extension_keeps_what_came_before_the_failure` are what PR #239 changed in `reorg_a4_c34_test.go` |
+| `downloader::tests::relay_test::*` (7) | New. The part about sessions |
+| `fetcher::relay_tests::*` (3) | New. The part about the queue |
+| `peer::tests::passing_on_a_momentum_moves_the_head_to_its_parent` | New. `TestProtocolPeerSetRelayed` |
+| `chain_bridge::tests::what_the_hash_does_not_decide_is_not_remembered` | The honest momentum that is ahead of the clock is held against nobody. It quarantined its sender |
+| `tests::handler_lifecycle_test::fetcher_verdict_quarantines_the_deliverer` | Only the peer that was asked is quarantined. The one that passed the same momentum on was before, and is kept now |
+| `tests::announce_test::announcement_does_not_move_the_advertised_head` | A momentum that is passed on moves the head to its parent. It moved the head to itself |
+| `fetcher::tests::import_outcome_is_reported` | A failure is told as that of the peer that was asked, or as that of a relay |
+| `fetcher::tests::{queue_is_bounded,momentum_being_imported_is_not_queued_again}`, 6 of `fetcher::notify_tests`, 3 of `fetcher::retry_tests`, `fetcher::send_tests::announces_expire_between_import_batches`, `fetcher::stop_tests::stop_waits_for_an_import_that_fails` | The momentums come as the answer to a request. As passed on ones they would have the limit per peer and not end the fetch. Assertions unchanged |
+| `tests/bend_sync_reorg.rs` `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets` | One case more |
+
+Mutations: `gossip_relay.json` is new, with 47 entries, seven of them against the comparison with the model. One of `gossip.json` has a new anchor.

@@ -79,6 +79,11 @@ define_error! {
             cause: Box<ProtocolError>,
         } => "uncommitted body error at {momentum:?}: {cause}",
 
+        /// The timestamp of a momentum is too far ahead of the local clock, although the producer
+        /// elected for its slot signed it (`ErrMomentumEarly`). It can be valid moments later or
+        /// on another node, so this says nothing about who served it.
+        MomentumEarly => "momentum is ahead of the local clock",
+
         /// Internal marker wrapping a reproducible validation error on a momentum's bytes.
         Validation { cause: Box<ProtocolError> } => "{cause}",
 
@@ -330,6 +335,11 @@ impl ProtocolError {
             cur = e.inner_proto();
         }
         None
+    }
+
+    #[inline]
+    pub fn is_momentum_early(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::MomentumEarly))
     }
 
     #[inline]

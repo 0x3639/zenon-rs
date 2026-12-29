@@ -215,7 +215,7 @@ async fn held_fork_does_not_block_production() {
 }
 
 /// Runs a session on `sim` whose only import waits until it is released.
-fn held_import(clock: &Arc<SteppedClock>) -> (SimOptions, Arc<AtomicBool>, Held) {
+pub(super) fn held_import(clock: &Arc<SteppedClock>) -> (SimOptions, Arc<AtomicBool>, Held) {
     let (importing, held) = (Arc::new(AtomicBool::new(false)), Held::new());
     let options = SimOptions {
         min_peers: 1,

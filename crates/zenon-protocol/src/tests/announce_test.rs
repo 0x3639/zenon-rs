@@ -169,17 +169,26 @@ fn new_manager(bridge: &Arc<MemChain>, clock: &Arc<SteppedClock>) -> Arc<Protoco
 }
 
 /// The remote end of a connection to the manager under test.
-struct RemotePeer {
-    peer: Arc<Peer>,
+pub(crate) struct RemotePeer {
+    pub(crate) peer: Arc<Peer>,
     app: Arc<MsgPipeRw>,
     asked: mpsc::UnboundedReceiver<Vec<Hash>>,
+    remote: Arc<Mutex<Remote>>,
+}
+
+/// What a [`RemotePeer`] knows.
+struct Remote {
+    /// The chain it answers from, if it answers.
+    serves: Option<Vec<Arc<DetailedMomentum>>>,
+    /// The first height of every hash request.
+    hash_requests: Vec<u64>,
 }
 
 impl RemotePeer {
     /// Admits a peer and runs its read loop. With `serves`, it answers hash and
     /// block requests from that chain; without, it stays silent. Either way every
     /// block request is reported through [`RemotePeer::expect_asked`].
-    fn connect(
+    pub(crate) fn connect(
         pm: &Arc<ProtocolManager>,
         id: u8,
         td: u64,
@@ -199,13 +208,21 @@ impl RemotePeer {
 
         let (asked_tx, asked) = mpsc::unbounded_channel();
         let app_r = Arc::clone(&app);
+        let remote = Remote {
+            serves,
+            hash_requests: Vec::new(),
+        };
+        let remote = Arc::new(Mutex::with_rank(remote, lock_rank::L7));
+        let remote_r = Arc::clone(&remote);
         tokio::spawn(async move {
             while let Ok(mut msg) = app_r.read_msg().await {
                 let raw = msg.read_all();
+                let chain = remote_r.lock().serves.clone();
                 match msg.code {
                     GET_BLOCK_HASHES_FROM_NUMBER_MSG => {
-                        let Some(chain) = &serves else { continue };
                         let q = GetBlockHashesFromNumberData::rlp_decode(&raw).unwrap();
+                        remote_r.lock().hash_requests.push(q.number);
+                        let Some(chain) = chain else { continue };
                         let mut hashes: Vec<Hash> = chain
                             .iter()
                             .filter(|dm| {
@@ -220,7 +237,7 @@ impl RemotePeer {
                     GET_BLOCKS_MSG => {
                         let wanted = decode_hash_list(&raw, usize::MAX).unwrap();
                         let _ = asked_tx.send(wanted.clone());
-                        let Some(chain) = &serves else { continue };
+                        let Some(chain) = chain else { continue };
                         let blocks: Vec<Arc<DetailedMomentum>> = chain
                             .iter()
                             .filter(|dm| wanted.contains(&dm.momentum.hash))
@@ -232,15 +249,33 @@ impl RemotePeer {
                 }
             }
         });
-        Self { peer, app, asked }
+        Self {
+            peer,
+            app,
+            asked,
+            remote,
+        }
     }
 
-    async fn announce(&self, hashes: &[Hash]) {
+    /// From now on it holds `more` as well.
+    pub(crate) fn hold(&self, more: &[Arc<DetailedMomentum>]) {
+        let mut remote = self.remote.lock();
+        remote
+            .serves
+            .get_or_insert_default()
+            .extend_from_slice(more);
+    }
+
+    pub(crate) fn hash_requests(&self) -> Vec<u64> {
+        self.remote.lock().hash_requests.clone()
+    }
+
+    pub(crate) async fn announce(&self, hashes: &[Hash]) {
         let msg = Msg::from_bytes(NEW_BLOCK_HASHES_MSG, encode_hash_list(hashes));
         self.app.write_msg(msg).await.expect("announce");
     }
 
-    async fn gossip(&self, dm: &DetailedMomentum) {
+    pub(crate) async fn gossip(&self, dm: &DetailedMomentum) {
         let raw = encode_detailed_momentum(dm).expect("encode");
         self.app
             .write_msg(Msg::from_bytes(NEW_BLOCK_MSG, raw))
@@ -441,8 +476,8 @@ async fn syncs_from_an_origin_that_also_announces() {
     }
 }
 
-/// An announcement does not move the announcer's advertised head: a hash alone
-/// says nothing about its height.
+/// An announcement does not move the head of the announcer: a hash alone says nothing about its
+/// height. A gossiped momentum moves it to the parent, which is all the peer has to hold.
 #[tokio::test]
 async fn announcement_does_not_move_the_advertised_head() {
     let chain = linked_chain(3);
@@ -461,7 +496,7 @@ async fn announcement_does_not_move_the_advertised_head() {
     .await;
     assert_eq!(
         (peer.peer.head(), peer.peer.td()),
-        (chain[2].momentum.hash, 3)
+        (chain[1].momentum.hash, 2)
     );
 
     // Nor does a gossiped momentum below it.
@@ -471,7 +506,7 @@ async fn announcement_does_not_move_the_advertised_head() {
         .await;
     assert_eq!(
         (peer.peer.head(), peer.peer.td()),
-        (chain[2].momentum.hash, 3)
+        (chain[1].momentum.hash, 2)
     );
     pm.stop().await;
 }

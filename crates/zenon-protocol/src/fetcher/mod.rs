@@ -2,7 +2,8 @@
 //!
 //! - A gossiped momentum is queued for import only when the node is in sync or
 //!   the momentum is a direct child of the current head, one child per
-//!   (peer, parent), [`QUEUE_CAP`] in total.
+//!   (peer, parent), [`MAX_RELAYED_PER_PEER`] per peer, [`QUEUE_CAP`] in total. The peer may
+//!   have passed it on without looking at it, so a rejection is held against nobody.
 //! - An announced hash is requested from one announcer at a time. When that
 //!   announcer cannot be written to, does not answer in time or disconnects, the
 //!   next of up to [`MAX_ANNOUNCERS_PER_HASH`] announcers is asked.
@@ -24,7 +25,7 @@ use zenon_common::logs::targets::FETCHER as LOG;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_common::{zdebug, zinfo};
-use zenon_nom::DetailedMomentum;
+use zenon_nom::{DetailedMomentum, Momentum};
 
 use crate::clock::{FatalHandler, LocalTaskTracker, NowFn};
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
@@ -32,6 +33,8 @@ use crate::error::ProtocolError;
 
 #[cfg(test)]
 mod notify_tests;
+#[cfg(test)]
+mod relay_tests;
 #[cfg(test)]
 mod retry_tests;
 #[cfg(test)]
@@ -47,6 +50,9 @@ mod tests;
 pub const QUEUE_CAP: usize = 1024;
 /// Queued children of one parent per peer (`FetcherMaxChildrenPerPeer`).
 const MAX_CHILDREN_PER_PEER: usize = 1;
+/// Gossiped momentums queued per peer (`FetcherMaxRelayedPerPeer`): as many peers as a node has
+/// cannot fill the queue with them.
+const MAX_RELAYED_PER_PEER: usize = 16;
 /// Hashes one peer may be the current or an alternate announcer of
 /// (`FetcherMaxAnnouncesPerPeer`).
 pub const MAX_ANNOUNCES_PER_PEER: usize = 256;
@@ -76,8 +82,10 @@ type PeerId = Arc<str>;
 
 pub type RequestFuture = Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'static>>;
 pub type RequestBlocksFn = Arc<dyn Fn(&str, Vec<Hash>) -> RequestFuture + Send + Sync>;
-pub type ImportFn = Arc<dyn Fn(&Arc<DetailedMomentum>) -> Result<(), ProtocolError> + Send + Sync>;
+pub type ImportFn =
+    Arc<dyn Fn(&Arc<DetailedMomentum>, bool) -> Result<(), ProtocolError> + Send + Sync>;
 pub type ImportFailedFn = Arc<dyn Fn(&str, &ProtocolError) + Send + Sync>;
+pub type RelayFailedFn = Arc<dyn Fn(&str, &Momentum, &ProtocolError) + Send + Sync>;
 
 /// What the fetcher needs from the rest of the node (`FetcherConfig`).
 pub struct FetcherConfig {
@@ -89,11 +97,15 @@ pub struct FetcherConfig {
     pub has_momentum: Arc<dyn Fn(Hash) -> bool + Send + Sync>,
     /// Asks a peer for at most [`MAX_REQUEST_BATCH`] momentums.
     pub request_blocks: RequestBlocksFn,
-    /// Imports one momentum.
+    /// Imports one momentum, and is told whether a peer was asked for it. If not, a
+    /// peer merely passed it on, and nobody answers for it.
     pub import_block: ImportFn,
-    /// Told of every failed import with the peer that delivered the momentum. It
-    /// decides whether the failure is that peer's fault.
+    /// Told of every failed import of a requested momentum with the peer that
+    /// delivered it. It decides whether the failure is that peer's fault.
     pub import_failed: ImportFailedFn,
+    /// Told of every failed import of any other momentum with the peer that passed
+    /// it on, which is not at fault (`OnRelayFailed`).
+    pub relay_failed: RelayFailedFn,
     /// Called after a clean import, with no lock held.
     pub on_imported: Arc<dyn Fn(Arc<DetailedMomentum>) + Send + Sync>,
     pub fatal: FatalHandler,
@@ -111,11 +123,22 @@ pub enum Refusal {
     QueueFull,
     /// The peer has a child of the same parent queued.
     ChildCap,
+    /// The peer has [`MAX_RELAYED_PER_PEER`] momentums queued it was not asked for.
+    RelayCap,
 }
 
 struct Fetched {
     origin: PeerId,
     detailed: Arc<DetailedMomentum>,
+    /// It answers a request to `origin`. Otherwise `origin` only passed it on.
+    requested: bool,
+}
+
+/// An entry of `State::queued_by_hash`.
+struct Queued {
+    height: u64,
+    /// See [`Fetched::requested`].
+    requested: bool,
 }
 
 /// Where the request for a tracked hash stands.
@@ -222,9 +245,11 @@ struct PeerSends {
 
 struct State {
     queued: VecDeque<Fetched>,
-    /// Height of every queued momentum and of the one being imported.
-    queued_by_hash: HashMap<Hash, u64, RandomState>,
+    /// Every queued momentum and the one being imported.
+    queued_by_hash: HashMap<Hash, Queued, RandomState>,
     children: HashMap<(PeerId, Hash), usize, RandomState>,
+    /// Per peer, the queued momentums it was not asked for.
+    relayed: HashMap<PeerId, usize, RandomState>,
     announces: HashMap<Hash, Entry, RandomState>,
     /// Per peer, the tracked hashes it is the current or an alternate announcer of.
     announces_by_peer: HashMap<PeerId, usize, RandomState>,
@@ -373,15 +398,20 @@ impl Drop for Fetcher {
 }
 
 /// Takes the imported momentum out of `State::queued_by_hash` however its import
-/// ends.
+/// ends, unless a requested copy of it is still queued.
 struct ImportGuard<'a> {
     inner: &'a Inner,
     hash: Hash,
+    requested: bool,
 }
 
 impl Drop for ImportGuard<'_> {
     fn drop(&mut self) {
-        self.inner.state.lock().queued_by_hash.remove(&self.hash);
+        let queued = &mut self.inner.state.lock().queued_by_hash;
+        let same = |q: &Queued| q.requested == self.requested;
+        if queued.get(&self.hash).is_some_and(same) {
+            queued.remove(&self.hash);
+        }
     }
 }
 
@@ -407,7 +437,7 @@ impl Inner {
                 .lock()
                 .queued_by_hash
                 .get(&parent)
-                .is_some_and(|h| h.checked_add(1) == Some(height));
+                .is_some_and(|q| q.height.checked_add(1) == Some(height));
         if !queued_child && !(self.cfg.is_synced)() {
             let (head, head_height) = (self.cfg.current_head)();
             if parent != head || head_height.checked_add(1) != Some(height) {
@@ -416,22 +446,41 @@ impl Inner {
         }
 
         {
-            let mut s = self.state.lock();
-            if s.queued_by_hash.contains_key(&hash) {
+            let mut guard = self.state.lock();
+            let s = &mut *guard;
+            // A requested momentum is queued behind a gossiped one of the same hash, which may
+            // be an altered copy of it.
+            let twice = |q: &Queued| q.requested || !requested;
+            if s.queued_by_hash.get(&hash).is_some_and(twice) {
                 return Err(Refusal::AlreadyQueued);
             }
             if s.queued.len() >= QUEUE_CAP {
                 return Err(Refusal::QueueFull);
             }
             let origin: PeerId = origin.into();
-            let children = s.children.entry((Arc::clone(&origin), parent)).or_insert(0);
-            if *children >= MAX_CHILDREN_PER_PEER {
+            let key = (Arc::clone(&origin), parent);
+            if s.children.get(&key).copied().unwrap_or(0) >= MAX_CHILDREN_PER_PEER {
                 return Err(Refusal::ChildCap);
             }
-            *children += 1;
-            s.queued_by_hash.insert(hash, height);
-            s.queued.push_back(Fetched { origin, detailed });
-            s.forget(&hash);
+            if !requested {
+                let relayed = s.relayed.entry(Arc::clone(&origin)).or_insert(0);
+                if *relayed >= MAX_RELAYED_PER_PEER {
+                    return Err(Refusal::RelayCap);
+                }
+                *relayed += 1;
+            }
+            *s.children.entry(key).or_insert(0) += 1;
+            s.queued_by_hash.insert(hash, Queued { height, requested });
+            s.queued.push_back(Fetched {
+                origin,
+                detailed,
+                requested,
+            });
+            if requested {
+                // The fetch of an announced momentum goes on beside a gossiped copy, until one
+                // is imported.
+                s.forget(&hash);
+            }
         }
         self.import_wake.notify_one();
         Ok(())
@@ -773,17 +822,48 @@ impl Inner {
         }
     }
 
+    /// Imports one momentum. A failure is reported as the fault of a peer only if that peer was
+    /// asked for the momentum: go-zenon up to v0.0.10 forwards one before validating it, so
+    /// whoever passed it on is usually honest, and never provably who made it.
     fn import_one(&self, item: Fetched) {
-        let Fetched { origin, detailed } = item;
+        let Fetched {
+            origin,
+            detailed,
+            requested,
+        } = item;
         let (hash, height) = (detailed.momentum.hash, detailed.momentum.height);
-        let _guard = ImportGuard { inner: self, hash };
-        zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), "Peer importing momentum");
-        if let Err(err) = (self.cfg.import_block)(&detailed) {
-            zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), reason = %err, "momentum import failed");
-            (self.cfg.import_failed)(&origin, &err);
+        let _guard = ImportGuard {
+            inner: self,
+            hash,
+            requested,
+        };
+        if requested && (self.cfg.has_momentum)(hash) {
+            // Imported while it was queued, usually from the gossiped copy before it.
             return;
         }
+        zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), "Peer importing momentum");
+        if let Err(err) = (self.cfg.import_block)(&detailed, requested) {
+            if requested {
+                zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), reason = %err, "momentum import failed");
+                (self.cfg.import_failed)(&origin, &err);
+            } else {
+                zdebug!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), reason = %err, "relayed momentum not imported");
+                (self.cfg.relay_failed)(&origin, &detailed.momentum, &err);
+            }
+            return;
+        }
+        self.state.lock().forget(&hash);
         (self.cfg.on_imported)(detailed);
+    }
+}
+
+/// Takes one off the count at `key`, and the entry with the last one.
+fn count_down<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize, RandomState>, key: &K) {
+    if let Some(n) = counts.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(key);
+        }
     }
 }
 
@@ -797,6 +877,7 @@ impl State {
             queued: VecDeque::new(),
             queued_by_hash: HashMap::default(),
             children: HashMap::default(),
+            relayed: HashMap::default(),
             announces: HashMap::default(),
             announces_by_peer: HashMap::default(),
             next_entry_id: 0,
@@ -816,16 +897,12 @@ impl State {
     /// import ends, so it is neither queued twice nor lost as a parent.
     fn pop_next(&mut self) -> Option<Fetched> {
         let item = self.queued.pop_front()?;
-        let key = (
-            Arc::clone(&item.origin),
-            item.detailed.momentum.previous_hash,
-        );
-        if let Some(n) = self.children.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 {
-                self.children.remove(&key);
-            }
+        let origin = Arc::clone(&item.origin);
+        if !item.requested {
+            count_down(&mut self.relayed, &origin);
         }
+        let key = (origin, item.detailed.momentum.previous_hash);
+        count_down(&mut self.children, &key);
         Some(item)
     }
 
@@ -860,7 +937,7 @@ impl State {
     /// timeout that was not swept yet is handed on or forgotten first, so it
     /// neither keeps the hash from a later announcer nor holds a stale place.
     fn announceable(&mut self, peer: &str, hash: &Hash, now: Instant) -> bool {
-        if self.queued_by_hash.contains_key(hash) {
+        if self.queued_by_hash.get(hash).is_some_and(|q| q.requested) {
             return false;
         }
         let Some(entry) = self.announces.get(hash) else {
