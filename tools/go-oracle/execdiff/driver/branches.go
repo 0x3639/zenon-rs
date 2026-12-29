@@ -660,7 +660,7 @@ func (b *branches) distant() error {
 		parents = append(parents, head.Previous())
 	}
 	for _, parent := range parents {
-		for _, time := range []uint64{math.MaxInt64, 1 << 63, math.MaxUint64 - 1} {
+		for _, time := range []uint64{math.MaxInt64, math.MaxInt64 + 10, math.MaxUint64 - 1} {
 			slot := time - (time-uint64(genesisTs))%10
 			for _, by := range b.k.producers() {
 				m := &nom.Momentum{

@@ -126,7 +126,7 @@ fn no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger() {
         f.bridge.consensus = Arc::clone(&elections) as Arc<dyn ConsensusVerifier>;
         let genesis = f.momentum_at(1);
         let soon = f.clock.now_unix() as u64 + 60;
-        for time in [soon, CEILING, CEILING + 1, u64::MAX] {
+        for time in [soon, CEILING, CEILING + 10, u64::MAX] {
             // The start of the slot that it is in, counted from genesis.
             let slot = (time - genesis.timestamp_unix) / 10 * 10;
             let mut excused = Vec::new();
