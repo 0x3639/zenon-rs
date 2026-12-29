@@ -44,6 +44,8 @@ pub const TARGETS: [usize; 2] = [0, 3];
 /// How long a session listens after the attack. A node that has asked for something waits longer
 /// before it asks again, or another peer.
 const LISTEN: Duration = Duration::from_millis(2_500);
+/// How much longer if the node has not yet said all that it has to: it may be slow.
+const LISTEN_LONGER: Duration = Duration::from_secs(2);
 /// A node waits 5 s for the status of a peer.
 const LISTEN_WITHOUT_STATUS: Duration = Duration::from_secs(8);
 /// How long the node may take for its answer to the last question.
@@ -134,7 +136,11 @@ async fn session(
     }
     let until = Instant::now() + wait;
     loop {
-        let left = until.saturating_duration_since(Instant::now());
+        let more = match course.said.len() < attack.wanted.said.len() {
+            true => LISTEN_LONGER,
+            false => Duration::ZERO,
+        };
+        let left = (until + more).saturating_duration_since(Instant::now());
         match timeout(left, rw.read_msg()).await {
             Err(_) => break,
             Ok(Err(_)) => return course,
@@ -440,7 +446,8 @@ async fn between_momentums(
             bail!("no moment within 180 s at which a hostile peer can attack: {no_copy:?}");
         }
         let head = quiet_frontier(rpcs, Duration::from_secs(120)).await?;
-        if !(1_000..=6_000).contains(&now_ms().rem_euclid(10_000)) {
+        // The head has to be of this slot: whether a momentum is early goes by the clock.
+        if !(1_000..=6_000).contains(&(now_ms() - head.timestamp * 1000)) {
             sleep(Duration::from_millis(100)).await;
             continue;
         }

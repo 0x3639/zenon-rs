@@ -502,6 +502,8 @@ const IN_THE_FUTURE: &str = "momentum timestamp is in the future (more than 10 s
 /// The same, but the pillar that has the slot made the momentum (`ErrMomentumEarly`). This and the next
 /// one are no verdicts, and each kind of node goes on with words of its own.
 const EARLY: &str = "momentum is ahead of the local clock";
+/// The session was over because the peer had served such a momentum.
+const ENDED_FOR_EARLY: &str = "sync ended: momentum is ahead of the local clock";
 /// The momentum does not lie on the head (`ErrBatchMisplaced`).
 const MISPLACED: &str = "side-chain rollback depth exceeds allowed reorg bound or unknown ancestor";
 /// The same in the words of our node.
@@ -556,6 +558,13 @@ pub fn verdicts(log: &str, peer: &str) -> Vec<String> {
                 found.push(format!("quarantined: {reason}"));
             }
             "sync peer delivered a forged momentum" => found.push(FORGED.into()),
+            // The first is what go-zenon-v1 says. Any other reason has a line of its own.
+            "sync session ended with error" | "sync session ended early" => {
+                let err = field(line, "err").or_else(|| field(line, "reason"));
+                if err.is_some_and(|err| err.contains(EARLY)) {
+                    found.push(ENDED_FOR_EARLY.into());
+                }
+            }
             "sync origin returned no new hashes" => found.push(NO_NEW_HASHES.into()),
             _ => {}
         }
@@ -1245,9 +1254,14 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
     let mut passed_on = pushed(name.to_owned(), &early, EARLY)?;
     passed_on.wanted.said.clear();
     all.push(passed_on);
+    // It is asked for the same one again, now as a peer to sync with, and passed over after that.
     let mut answer = served(name.to_owned(), &early, EARLY)?;
-    answer.wanted.ends = false;
-    answer.wanted.verdicts.clear();
+    answer.offers = with(&early);
+    let wanted = |said| Wanted {
+        verdicts: vec![ENDED_FOR_EARLY.into()],
+        ..says(said)
+    };
+    answer.wanted = wanted([vec![asks(blocks_of(&[hash]))], asked_for(hash)].concat());
     all.push(answer);
     let claims = |name: &str, d: &DetailedMomentum, wanted: Wanted| Attack {
         first: First::Claims(d.momentum.hash, h + 1),
@@ -1255,7 +1269,7 @@ fn wrong_momentums(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
         alone: true,
         ..attack(format!("sync: {name}"), vec![], wanted)
     };
-    all.push(claims(name, &early, says(asked_for(hash))));
+    all.push(claims(name, &early, wanted(asked_for(hash))));
     let forged = signed(ahead, not_elected);
     let name = "one that is early, of another producer";
     all.push(pushed(name.to_owned(), &forged, NOT_ELECTED)?);
@@ -2038,6 +2052,19 @@ mod tests {
             let want = [format!("not imported {digits}: {reason}")];
             assert_eq!(verdicts(&relayed_go(&go), peer), want);
             assert_eq!(verdicts(&relayed_rust(&ours), peer), want);
+        }
+        let ended_go = |err: &str| {
+            format!("2026-12-28T14:46:53Z level=warn msg=\"sync session ended with error\" peer=c9181ba25805b0fe targetHeight=224 err=\"{err}\"\n")
+        };
+        let ended_rust = |reason: &str| {
+            format!("2026-12-28T14:46:53Z level=warn msg=\"sync session ended early\" peer_id=c9181ba25805b0fe0a96 peer_height=224 reason=\"{reason}\"\n")
+        };
+        let early = ended_go(&format!("protocol: {EARLY}: {IN_THE_FUTURE}"));
+        for ended in [early, ended_rust(EARLY)] {
+            assert_eq!(verdicts(&ended, peer), [ENDED_FOR_EARLY]);
+        }
+        for ended in [ended_go(IN_THE_FUTURE), ended_rust("sync origin rejected")] {
+            assert_eq!(verdicts(&ended, peer), [""; 0]);
         }
         assert_eq!(
             verdicts(&rust("request budget \\\"x\\\" exceeded"), peer),

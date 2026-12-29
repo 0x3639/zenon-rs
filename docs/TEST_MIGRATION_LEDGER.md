@@ -3322,6 +3322,6 @@ Mutations: `gossip_relay.json` is new, with 52 entries, seven of them against th
 The Go side of `mixed_testnet_fuzzer` is built from `0839de28` now. Phase 6 has 184 attacks, 13 more:
 
 - A wrong momentum in a `NewBlock` must not cost the peer its session. It has to be refused for the same reason as by `go-zenon-v1`, and the node has to ask the peer for another one of this height. Two of these attacks go on: the peer has no other one, and is asked for it twice, or it sends the same one again when it is asked, and is dropped.
-- A momentum that is early and right costs nobody the session on all three ways. The same one of another pillar does, if the peer was asked for it.
+- A momentum that is early and right costs nobody the session on all three ways. The log has to show that the node looked at it each time, and that a sync ended for it. The same one of another pillar costs the session, if the peer was asked for it.
 - One that was refused before is sent again both as a `NewBlock` and on request. The momentum with a block and two faults, the only one that the two kinds of nodes may refuse for different reasons, is one that is asked for now.
 - `go1` and `rs1` log at the level `debug`: at any other one neither says why it did not import a momentum that was passed on.
