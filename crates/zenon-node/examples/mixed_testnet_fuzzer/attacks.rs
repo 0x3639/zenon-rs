@@ -1637,29 +1637,29 @@ mod tests {
         let mut found: BTreeMap<Hash, Vec<Attack>> = BTreeMap::new();
         for attack in attacks(&material()).expect("attacks") {
             let mut momentums = Vec::new();
-            for (code, payload) in &attack.send {
-                if *code == NEW_BLOCK_MSG {
-                    momentums.extend(decode_detailed_momentum(payload));
-                } else if *code == BLOCKS_MSG {
-                    momentums.extend(decode_detailed_momentums(payload).unwrap_or_default());
+            for part in std::iter::successors(Some(&attack), |a| a.before.as_deref()) {
+                for (code, payload) in &part.send {
+                    if *code == NEW_BLOCK_MSG {
+                        momentums.extend(decode_detailed_momentum(payload));
+                    } else if *code == BLOCKS_MSG {
+                        momentums.extend(decode_detailed_momentums(payload).unwrap_or_default());
+                    }
+                }
+                match &part.offers {
+                    Offers::Chain(_, all) => momentums.extend(all.clone()),
+                    Offers::Always(_, Some(raw)) => {
+                        momentums.extend(decode_detailed_momentums(raw).expect("momentums"));
+                    }
+                    _ => {}
                 }
             }
-            match &attack.offers {
-                Offers::Chain(_, all) => momentums.extend(all.clone()),
-                Offers::Always(_, Some(raw)) => {
-                    momentums.extend(decode_detailed_momentums(raw).expect("momentums"));
-                }
-                _ => {}
-            }
-            for d in momentums {
-                found
-                    .entry(d.momentum.hash)
-                    .or_default()
-                    .push(attack.clone());
+            // What is sent twice is so within its attack ([`Attack::before`]).
+            let hashes: BTreeSet<_> = momentums.iter().map(|d| d.momentum.hash).collect();
+            for hash in hashes {
+                found.entry(hash).or_default().push(attack.clone());
             }
         }
         assert!(found.len() > 30, "{}", found.len());
-        // What is sent twice is so within its attack ([`Attack::before`]).
         found.retain(|_, attacks| attacks.len() > 1);
         let mut names = Vec::new();
         for (hash, attacks) in &found {

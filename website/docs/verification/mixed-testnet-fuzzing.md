@@ -26,7 +26,7 @@ Three pillars of [`go-zenon-v1`](https://github.com/0x3639/go-zenon-v1) and thre
 | **3** | All twelve contracts, good calls and refused ones |
 | **4** | Blocks that break a rule, broken contract calls, broken RPC requests |
 | **5** | Two spends of the same height at once, a burst of large blocks |
-| **6** | A hostile peer: 170 attacks on a node of each kind |
+| **6** | A hostile peer: 171 attacks on a node of each kind |
 | **7** | `SIGKILL`, a halt of all nodes, only two nodes left, `znnd rollback` |
 | **8** | A Go fork against a Rust fork, both with contract receives; each side has to give way once |
 | **9** | The same chain three times, over the first `Update()` with rewards |

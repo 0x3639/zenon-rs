@@ -2813,7 +2813,7 @@ The suite found that the two kinds of nodes give another reason for a momentum t
 
 **Momentums with blocks** keep our order. A stranger who has no slot can't make our node execute blocks. In both nodes each of these faults is held against the peer that delivered the momentum, and none is remembered. The set of momentums that a node accepts is the same. Two things are left:
 
-1. The log names the signature or the producer, where go-zenon-v1 names the changes hash or a block, and our node does not execute the blocks.
+1. The log names the hash, the signature or the producer, where go-zenon-v1 names the changes hash or a block, and our node does not execute the blocks.
 2. A contract receive that go-zenon-v1 can't generate itself, for example one with a wrong changes hash for a send whose receive fails, is not held against anybody (`AutoReceiveFailedGenerationMismatchError`, `isValidationRejection`). Our node does the same, but it only gets to the receive if the hash, the signature and the producer are right. If one of them is wrong too, it quarantines the peer that delivered the momentum, and go-zenon-v1 nobody. An honest peer has no such momentum: it is refused by every node, whatever its blocks are.
 
 With the order of go-zenon-v1, the second one would need another cooldown for embedded receives in our node. Ours is kept for each receive, that of go-zenon-v1 for each momentum hash (`EmbeddedReceiveCache.MarkDeferred`). A momentum that nobody signed could put a receive on hold that the right momentum needs.
@@ -2823,6 +2823,7 @@ The suite lets the other text pass for one attack only, a momentum with a block 
 | Test | Change |
 |------|--------|
 | `zenon-node` `protocol_mock_tests::{test_insert_chain_verdict_on_the_producer_is_not_remembered, test_insert_chain_momentum_between_two_slots_is_held_against_the_peer}` | The empty momentum on the frontier has the right changes hash, so the producer is its only fault. The assertions are the same |
+| `zenon-protocol` `chain_bridge::tests::a_panic_of_a_momentum_goes_through_the_import` (section 39) | An empty momentum asks for its producer once now, not twice. The second of the three has a block, so it still asks before and in its application |
 
 New in `zenon-node` `protocol_mock_tests`. The first two failed before:
 
