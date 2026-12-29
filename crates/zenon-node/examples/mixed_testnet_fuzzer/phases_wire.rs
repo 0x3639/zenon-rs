@@ -31,7 +31,7 @@ use crate::attacks::{
     attacks, judge, last_question, same_bytes, Attack, Chain, Course, End, First, Material,
     Message, News, Race, VERSION, WITH_BLOCK,
 };
-use crate::cluster::{enode_pubkey_hex, MixedCluster, ValidatorNode};
+use crate::cluster::{enode_pubkey_hex, MixedCluster};
 use crate::compare::{now_ms, quiet_frontier};
 use crate::nets::copy_chain;
 use crate::rpc_client::{znn, RpcClient, RpcMomentum};
@@ -40,7 +40,7 @@ use crate::slots::elected_at;
 
 const ALL_SIX: [usize; 6] = [0, 1, 2, 3, 4, 5];
 /// `go1` and `rs1`.
-const TARGETS: [usize; 2] = [0, 3];
+pub const TARGETS: [usize; 2] = [0, 3];
 /// How long a session listens after the attack. A node that has asked for something waits longer
 /// before it asks again, or another peer.
 const LISTEN: Duration = Duration::from_millis(2_500);
@@ -332,19 +332,35 @@ async fn plasma_variables(rpc: &RpcClient) -> Result<PlasmaVariables> {
     })
 }
 
-/// The validator that has the slot after that of `head`. `None`: none of the six, or `rs1` has another
-/// head by now. An error: `rs1` wrote to its files while they were copied.
-fn next_elected(cluster: &MixedCluster, head: &RpcMomentum) -> Result<Option<usize>> {
+/// The validators that have the two slots after that of `head`. `None`: one is of none of the six, or
+/// `rs1` has another head by now. An error: `rs1` wrote to its files while they were copied.
+fn next_elected(cluster: &MixedCluster, head: &RpcMomentum) -> Result<Option<[usize; 2]>> {
     let copy = cluster.work_dir.join("elections");
     if copy.exists() {
         std::fs::remove_dir_all(&copy)?;
     }
     copy_chain(&cluster.nodes[TARGETS[1]].data_dir, &copy)?;
-    let (at, elected) = elected_at(&copy, &cluster.genesis_path, head.timestamp + 10)?;
+    let slots = [10, 20].map(|after| head.timestamp + after);
+    let (at, elected) = elected_at(&copy, &cluster.genesis_path, slots)?;
     std::fs::remove_dir_all(&copy)?;
-    let of = |n: &ValidatorNode| n.producer_addr == elected;
-    let found = cluster.nodes.iter().position(of);
-    Ok(found.filter(|_| at.to_string() == head.hash))
+    let of = |address| {
+        cluster
+            .nodes
+            .iter()
+            .position(|n| n.producer_addr == address)
+    };
+    Ok(match elected.map(of) {
+        [Some(next), Some(later)] if at.to_string() == head.hash => Some([next, later]),
+        _ => None,
+    })
+}
+
+/// A validator that has neither of these two's slots.
+fn neither(a: usize, b: usize) -> usize {
+    ALL_SIX
+        .into_iter()
+        .find(|i| ![a, b].contains(i))
+        .expect("six validators")
 }
 
 /// A block of an account that is not used otherwise in phase 6, which waits for its momentum in both
@@ -428,9 +444,9 @@ async fn between_momentums(
             sleep(Duration::from_millis(100)).await;
             continue;
         }
-        let elected = match next_elected(cluster, &head) {
+        let [elected, elected_later] = match next_elected(cluster, &head) {
             Ok(Some(elected)) => elected,
-            // The slot is of the pillar that nobody runs, or `rs1` wrote while it was copied.
+            // A slot is of the pillar that nobody runs, or `rs1` wrote while it was copied.
             other => {
                 no_copy = other.err();
                 sleep(Duration::from_millis(500)).await;
@@ -478,7 +494,11 @@ async fn between_momentums(
             variables: plasma_variables(&rpcs[0]).await?,
             producer_of_head: producer.producer_account.keypair.clone(),
             elected: cluster.nodes[elected].producer_account.keypair.clone(),
-            not_elected: cluster.nodes[(elected + 1) % ALL_SIX.len()]
+            elected_later: cluster.nodes[elected_later]
+                .producer_account
+                .keypair
+                .clone(),
+            not_elected: cluster.nodes[neither(elected, elected_later)]
                 .producer_account
                 .keypair
                 .clone(),

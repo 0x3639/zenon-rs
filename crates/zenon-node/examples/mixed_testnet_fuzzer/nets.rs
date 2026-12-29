@@ -36,6 +36,7 @@ pub struct NodeConfig<'a> {
     pub backend: &'a str,
     /// Address (also the name of the key file) of the producer.
     pub producer: Option<&'a str>,
+    pub log_level: &'a str,
 }
 
 impl NodeConfig<'_> {
@@ -47,7 +48,7 @@ impl NodeConfig<'_> {
             "WalletPath": self.data_dir.join("wallet").to_string_lossy(),
             "GenesisFile": self.genesis.to_string_lossy(),
             "Name": self.name,
-            "LogLevel": "info",
+            "LogLevel": self.log_level,
             "RPC": {
                 "EnableHTTP": true,
                 "EnableWS": true,
@@ -208,6 +209,7 @@ impl SideNode {
             min_connected: bootstrap.len().max(seeders.len()).min(3),
             backend,
             producer: self.producer.as_deref(),
+            log_level: "info",
         }
         .write()
     }

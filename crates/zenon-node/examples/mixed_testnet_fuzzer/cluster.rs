@@ -28,6 +28,7 @@ use zenon_wallet::KeyStore;
 
 use crate::compare::{now_ms, quiet_frontier, same_frontier};
 use crate::nets::{end_all, spawn_node, NodeConfig};
+use crate::phases_wire;
 use crate::rpc_client::{
     add_amounts, coins, DiffPublishResult, RpcClient, RpcMomentum, TestAccount, ONE_COIN,
 };
@@ -154,6 +155,12 @@ impl ValidatorNode {
             min_connected: min_connected_peers,
             backend: p2p_backend,
             producer: Some(&self.producer_keyfile_name),
+            // Nodes say only at this level why they do not import what a peer passed on.
+            log_level: if phases_wire::TARGETS.contains(&self.idx) {
+                "debug"
+            } else {
+                "info"
+            },
         }
         .write()
     }
