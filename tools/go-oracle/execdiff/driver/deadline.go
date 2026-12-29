@@ -3,11 +3,11 @@ package main
 import (
 	"fmt"
 
-	"github.com/0x3639/go-zenon-v1/internal/nom"
-	"github.com/0x3639/go-zenon-v1/internal/types"
-	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
-	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/liquidity"
-	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/stake"
+	"github.com/zenon-network/go-zenon-v1/internal/nom"
+	"github.com/zenon-network/go-zenon-v1/internal/types"
+	"github.com/zenon-network/go-zenon-v1/internal/vm/contracts/bridge"
+	"github.com/zenon-network/go-zenon-v1/internal/vm/contracts/liquidity"
+	"github.com/zenon-network/go-zenon-v1/internal/vm/contracts/stake"
 )
 
 // deadline is a moment at which a contract rule flips: a timestamp or a momentum height.

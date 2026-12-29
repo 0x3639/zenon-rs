@@ -18,7 +18,7 @@ CALL = """	if OnEmbeddedRollback != nil {
 """
 DECLARATION = """package supervisor
 
-import "github.com/0x3639/go-zenon-v1/internal/nom"
+import "github.com/zenon-network/go-zenon-v1/internal/nom"
 
 // OnEmbeddedRollback observes rolled back contract receives; it never changes the execution.
 var OnEmbeddedRollback func(send *nom.AccountBlock, cause error)

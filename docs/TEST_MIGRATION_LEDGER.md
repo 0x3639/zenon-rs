@@ -3325,3 +3325,7 @@ The Go side of `mixed_testnet_fuzzer` is built from `0839de28` now. Phase 6 has 
 - A momentum that is early and right costs nobody the session on all three ways. The log has to show that the node looked at it each time, and that a sync ended for it. The same one of another pillar costs the session, if the peer was asked for it.
 - One that was refused before is sent again both as a `NewBlock` and on request. The momentum with a block and two faults, the only one that the two kinds of nodes may refuse for different reasons, is one that is asked for now.
 - `go1` and `rs1` log at the level `debug`: at any other one neither says why it did not import a momentum that was passed on.
+
+### 42.5 The Execution Comparison
+
+`tools/go-oracle/execdiff` compares with `0839de28` now. With the older reference, 31 of the 578 chains came to a batch with an early momentum of the elected producer, for which it still blames a peer. Now both nodes refuse it and blame nobody. In the five files of `testdata/execution_chains/` only the reference has changed. `selftest.py` has two new expectations: `batch-from-the-future` is refused by Go and not held against a peer, and `batch-refused-otherwise` alters the third refused batch, because the first two are early ones now. The vectors of `tools/go-oracle` are still those of `5bc3368`. Made with `0839de28`, all 14 files are the same but for the name of the commit.

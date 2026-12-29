@@ -3,7 +3,7 @@
 # The checkout is only read. Everything is written to $EXECDIFF_WORK (default: target/execdiff).
 set -euo pipefail
 
-REFERENCE="5bc3368fc87ada94394dfddb98320757bac3db65"
+REFERENCE="0839de2870e157d746a6509043364d756d202451"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/../../.." && pwd)"
 WORK="${EXECDIFF_WORK:-${REPO}/target/execdiff}"

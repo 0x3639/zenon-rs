@@ -1,7 +1,7 @@
 # `execdiff` — execution differential against go-zenon-v1
 
 Runs one chain on two complete nodes, go-zenon-v1 and zenon-rs, and compares everything a momentum
-commits to. The reference is go-zenon-v1 at commit `5bc3368fc87ada94394dfddb98320757bac3db65`
+commits to. The reference is go-zenon-v1 at commit `0839de2870e157d746a6509043364d756d202451`
 (`build.sh` pins it). There is no copy of go-zenon-v1 in this repository.
 
 ## What a run proves
