@@ -608,13 +608,29 @@ A new, empty node joined the public network over the legacy P2P stack with the d
 | Tip | `14,915,976` | `14,916,324` | `14,916,987` |
 | Time to the tip | `63 min 33 s` | `26 min 9 s` | `29 min 59 s` |
 | Momentums per second | `3,911` | `9,507` | `8,291` |
-| Largest resident memory | `1.15 GB` | `1.49 GB` | `1.22 GB` |
+| Largest resident memory | `1.12 GiB` | `1.46 GiB` | `1.19 GiB` |
 | CPU time | `88 min` | `34 min` | not measured |
-| Disk | `14.1 GB` | `27.6 GB` | `27.6 GB` |
+| Disk | `13.7 GiB` | `26.9 GiB` | `26.9 GiB` |
 | Stop, start and other load | none | none | stopped and started at height `9,000,000`; test networks of 6 nodes ran beside it |
 
 - **JSON-RPC at the tip:** `go-zenon-v1` and `zenon-rs` `0369187d`, each on the chain that it had synced, got the same `279,839` questions of 51 methods: `190,000` random momentums and account-blocks, `1,300` addresses, all pillars. All answers were equal, byte for byte.
 - **Where it is slower than `go-zenon-v1`:** a start on the whole chain takes `40` to `60` s with a cold cache, against `10` s. The node reads all of `nom/history` for the timestamps.
 - **Disk:** patches, momentums and the index of what is written once are not compressed.
+- **Written to the disk:** measured in a second pair of runs on the same day, below.
 - Around height `11,770,000` every run is slow for some `25` s, that of `go-zenon-v1` too. The momentums there have many blocks.
 - The figures of section 8 are of an older version with other sizes of its caches.
+
+The second pair of runs, one after the other. `zenon-rs` had the machine for itself, and a test network of 6 nodes ran beside `go-zenon-v1`, which was as fast as in its first run. The figures are those of macOS for the process (`proc_pid_rusage`) up to the tip:
+
+| | `go-zenon-v1` `5bc3368` | `zenon-rs` `ed816eac` |
+|---|---:|---:|
+| Tip | `14,918,711` | `14,918,437` |
+| Time to the tip | `60 min 51 s` | `33 min 17 s` |
+| Momentums per second | `4,086` | `7,468` |
+| Largest resident memory | `1.26 GiB` | `1.24 GiB` |
+| CPU time | `81 min` | `32 min` |
+| Written by the program | `166 GiB` | `113 GiB` |
+| Written to the disk | `144 GiB` | `279 GiB` |
+| Disk | `13.8 GiB` | `26.9 GiB` |
+
+`redb` writes pages of 4 KiB. The memory pages of this machine have 16 KiB, and macOS writes whole ones: 4 KiB at random places cost 4 times as much on the disk, 16 KiB what they are. A machine with memory pages of 4 KiB should write about what the program does. That was not measured.
