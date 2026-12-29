@@ -2770,7 +2770,7 @@ What the node does otherwise. None of it can be seen from outside:
 | Refusals: both nodes refuse | The same code and the same text |
 | Paging and the batch of 500 calls: a status, a count | The whole answers |
 | Subscriptions: two momentums that both streams had | `events.rs`: every text of all four kinds on all six nodes during phase 3 |
-| Phase 6: one session with several attacks, which mostly ended at the first; both nodes "survive" | `phases_wire.rs`: 170 attacks, each in a session of its own with a node of each kind at the same time, and each message, the end of the session and the reason in the log of the node are what go-zenon-v1 does |
+| Phase 6: one session with several attacks, which mostly ended at the first; both nodes "survive" | `phases_wire.rs`: 171 attacks, each in a session of its own with a node of each kind at the same time, and each message, the end of the session and the reason in the log of the node are what go-zenon-v1 does |
 | Phase 7C: production stops with fewer peers than `MinConnectedPeers` | `OBSOLETE (true for go-zenon)`: in `go-zenon-v1` that setting only says how many peers a node looks for. Two nodes go on, and the others catch up |
 | Phase 8: forks of a few momentums, without contract blocks | Forks of at least 12 and 16 momentums, each with contract receives of its own; one node changes chains while it runs, two when they start |
 | Phase 9: two new nodes, over libp2p | Phase 10: six pairs without other peers, over both P2P stacks and after a `znnd rollback` by 120 |

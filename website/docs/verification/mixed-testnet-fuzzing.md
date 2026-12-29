@@ -69,7 +69,7 @@ The suite found two differences, which are fixed.
 - An empty momentum with a wrong changes hash and a producer that does not have the slot was refused for the producer, and `go-zenon-v1` refuses it for the changes hash. So `zenon-rs` held it against another peer, and did not remember the momentum.
 - A Rust pillar left some of its own slots empty that a Go pillar makes. That happened when it was started in its own slot, when it started behind the chain, and when the clock of the machine was corrected. Blocks, state and answers were the same.
 
-One difference is kept, for momentums with account blocks: `zenon-rs` asks for the signature and the producer before it executes the blocks, and `go-zenon-v1` after that. If such a momentum has a second fault, the logs name different ones. Both refuse it.
+One difference is kept, for momentums with account blocks: `zenon-rs` asks for the hash, the signature and the producer before it executes the blocks, and `go-zenon-v1` after that. If such a momentum has a second fault, the logs name different ones. Both refuse it.
 
 The suite of `go-zenon-v1` itself, with two nodes each of `go-zenon`, `go-zenon-v1` and `zenon-rs`, passed all ten phases without a finding as well.
 

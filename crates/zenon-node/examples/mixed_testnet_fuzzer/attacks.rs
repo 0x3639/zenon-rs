@@ -1458,6 +1458,7 @@ fn account_blocks(material: &Material, all: &mut Vec<Attack>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::iter::successors;
 
     use zenon_nom::decode_detailed_momentum;
 
@@ -1638,7 +1639,7 @@ mod tests {
         let mut found: BTreeMap<Hash, Vec<Attack>> = BTreeMap::new();
         for attack in attacks(&material()).expect("attacks") {
             let mut momentums = Vec::new();
-            for part in std::iter::successors(Some(&attack), |a| a.before.as_deref()) {
+            for part in successors(Some(&attack), |a| a.before.as_deref()) {
                 for (code, payload) in &part.send {
                     if *code == NEW_BLOCK_MSG {
                         momentums.extend(decode_detailed_momentum(payload));
@@ -1665,10 +1666,8 @@ mod tests {
         let mut names = Vec::new();
         for (hash, attacks) in &found {
             for attack in attacks {
-                let refused_here = attack
-                    .wanted
-                    .verdicts
-                    .iter()
+                let refused_here = successors(Some(attack), |a| a.before.as_deref())
+                    .flat_map(|part| &part.wanted.verdicts)
                     .filter(|v| v.contains(&hash.to_string()))
                     .all(|v| of_the_seal(v));
                 assert!(refused_here, "{} shares {hash}", attack.name);
