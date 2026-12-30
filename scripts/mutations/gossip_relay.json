@@ -520,5 +520,23 @@
     "package": "zenon-consensus",
     "test_target": "consensus_integration",
     "test": "the_producer_of_a_slot_is_the_one_of_the_schedule"
+  },
+  {
+    "name": "relay_import_is_an_info_line",
+    "file": "crates/zenon-protocol/src/fetcher/mod.rs",
+    "find": "        zdebug!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), \"Peer importing momentum\");",
+    "replace": "        zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), \"Peer importing momentum\");",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "fetcher::relay_tests::a_gossiped_momentum_that_fails_is_not_in_the_info_log"
+  },
+  {
+    "name": "relay_known_invalid_is_an_info_line",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "        zdebug!(\n            target: targets::PROTOCOL,\n            momentum_identifier = ?identifier,\n            \"batch carries a momentum rejected earlier",
+    "replace": "        zinfo!(\n            target: targets::PROTOCOL,\n            momentum_identifier = ?identifier,\n            \"batch carries a momentum rejected earlier",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::relayed_momentum::a_relayed_momentum_that_is_refused_is_not_in_the_info_log"
   }
 ]

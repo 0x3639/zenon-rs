@@ -364,6 +364,30 @@ fn a_relayed_momentum_that_can_not_be_next_is_not_looked_at() {
     assert!(relay(&refused).unwrap_err().is_side_chain_known_invalid());
 }
 
+/// Any peer may relay as many as it likes, also the same one again and again, so there is no line at
+/// the level info for them. Only the elected producer can sign one that gets such a line, once.
+#[test]
+fn a_relayed_momentum_that_is_refused_is_not_in_the_info_log() {
+    let f = node();
+    f.insert_momentums_to(3, 10);
+    let head = f.momentum_at(3);
+    let relay = |relayed| f.bridge.insert_relayed(relayed, &Vec::new).unwrap_err();
+    let mut wrong = child(&head, 10, &USER1).momentum.clone();
+    wrong.data = vec![1];
+    sign(&mut wrong, &USER1);
+    let wrong = Arc::new(DetailedMomentum::new(wrong, Vec::new()));
+    assert!(!relay(&wrong).is_side_chain_known_invalid());
+
+    let unelected = child(&head, 10, &USER2);
+    let gap = child(&child(&head, 10, &USER1).momentum, 10, &USER1);
+    let (known_invalid, logs) = SaveLogs::of(|| {
+        [&unelected, &gap, &wrong].map(|relayed| relay(relayed).is_side_chain_known_invalid())
+    });
+    assert_eq!(known_invalid, [false, false, true]);
+    assert!(logs.contains("rejected earlier"), "{logs}");
+    assert!(logs.lines().all(|l| l.contains("level=debug")), "{logs}");
+}
+
 /// The head may move to the parent of a relayed momentum after that turned out to be no child of
 /// it. The momentum is checked nevertheless (`TestRelayedMomentumIsCheckedBeforeItsBody`).
 #[test]

@@ -352,7 +352,7 @@ impl ChainBridgeImpl {
             .iter()
             .position(|detailed| self.rejected.has(detailed.momentum.hash))?;
         let identifier = momentums[index].momentum.identifier();
-        zinfo!(
+        zdebug!(
             target: targets::PROTOCOL,
             momentum_identifier = ?identifier,
             "batch carries a momentum rejected earlier, refusing before applying it"

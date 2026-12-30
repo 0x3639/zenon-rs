@@ -841,7 +841,7 @@ impl Inner {
             // Imported while it was queued, usually from the gossiped copy before it.
             return;
         }
-        zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), "Peer importing momentum");
+        zdebug!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), "Peer importing momentum");
         if let Err(err) = (self.cfg.import_block)(&detailed, requested) {
             if requested {
                 zinfo!(target: LOG, peer = %origin, momentum = height, hash = %Short(hash), reason = %err, "momentum import failed");
