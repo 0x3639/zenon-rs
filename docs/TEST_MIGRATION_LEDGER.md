@@ -3380,5 +3380,6 @@ The other 44 s of the start were one read of the whole history, 17 GiB, for the 
 | `indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have` | New. Counts the momentums that a start reads |
 | `indexes::time_index::tests::a_page_that_is_damaged_or_of_another_branch_is_made_again` | New |
 | `momentum_pool::tests::full_pages_of_timestamps_are_kept_beside_the_history` | New |
+| `chain::tests::a_database_that_can_not_be_closed_does_not_halt_the_chain` | New, for 43.1 |
 
 Mutations: nine more in `fast_start.json`.

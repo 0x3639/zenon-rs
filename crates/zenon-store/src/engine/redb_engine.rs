@@ -301,7 +301,11 @@ mod tests {
         let dir = ScratchDir::new("zenon_store_redb_close").unwrap();
         let mut engine = RedbEngine::open(dir.path(), 1 << 20).unwrap();
         engine.commit_batch(batch(1)).unwrap();
-        let open = || Database::open(dir.path().join(DB_FILE));
+        let open = || {
+            Builder::new()
+                .set_repair_callback(|repair| repair.abort())
+                .open(dir.path().join(DB_FILE))
+        };
         assert!(matches!(
             open(),
             Err(redb::DatabaseError::DatabaseAlreadyOpen)

@@ -674,6 +674,26 @@ mod tests {
         assert_eq!(started(with_file(), 1, top).1, 2 + PAGE + 3);
         assert_eq!(std::fs::read(&file).unwrap(), written);
 
+        // A first page that could not be written, and one that is not of this chain. The second one
+        // stays.
+        std::fs::remove_file(&file).unwrap();
+        let idx = started(TimestampIndex::new(), 1, PAGE).0;
+        push(
+            &TimestampIndex {
+                file: with_file().file,
+                ..idx
+            },
+            1,
+            PAGE + 1..=top,
+        );
+        assert_eq!(std::fs::read(&file).unwrap()[..PAGE_BYTES], [0; PAGE_BYTES]);
+        for _ in 0..2 {
+            assert_eq!(started(with_file(), 1, top).1, 2 + PAGE + 3);
+            assert_eq!(std::fs::read(&file).unwrap(), written);
+            std::fs::write(&file, written[PAGE_BYTES..].repeat(2)).unwrap();
+        }
+        std::fs::write(&file, &written).unwrap();
+
         // A rollback into the second page. What the file has is of the old branch until the page is
         // full again.
         let (idx, _) = started(with_file(), 1, top);
