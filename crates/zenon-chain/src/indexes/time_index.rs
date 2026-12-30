@@ -3,15 +3,20 @@
 //! Replaces `MomentumStore::get_momentum_before_time` disk `MomentumProto` binary searches
 //! (~15–24 DB reads) with a contiguous 1-based paged array (`65,536` timestamps/page, each as the
 //! seconds since the first one of its page) searched in RAM via `partition_point` (~40 ns). It
-//! holds the whole chain, so what a momentum takes in it counts: four bytes.
+//! holds the whole chain, so what a momentum takes in it counts: four bytes. A start takes the full
+//! pages from a file and reads only the momentums after them.
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use zenon_common::logs::targets;
 use zenon_common::sync::{lock_rank, RwLock};
 use zenon_common::types::{Hash, HashHeight};
+use zenon_common::zwarn;
 use zenon_nom::Momentum;
-use zenon_store::{FrontierView, PinnedStagedView};
+use zenon_store::{FrontierView, PinnedStagedView, StoreError};
 
+use super::time_file::{encode, TimestampFile};
 use crate::error::ChainError;
 
 /// Number of timestamps stored per heap-allocated page (`65,536 * 4B = 256 KiB`).
@@ -32,15 +37,15 @@ pub fn system_time_to_unix_nanos(t: SystemTime) -> i128 {
 }
 
 /// The timestamps of [`TIMESTAMP_PAGE_SIZE`] consecutive momentums.
-struct TimePage {
+pub(super) struct TimePage {
     /// Timestamp of the first one.
-    first: u64,
+    pub(super) first: u64,
     /// Seconds from `first` to each of them.
-    since_first: Box<[u32; TIMESTAMP_PAGE_SIZE]>,
+    pub(super) since_first: Box<[u32; TIMESTAMP_PAGE_SIZE]>,
 }
 
 impl TimePage {
-    fn starting_at(first: u64) -> Self {
+    pub(super) fn starting_at(first: u64) -> Self {
         Self {
             first,
             // Directly on the heap via Vec to avoid placing a 256 KiB array on the thread stack.
@@ -114,6 +119,23 @@ impl TimePages {
         Ok(())
     }
 
+    /// Appends a full page that ends with the momentum `last`.
+    fn push_page(&mut self, page: TimePage, last: Hash) {
+        self.pages.push(page);
+        self.len += TIMESTAMP_PAGE_SIZE as u64;
+        self.frontier_id = HashHeight::new(last, self.len);
+    }
+
+    /// The number of the last page and what the file has of it, if the page is full.
+    fn full_page(&self) -> Option<(u64, Vec<u8>)> {
+        let page = self.pages.last()?;
+        let is_full = self.len.is_multiple_of(TIMESTAMP_PAGE_SIZE as u64);
+        is_full.then(|| {
+            let number = self.pages.len() as u64 - 1;
+            (number, encode(page, self.frontier_id.hash))
+        })
+    }
+
     fn truncate_to_id(&mut self, target_id: HashHeight) {
         if target_id.height > self.len {
             return;
@@ -155,6 +177,7 @@ impl TimePages {
 /// Paged append-only momentum timestamp index protected by an `L6` leaf [`RwLock`].
 pub struct TimestampIndex {
     inner: RwLock<TimePages>,
+    file: Option<TimestampFile>,
 }
 
 impl Default for TimestampIndex {
@@ -169,6 +192,17 @@ impl TimestampIndex {
     pub fn new() -> Self {
         Self {
             inner: RwLock::with_rank(TimePages::new(), lock_rank::L6),
+            file: None,
+        }
+    }
+
+    /// Creates an empty [`TimestampIndex`] that keeps its full pages in a file in `dir`, for the
+    /// next bootstrap. It works without that file, too.
+    #[must_use]
+    pub fn with_file_in(dir: &Path) -> Self {
+        Self {
+            file: Some(TimestampFile::in_dir(dir)),
+            ..Self::new()
         }
     }
 
@@ -218,7 +252,26 @@ impl TimestampIndex {
     /// Appends momentum `id`'s Unix-second timestamp (`id.height` must equal `len() + 1`),
     /// atomically recording exact canonical `frontier_id = id` under the same `L6` write lock.
     pub fn push_with_hash(&self, id: HashHeight, timestamp_unix: u64) -> Result<(), ChainError> {
-        self.inner.write().push_next(id, timestamp_unix)
+        let mut inner = self.inner.write();
+        inner.push_next(id, timestamp_unix)?;
+        let full_page = self.file.as_ref().and_then(|_| inner.full_page());
+        drop(inner);
+        self.save(full_page);
+        Ok(())
+    }
+
+    fn save(&self, full_page: Option<(u64, Vec<u8>)>) {
+        let (Some(file), Some((number, page))) = (&self.file, full_page) else {
+            return;
+        };
+        if let Err(err) = file.write(number, &page) {
+            zwarn!(
+                target: targets::CHAIN,
+                reason = %err,
+                file = %file.path().display(),
+                "failed to store momentum timestamps, the next start has to read them again"
+            );
+        }
     }
 
     /// Truncates the index down to `target_height` (no-op if `target_height >= len()`),
@@ -285,90 +338,98 @@ impl TimestampIndex {
         self.inner.read().height_before_unix_nanos(target_nanos)
     }
 
-    /// Sequentially bootstraps `1..=frontier_height` from `view`'s `HeightLog` without holding
-    /// the `L6` lock during disk I/O, then atomically swaps the table in (recording the actual
-    /// momentum `HashHeight` read at `frontier_height`).
+    /// The timestamps of `1..=height`: whole pages from the file as far as they belong to this
+    /// chain, and the others out of the momentums that `read` has.
+    fn read_chain(
+        &self,
+        height: u64,
+        read: impl Fn(u64) -> Result<Option<Vec<u8>>, StoreError>,
+    ) -> Result<TimePages, ChainError> {
+        let momentum_at = |h| {
+            let bytes = read(h)?.ok_or_else(|| {
+                ChainError::Other(format!(
+                    "TimestampIndex bootstrap: missing momentum at height {h}"
+                ))
+            })?;
+            Ok::<_, ChainError>(Momentum::deserialize(&bytes)?)
+        };
+        let page_size = TIMESTAMP_PAGE_SIZE as u64;
+        let mut fresh = TimePages::new();
+        while fresh.len < height {
+            let page_end = fresh.len + page_size;
+            if let Some(file) = self
+                .file
+                .as_ref()
+                .filter(|_| fresh.len.is_multiple_of(page_size) && page_end <= height)
+            {
+                let last = momentum_at(page_end)?.hash;
+                if let Some(page) = file.read(fresh.pages.len() as u64, last) {
+                    fresh.push_page(page, last);
+                    continue;
+                }
+            }
+            let momentum = momentum_at(fresh.len + 1)?;
+            fresh.push_next(momentum.identifier(), momentum.timestamp_unix)?;
+            if self.file.is_some() {
+                self.save(fresh.full_page());
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// [`Self::read_chain`] of a chain that ends with `frontier_id`, and swaps the table in.
+    fn bootstrap_to(
+        &self,
+        frontier_id: HashHeight,
+        read: impl Fn(u64) -> Result<Option<Vec<u8>>, StoreError>,
+    ) -> Result<(), ChainError> {
+        let mut fresh = self.read_chain(frontier_id.height, read)?;
+        if frontier_id.height > 0 && fresh.frontier_id != frontier_id {
+            return Err(ChainError::Other(format!(
+                "TimestampIndex bootstrap: tip momentum {:?} does not match expected {frontier_id:?}",
+                fresh.frontier_id
+            )));
+        }
+        fresh.frontier_id = if frontier_id.height == 0 {
+            HashHeight::ZERO
+        } else {
+            frontier_id
+        };
+        *self.inner.write() = fresh;
+        Ok(())
+    }
+
+    /// Bootstraps `1..=frontier_height` from the file and `view`'s `HeightLog` without holding the
+    /// `L6` lock during disk I/O, then atomically swaps the table in (recording the actual momentum
+    /// `HashHeight` read at `frontier_height`).
     pub fn bootstrap_from_view(
         &self,
         view: &FrontierView,
         frontier_height: u64,
     ) -> Result<(), ChainError> {
-        let mut fresh = TimePages::new();
-        for h in 1..=frontier_height {
-            let bytes = view.read_momentum(h)?.ok_or_else(|| {
-                ChainError::Other(format!(
-                    "TimestampIndex bootstrap: missing momentum at height {h}"
-                ))
-            })?;
-            let momentum = Momentum::deserialize(&bytes)?;
-            fresh.push_next(momentum.identifier(), momentum.timestamp_unix)?;
-        }
+        let fresh = self.read_chain(frontier_height, |h| view.read_momentum(h))?;
         *self.inner.write() = fresh;
         Ok(())
     }
 
-    /// Sequentially bootstraps `1..=frontier_id.height` from `view`'s `HeightLog` without holding
+    /// Bootstraps `1..=frontier_id.height` from the file and `view`'s `HeightLog` without holding
     /// the `L6` lock during disk I/O, verifying the tip momentum matches exact `frontier_id`.
     pub fn bootstrap_from_view_id(
         &self,
         view: &FrontierView,
         frontier_id: HashHeight,
     ) -> Result<(), ChainError> {
-        let mut fresh = TimePages::new();
-        for h in 1..=frontier_id.height {
-            let bytes = view.read_momentum(h)?.ok_or_else(|| {
-                ChainError::Other(format!(
-                    "TimestampIndex bootstrap: missing momentum at height {h}"
-                ))
-            })?;
-            let momentum = Momentum::deserialize(&bytes)?;
-            fresh.push_next(momentum.identifier(), momentum.timestamp_unix)?;
-        }
-        if frontier_id.height > 0 && fresh.frontier_id != frontier_id {
-            return Err(ChainError::Other(format!(
-                "TimestampIndex bootstrap: tip momentum {:?} does not match expected {frontier_id:?}",
-                fresh.frontier_id
-            )));
-        }
-        fresh.frontier_id = if frontier_id.height == 0 {
-            HashHeight::ZERO
-        } else {
-            frontier_id
-        };
-        *self.inner.write() = fresh;
-        Ok(())
+        self.bootstrap_to(frontier_id, |h| view.read_momentum(h))
     }
 
-    /// Sequentially bootstraps `1..=frontier_id.height` from a pinned staged view (reading
+    /// Bootstraps `1..=frontier_id.height` from the file and a pinned staged view (reading
     /// `B_staging -> B_frozen -> FrontierView` without requiring a synchronous `drain()`).
     pub fn bootstrap_from_pinned_id(
         &self,
         view: &PinnedStagedView,
         frontier_id: HashHeight,
     ) -> Result<(), ChainError> {
-        let mut fresh = TimePages::new();
-        for h in 1..=frontier_id.height {
-            let bytes = view.read_momentum(h)?.ok_or_else(|| {
-                ChainError::Other(format!(
-                    "TimestampIndex bootstrap: missing momentum at height {h}"
-                ))
-            })?;
-            let momentum = Momentum::deserialize(&bytes)?;
-            fresh.push_next(momentum.identifier(), momentum.timestamp_unix)?;
-        }
-        if frontier_id.height > 0 && fresh.frontier_id != frontier_id {
-            return Err(ChainError::Other(format!(
-                "TimestampIndex bootstrap: tip momentum {:?} does not match expected {frontier_id:?}",
-                fresh.frontier_id
-            )));
-        }
-        fresh.frontier_id = if frontier_id.height == 0 {
-            HashHeight::ZERO
-        } else {
-            frontier_id
-        };
-        *self.inner.write() = fresh;
-        Ok(())
+        self.bootstrap_to(frontier_id, |h| view.read_momentum(h))
     }
 }
 
@@ -377,6 +438,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::indexes::test_util::TestStore;
+    use crate::indexes::time_file::PAGE_BYTES;
+    use zenon_common::fs_lock::ScratchDir;
     use zenon_common::types::{Hash, HashHeight};
     use zenon_store::{MomentumCommitInput, Patch};
     use zenon_testkit::{check_prop, prop_assert_eq};
@@ -511,6 +574,117 @@ mod tests {
         idx.push(page + 1, last + 100);
         assert_eq!(idx.timestamp_at(page + 1), Some(last + 100));
         assert_eq!(idx.timestamp_at(page), Some(last));
+    }
+
+    const PAGE: u64 = TIMESTAMP_PAGE_SIZE as u64;
+
+    /// The chain `branch`, which has the first `PAGE + 10` momentums in common with the others.
+    fn momentum_of(branch: u8, height: u64) -> Momentum {
+        let branch = if height > PAGE + 10 { branch } else { 0 };
+        let mut hash = [branch; 32];
+        hash[..8].copy_from_slice(&height.to_le_bytes());
+        Momentum {
+            version: 1,
+            height,
+            hash: Hash(hash),
+            timestamp_unix: 1_700_000_000 + height * (10 + u64::from(branch)),
+            ..Default::default()
+        }
+    }
+
+    /// An index that has started on the first `height` momentums of `branch`, and how many of them
+    /// it has read for that.
+    fn started(idx: TimestampIndex, branch: u8, height: u64) -> (TimestampIndex, u64) {
+        let reads = std::cell::Cell::new(0);
+        idx.bootstrap_to(momentum_of(branch, height).identifier(), |h| {
+            reads.set(reads.get() + 1);
+            Ok(Some(momentum_of(branch, h).serialize().unwrap()))
+        })
+        .unwrap();
+        assert_eq!(idx.frontier_id(), momentum_of(branch, height).identifier());
+        for h in 1..=height {
+            assert_eq!(
+                idx.timestamp_at(h),
+                Some(momentum_of(branch, h).timestamp_unix)
+            );
+        }
+        (idx, reads.get())
+    }
+
+    fn push(idx: &TimestampIndex, branch: u8, heights: std::ops::RangeInclusive<u64>) {
+        for momentum in heights.map(|h| momentum_of(branch, h)) {
+            idx.push_with_hash(momentum.identifier(), momentum.timestamp_unix)
+                .unwrap();
+        }
+    }
+
+    /// The momentums are 17 GiB of history on Alphanet, so a start reads the last one of each full
+    /// page, and those after the last full page.
+    #[test]
+    fn a_start_reads_only_what_the_file_does_not_have() {
+        let dir = ScratchDir::new("zenon-timestamps").unwrap();
+        let file = dir.path().join("timestamps.dat");
+        let with_file = || TimestampIndex::with_file_in(dir.path());
+        let top = 2 * PAGE + 3;
+
+        // As in the first sync.
+        let synced = with_file();
+        push(&synced, 1, 1..=PAGE - 1);
+        assert!(!file.exists());
+        push(&synced, 1, PAGE..=top);
+        let written = std::fs::read(&file).unwrap();
+        assert_eq!(written.len(), 2 * PAGE_BYTES);
+        let (idx, reads) = started(with_file(), 1, top);
+        assert_eq!(reads, 2 + 3);
+        // It goes on from there.
+        push(&idx, 1, top + 1..=3 * PAGE);
+        assert_eq!(started(with_file(), 1, 3 * PAGE).1, 3);
+        assert_eq!(started(with_file(), 1, 3 * PAGE - 1).1, 2 + PAGE - 1);
+
+        // The first start of a version that has the file.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(started(with_file(), 1, top).1, 2 + top);
+        assert_eq!(std::fs::read(&file).unwrap(), written);
+
+        // Nothing depends on the file.
+        assert_eq!(started(TimestampIndex::new(), 1, top).1, top);
+        let nowhere = TimestampIndex::with_file_in(&dir.path().join("nowhere"));
+        push(&started(nowhere, 1, PAGE - 1).0, 1, PAGE..=PAGE + 1);
+    }
+
+    #[test]
+    fn a_page_that_is_damaged_or_of_another_branch_is_made_again() {
+        let dir = ScratchDir::new("zenon-timestamps-pages").unwrap();
+        let file = dir.path().join("timestamps.dat");
+        let with_file = || TimestampIndex::with_file_in(dir.path());
+        let top = 2 * PAGE + 3;
+        push(&with_file(), 1, 1..=top);
+        let written = std::fs::read(&file).unwrap();
+
+        // In the first page and in the second: the hash, the first timestamp, the last one, the sum.
+        for at in [0, 32, 2 * PAGE_BYTES - 5, 2 * PAGE_BYTES - 1] {
+            let mut damaged = written.clone();
+            damaged[at] ^= 1;
+            std::fs::write(&file, damaged).unwrap();
+            assert_eq!(started(with_file(), 1, top).1, 2 + PAGE + 3, "byte {at}");
+            assert_eq!(std::fs::read(&file).unwrap(), written);
+        }
+        // A crash while the second page was written.
+        std::fs::write(&file, &written[..PAGE_BYTES + 100]).unwrap();
+        assert_eq!(started(with_file(), 1, top).1, 2 + PAGE + 3);
+        assert_eq!(std::fs::read(&file).unwrap(), written);
+
+        // A rollback into the second page. What the file has is of the old branch until the page is
+        // full again.
+        let (idx, _) = started(with_file(), 1, top);
+        idx.truncate_to_id(momentum_of(1, PAGE + 20).identifier());
+        idx.truncate_to_id(momentum_of(1, PAGE + 10).identifier());
+        push(&idx, 2, PAGE + 11..=2 * PAGE - 1);
+        assert_eq!(std::fs::read(&file).unwrap(), written);
+        push(&idx, 2, 2 * PAGE..=top);
+        assert_eq!(started(with_file(), 2, top).1, 2 + 3);
+        assert_eq!(started(with_file(), 1, top).1, 2 + PAGE + 3);
+        assert_eq!(std::fs::read(&file).unwrap(), written);
     }
 
     #[test]

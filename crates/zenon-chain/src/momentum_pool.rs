@@ -177,6 +177,7 @@ impl MomentumPool {
         let staged_view = store.shared_staged_view();
         let rollback_cache = store.rollback_cache();
         let sporks = Arc::new(SporkIndex::new(Arc::clone(&params)));
+        let timestamps = TimestampIndex::with_file_in(store.height_log().dir());
         Arc::new(Self {
             store: Mutex::with_rank(store, lock_rank::L5),
             write_once,
@@ -189,7 +190,7 @@ impl MomentumPool {
             chain_cache,
             events: Arc::new(MomentumEventHub::new()),
             sporks,
-            timestamps: Arc::new(TimestampIndex::new()),
+            timestamps: Arc::new(timestamps),
             delegations: Arc::new(DelegationIndex::new()),
         })
     }
@@ -2777,6 +2778,44 @@ mod tests {
                 .identifier(),
             test_hash_height(3)
         );
+    }
+
+    #[test]
+    fn full_pages_of_timestamps_are_kept_beside_the_history() {
+        let dir = TempDir::new("timestamps_file");
+        let file = dir.0.join("history/timestamps.dat");
+        let page = crate::indexes::TIMESTAMP_PAGE_SIZE as u64;
+        let mut store = VersionedStore::open_redb(&dir.0, StoreConfig::default()).unwrap();
+        for h in 1..page {
+            let momentum = make_tx(h, MomentumContent::default(), Patch::new()).momentum;
+            let proto = momentum.serialize().unwrap();
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    momentum.identifier(),
+                    proto,
+                    Patch::new(),
+                ))
+                .unwrap();
+        }
+        let pool = new_momentum_pool(store, "redb", None);
+        pool.bootstrap_indexes().unwrap();
+        assert!(!file.exists());
+        pool.add_momentum_transaction(
+            &InsertGuard::standalone("the last one of the page"),
+            make_tx(page, MomentumContent::default(), Patch::new()),
+        )
+        .unwrap();
+        assert!(file.exists());
+        pool.stop().unwrap();
+
+        // A start makes the file where there is none.
+        std::fs::remove_file(&file).unwrap();
+        drop(pool);
+        let store = VersionedStore::open_redb(&dir.0, StoreConfig::default()).unwrap();
+        let pool = new_momentum_pool(store, "redb", None);
+        pool.bootstrap_indexes().unwrap();
+        assert!(file.exists());
+        assert_eq!(pool.timestamp_index().frontier_id(), test_hash_height(page));
     }
 
     #[test]

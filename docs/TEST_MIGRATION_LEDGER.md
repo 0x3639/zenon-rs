@@ -3366,3 +3366,19 @@ The first start with a data directory of an earlier version still takes as long 
 | `batch_committer::tests::stop_closes_the_backend_after_the_last_commit` | New |
 
 Mutations: `fast_start.json` is new, with five entries.
+
+### 43.2 The Timestamps Come From A File
+
+The other 44 s of the start were one read of the whole history, 17 GiB, for the timestamps in the `TimestampIndex`. Its full pages are in `nom/history/timestamps.dat` now, 60 MiB. A start reads that file, one momentum per page, and the momentums after the last full page.
+
+- A page is written when it gets full, in a sync, at the tip and at a start that did not find it. That is once in 65,536 momentums, so nothing is written when the node stops.
+- A page has the hash of the momentum that it ends with. It counts only if the chain has this momentum at that height. The hash of a momentum covers its timestamp and the hash of the one before, so then all of the page is of this chain. After a rollback, or a crash while a page was written, the page is made again from the history. So the file is not synced, and a node without it works as before.
+- The answers of `ledger.getMomentumBeforeTime` for 4,916 times are those of the node before the change: the ends of all 227 pages, 4,000 random times, and those before the first momentum and after the last.
+
+| Test in `zenon-chain` | Change |
+|---|---|
+| `indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have` | New. Counts the momentums that a start reads |
+| `indexes::time_index::tests::a_page_that_is_damaged_or_of_another_branch_is_made_again` | New |
+| `momentum_pool::tests::full_pages_of_timestamps_are_kept_beside_the_history` | New |
+
+Mutations: nine more in `fast_start.json`.
