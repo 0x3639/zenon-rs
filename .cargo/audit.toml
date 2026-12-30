@@ -2,10 +2,6 @@
 # now, for the reason that is given, and goes when the dependency can be updated.
 [advisories]
 ignore = [
-    # curve25519-dalek 4.1.3, wrong results of its AVX-512 code. A stable compiler, with which the CI
-    # tests and builds the releases, leaves that code out. Do not build znnd with a nightly one: on
-    # a CPU with AVX-512 IFMA it could refuse a valid signature.
-    "RUSTSEC-2026-0620",
     # crypto-bigint 0.5.5 (k256 0.13), operations whose time may depend on a secret. A node gives k256
     # its network key, for each connection and discovery packet, and the one-time keys of the old
     # transport. Neither holds funds or signs momentums: accounts and pillars have Ed25519 keys. No
