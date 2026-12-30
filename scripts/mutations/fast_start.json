@@ -1,0 +1,42 @@
+[
+  {
+    "name": "fast_start_commits_leave_a_repair_to_the_next_start",
+    "file": "crates/zenon-store/src/engine/redb_engine.rs",
+    "find": "    tx.set_quick_repair(true);\n",
+    "replace": "",
+    "package": "zenon-store",
+    "test": "engine::redb_engine::tests::a_start_after_a_crash_repairs_nothing"
+  },
+  {
+    "name": "fast_start_engine_stays_open",
+    "file": "crates/zenon-store/src/engine/redb_engine.rs",
+    "find": "let db = self.db.write().take();",
+    "replace": "let db: Option<Database> = None;",
+    "package": "zenon-store",
+    "test": "engine::redb_engine::tests::a_closed_engine_has_let_go_of_the_file"
+  },
+  {
+    "name": "fast_start_stop_leaves_the_backend_open",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "let close_res = self.backend.close();",
+    "replace": "let close_res = Ok(());",
+    "package": "zenon-store",
+    "test": "batch_committer::tests::stop_closes_the_backend_after_the_last_commit"
+  },
+  {
+    "name": "fast_start_stop_hides_a_failed_close",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "drain_res.and(close_res)",
+    "replace": "close_res.and(Ok(())).or(Ok(())).and(drain_res)",
+    "package": "zenon-store",
+    "test": "batch_committer::tests::stop_closes_the_backend_after_the_last_commit"
+  },
+  {
+    "name": "fast_start_a_failed_close_hides_lost_momentums",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "drain_res.and(close_res)",
+    "replace": "close_res.and(drain_res)",
+    "package": "zenon-store",
+    "test": "batch_committer::tests::stop_closes_the_backend_after_the_last_commit"
+  }
+]

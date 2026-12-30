@@ -3000,8 +3000,9 @@ impl VersionedStore {
     }
 
     /// Drains all staged/in-flight batches (unless a fatal error is latched!), cleanly shuts
-    /// down the Stage-5 flusher thread, and revokes every live [`FrontierView`]/[`HistoricalView`]
-    /// and [`HeightLog`] handle so subsequent reads return [`StoreError::Closed`] (B2).
+    /// down the Stage-5 flusher thread, revokes every live [`FrontierView`]/[`HistoricalView`]
+    /// and [`HeightLog`] handle so subsequent reads return [`StoreError::Closed`] (B2), and closes
+    /// the [`StateBackend`]. The process may end after that without dropping the store.
     pub fn stop(&mut self) -> Result<(), StoreError> {
         if self.stopped {
             self.closed.store(true, AtomicOrdering::Release);
@@ -3036,7 +3037,8 @@ impl VersionedStore {
         // cross-fork data if the same directory is reopened in-process!
         self.closed.store(true, AtomicOrdering::Release);
         self.height_log.close();
-        drain_res
+        let close_res = self.backend.close();
+        drain_res.and(close_res)
     }
 }
 
@@ -4741,6 +4743,68 @@ mod tests {
             Some(b"v".as_slice())
         );
         reopened.stop().unwrap();
+    }
+
+    /// Whoever stops the store may end the process without dropping it.
+    #[test]
+    fn stop_closes_the_backend_after_the_last_commit() {
+        struct Backend {
+            inner: MemEngine,
+            commit_fails: bool,
+            close_fails: bool,
+            log: Mutex<Vec<&'static str>>,
+        }
+
+        impl StateBackend for Backend {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                self.inner.snapshot()
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                self.log.lock().unwrap().push("commit");
+                if self.commit_fails {
+                    return Err(StoreError::Io(std::io::Error::other("no commit")));
+                }
+                self.inner.commit_batch(batch)
+            }
+            fn close(&self) -> Result<(), StoreError> {
+                self.log.lock().unwrap().push("close");
+                if self.close_fails {
+                    return Err(StoreError::Io(std::io::Error::other("no close")));
+                }
+                Ok(())
+            }
+        }
+
+        for (commit_fails, close_fails, want) in [
+            (false, false, None),
+            (false, true, Some("no close")),
+            (true, false, Some("no commit")),
+            (true, true, Some("no commit")),
+        ] {
+            let tmp = TempDir::new("stop_closes_the_backend");
+            let backend = Arc::new(Backend {
+                inner: MemEngine::new(),
+                commit_fails,
+                close_fails,
+                log: Mutex::default(),
+            });
+            let mut store = VersionedStore::from_parts(
+                Arc::clone(&backend) as Arc<dyn StateBackend>,
+                Arc::new(HeightLog::open(&tmp.path).unwrap()),
+                StoreConfig::default(),
+            )
+            .unwrap();
+            let first = MomentumCommitInput::nom_only(mk_hh(1, 1), b"m1".to_vec(), Patch::new());
+            store.stage_momentum(first).unwrap();
+
+            let err = store.stop().err().map(|err| err.to_string());
+            match (&err, want) {
+                (None, None) => {}
+                (Some(err), Some(want)) => assert!(err.contains(want), "{err}"),
+                _ => panic!("{err:?} and not {want:?}"),
+            }
+            assert_eq!(*backend.log.lock().unwrap(), ["commit", "close"]);
+        }
     }
 
     #[test]

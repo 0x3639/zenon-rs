@@ -3345,3 +3345,24 @@ The Go side of `mixed_testnet_fuzzer` is built from `0839de28` now. Phase 6 has 
 ### 42.5 The Execution Comparison
 
 `tools/go-oracle/execdiff` compares with `0839de28` now. With the older reference, 31 of the 578 chains came to a batch with an early momentum of the elected producer, for which it still blames a peer. Now both nodes refuse it and blame nobody. In the five files of `testdata/execution_chains/` only the reference has changed. `selftest.py` has two new expectations: `batch-from-the-future` is refused by Go and not held against a peer, and `batch-refused-otherwise` alters the third refused batch, because the first two are early ones now. Each run of `-mode sync` ends with momentums whose timestamp no clock will ever show, by every pillar. Both nodes excuse the elected one and blame the server of any other, and a change to the Go code (`distant-slot-has-no-producer`) is found by it. The vectors of `tools/go-oracle` are still those of `5bc3368`. Made with `0839de28`, all 14 files are the same but for the name of the commit.
+
+## 43. A Fast Start (`fix/slow-start`)
+
+A node at the height 14,921,925 of the main network took 164 to 171 s from its start to its first answer. go-zenon-v1 takes 8.4 to 8.8 s. It is 0.5 s now, on the same Mac, also after a `kill -9`.
+
+The first start with a data directory of an earlier version still takes as long as before, once.
+
+### 43.1 The Database Needs No Repair
+
+`redb` marks its file as open. If it finds the mark at a start, it verifies the checksums of the whole file and looks for the pages in use, 125 s of the 169 s. The mark goes when the `Database` is closed or dropped, and a node that stopped did neither: its process ended while the engine was still there. So every start was one after a crash.
+
+- `VersionedStore::stop` closes the engine after the last commit (`StateBackend::close`). That also gives the free space at the end of `state.db` back, 8.0 GiB became 6.2 GiB. If it fails, the stop fails with that error, unless there is an earlier one.
+- Every commit stores the pages in use (`set_quick_repair`), which `redb` then trusts after a crash. Measured with 100 commits like those at the tip on that database: 1,252 KiB written per commit instead of 171, and 8.9 ms instead of 4.1 ms. At one momentum in 10 s that is 9 GB a day. A rollback of 10,000 momentums took 42.0 and 42.8 s, before 41.9 s.
+
+| Test in `zenon-store` | Change |
+|---|---|
+| `engine::redb_engine::tests::a_start_after_a_crash_repairs_nothing` | New. Copies the file of an open engine after each commit, and opens it with a repair that is refused |
+| `engine::redb_engine::tests::a_closed_engine_has_let_go_of_the_file` | New |
+| `batch_committer::tests::stop_closes_the_backend_after_the_last_commit` | New |
+
+Mutations: `fast_start.json` is new, with five entries.
