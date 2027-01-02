@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use zenon_common::logs::SaveLogs;
+
 use super::test_util::{call, eventually, hash, momentum, peer, Env};
-use super::{Refusal, MAX_RELAYED_PER_PEER};
+use super::{Fetched, Refusal, MAX_RELAYED_PER_PEER};
 use crate::error::ProtocolError;
 
 /// Holds every import until the test decides how it ends. The receiver gets whether the momentum
@@ -145,4 +147,20 @@ async fn gossiped_momentums_are_capped_per_peer() {
     e.f.stop().await;
     let s = e.f.inner.state.lock();
     assert!(s.relayed.is_empty() && s.children.is_empty());
+}
+
+/// Any peer may send as many as it likes, whatever is wrong with them, so they write nothing at the
+/// level info. go-zenon-v1 has a debug line for one that fails (`relayFailed`).
+#[tokio::test]
+async fn a_gossiped_momentum_that_fails_is_not_in_the_info_log() {
+    let e = Env::with_import(Arc::new(|_, _| altered()));
+    let gossiped = Fetched {
+        origin: (&*peer(1)).into(),
+        detailed: e.child(hash(1)),
+        requested: false,
+    };
+    let ((), logs) = SaveLogs::of(|| e.f.inner.import_one(gossiped));
+    assert_eq!(e.relay_failures.lock().unwrap().len(), 1);
+    assert!(logs.contains("relayed momentum not imported"), "{logs}");
+    assert!(logs.lines().all(|l| l.contains("level=debug")), "{logs}");
 }

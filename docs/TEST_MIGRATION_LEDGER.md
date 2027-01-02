@@ -3294,6 +3294,8 @@ Follows go-zenon-v1 PR #239 (`0839de28`). `go-zenon` up to v0.0.10 forwards a mo
 - For this, the producer is looked up at whatever time a momentum claims, also at one that `SystemTime` can't say. `ElectionManager::slot_producer_at` counts in seconds of 64 bits that saturate, as `election.Ticker` does. Through `SystemTime` the lookup would fail from about the year 292 billion on. A failure is held against nobody, so any peer could then keep a node in a sync that never ends.
 - A copy of a momentum that the node has by the time of the import does not count as imported (`ErrBatchAlreadyCanonical`). Nobody looks at such a copy, and we passed it on to our peers, even if its signature had been altered. go-zenon-v1 did not do that before PR #239 either.
 
+A peer may pass on as many wrong momentums as it likes now, so there is no line at the level info for them. Two were left after `fix/gossip-relay-attribution` and are debug lines since `fix/msrv-and-relay-log`: that a momentum is about to be imported, before anything of it was checked, and that one was refused before. go-zenon-v1 has neither. One that `check_relayed` refuses gets no such line either, even if the elected producer signed it, for example with the time of its parent. One that passes, so that the elected producer did sign it, can still cause one when the import refuses it: `momentum refused before execution`, for each copy unless the bridge remembers the hash as refused (`decided_by_hash`).
+
 The head can move between the check and the insert lock. If it moves to the parent of the momentum, that is checked under the lock. If it moves away from the parent, the import finds out that the momentum does not fit. That also holds if the parent is gone when the producer is looked up, which reads the chain anew.
 
 ### 42.2 Bend
@@ -3314,9 +3316,9 @@ Four new laws of `sync_reorg`, with 14 mutants. No law was changed.
 | Test in `zenon-protocol` | Change |
 |---|---|
 | `chain_bridge::tests::relay_network::*` (10) | New. `internal/protocol/gossip_relay_test.go`, the part with a network: a node with a real chain between peers, in the time of the runtime. `an_early_momentum_does_not_hide_one_on_another_fork` and `only_a_relayed_momentum_has_its_producer_checked_first` are our own |
-| `chain_bridge::tests::relayed_momentum::*` (11) | New. The same file, the part about the import; `a_side_chain_with_an_early_tail_keeps_what_is_due` and `an_extension_keeps_what_came_before_the_failure` are what PR #239 changed in `reorg_a4_c34_test.go`. `a_copy_of_a_momentum_that_is_there_is_not_imported`, `the_parent_of_a_relayed_momentum_may_go_while_it_is_checked` and `no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger`, which has the real elections, are our own. The crate has the feature `test-hooks` of `zenon-chain` for its tests now |
+| `chain_bridge::tests::relayed_momentum::*` (12) | New. The same file, the part about the import; `a_side_chain_with_an_early_tail_keeps_what_is_due` and `an_extension_keeps_what_came_before_the_failure` are what PR #239 changed in `reorg_a4_c34_test.go`. `a_copy_of_a_momentum_that_is_there_is_not_imported`, `the_parent_of_a_relayed_momentum_may_go_while_it_is_checked` and `no_timestamp_is_so_far_ahead_that_it_excuses_a_stranger`, which has the real elections, are our own. The crate has the feature `test-hooks` of `zenon-chain` for its tests now. `a_relayed_momentum_that_is_refused_is_not_in_the_info_log` came with the debug lines of 42.1 and failed before |
 | `downloader::tests::relay_test::*` (8) | New. The part about sessions; `a_rejected_relay_does_not_end_the_session_quietly` is our own |
-| `fetcher::relay_tests::*` (3) | New. The part about the queue |
+| `fetcher::relay_tests::*` (4) | New. The part about the queue; `a_gossiped_momentum_that_fails_is_not_in_the_info_log` came with the debug lines of 42.1 and failed before |
 | `peer::tests::passing_on_a_momentum_moves_the_head_to_its_parent` | New. `TestProtocolPeerSetRelayed` |
 | `chain_bridge::tests::what_the_hash_does_not_decide_is_not_remembered` | The honest momentum that is ahead of the clock is held against nobody. It quarantined its sender |
 | `tests::handler_lifecycle_test::fetcher_verdict_quarantines_the_deliverer` | Only the peer that was asked is quarantined. The one that passed the same momentum on was before, and is kept now |
@@ -3331,7 +3333,7 @@ Four new laws of `sync_reorg`, with 14 mutants. No law was changed.
 | `the_producer_of_a_slot_is_the_one_of_the_schedule` | New. Each slot of eight ticks, against `election_by_tick_at` |
 | `extreme_ticks_and_untrusted_timestamps_do_not_panic` | Was `…_return_error_without_panicking`. The two momentums lie between slots, so nobody is elected for them, as in go-zenon-v1. The test wanted an error of the lookup |
 
-Mutations: `gossip_relay.json` is new, with 58 entries, seven of them against the comparison with the model. One of `gossip.json` and one of `p3.json` have a new anchor.
+Mutations: `gossip_relay.json` is new, with 60 entries, seven of them against the comparison with the model. One of `gossip.json` and one of `p3.json` have a new anchor.
 
 ### 42.4 The Hostile Peer Of The Mixed Network
 

@@ -518,7 +518,8 @@ impl Supervisor {
         self.with_block_context_for(addr, prev, ma, |context| {
             self.set_block_plasma(context, &mut template)?;
             let frontier_store = frontier_store_dyn(self.chain_ref());
-            let doing = format_args!("generating autoreceive block {:?}", send_block.header());
+            let header = send_block.header();
+            let doing = format_args!("generating autoreceive block {header:?}");
             let (mut block, method_err) = run_vm(doing, || {
                 Vm::new(context, frontier_store).generate_embedded_receive(template.from_block_hash)
             })?;

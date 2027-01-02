@@ -1555,7 +1555,7 @@ mod tests {
             bytes: g.bytes(0..=32),
             text: g.ascii_string(0..=24),
             vec: g.vec_of(1..=12, |g| (g.u16(), g.bool())),
-            picked: g.one_of(CHOICES),
+            picked: g.one_of::<&str>(CHOICES),
         };
 
         for seed in 0..200u64 {
