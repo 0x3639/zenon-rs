@@ -16,6 +16,7 @@ use zenon_common::types::{Address, ADDRESS_SIZE};
 
 pub mod delegation_index;
 pub mod spork_index;
+mod time_file;
 pub mod time_index;
 
 pub use delegation_index::{

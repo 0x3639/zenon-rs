@@ -1,0 +1,114 @@
+[
+  {
+    "name": "fast_start_commits_leave_a_repair_to_the_next_start",
+    "file": "crates/zenon-store/src/engine/redb_engine.rs",
+    "find": "    tx.set_quick_repair(true);\n",
+    "replace": "",
+    "package": "zenon-store",
+    "test": "engine::redb_engine::tests::a_start_after_a_crash_repairs_nothing"
+  },
+  {
+    "name": "fast_start_engine_stays_open",
+    "file": "crates/zenon-store/src/engine/redb_engine.rs",
+    "find": "let db = self.db.write().take();",
+    "replace": "let db: Option<Database> = None;",
+    "package": "zenon-store",
+    "test": "engine::redb_engine::tests::a_closed_engine_has_let_go_of_the_file"
+  },
+  {
+    "name": "fast_start_stop_leaves_the_backend_open",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "let close_res = self.backend.close();",
+    "replace": "let close_res = Ok(());",
+    "package": "zenon-store",
+    "test": "batch_committer::tests::stop_closes_the_backend_after_the_last_commit"
+  },
+  {
+    "name": "fast_start_stop_hides_a_failed_close",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "drain_res.and(close_res)",
+    "replace": "close_res.and(Ok(())).or(Ok(())).and(drain_res)",
+    "package": "zenon-store",
+    "test": "batch_committer::tests::stop_closes_the_backend_after_the_last_commit"
+  },
+  {
+    "name": "fast_start_a_failed_close_hides_lost_momentums",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "drain_res.and(close_res)",
+    "replace": "close_res.and(drain_res)",
+    "package": "zenon-store",
+    "test": "batch_committer::tests::stop_closes_the_backend_after_the_last_commit"
+  },
+  {
+    "name": "fast_start_pages_of_another_branch_are_taken",
+    "file": "crates/zenon-chain/src/indexes/time_file.rs",
+    "find": "hash != last.0 || crc",
+    "replace": "crc",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_page_that_is_damaged_or_of_another_branch_is_made_again"
+  },
+  {
+    "name": "fast_start_damaged_pages_are_taken",
+    "file": "crates/zenon-chain/src/indexes/time_file.rs",
+    "find": " || crc != crc32c(&bytes[..CRC_AT]).to_le_bytes()",
+    "replace": "",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_page_that_is_damaged_or_of_another_branch_is_made_again"
+  },
+  {
+    "name": "fast_start_a_sync_writes_no_page",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "        self.save(full_page);\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have"
+  },
+  {
+    "name": "fast_start_a_start_writes_no_page",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "                self.save(fresh.full_page());\n",
+    "replace": "",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have"
+  },
+  {
+    "name": "fast_start_a_page_is_written_before_it_is_full",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "is_full.then(||",
+    "replace": "(is_full || self.len + 1 == TIMESTAMP_PAGE_SIZE as u64).then(||",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have"
+  },
+  {
+    "name": "fast_start_the_last_page_is_read_from_the_history",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "&& page_end <= height)",
+    "replace": "&& page_end < height)",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have"
+  },
+  {
+    "name": "fast_start_all_pages_go_to_the_same_place",
+    "file": "crates/zenon-chain/src/indexes/time_file.rs",
+    "find": "        file.seek(SeekFrom::Start(number * PAGE_BYTES as u64))?;",
+    "replace": "        file.seek(SeekFrom::Start(number.min(0) * PAGE_BYTES as u64))?;",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have"
+  },
+  {
+    "name": "fast_start_a_write_forgets_the_other_pages",
+    "file": "crates/zenon-chain/src/indexes/time_file.rs",
+    "find": ".truncate(false)",
+    "replace": ".truncate(true)",
+    "package": "zenon-chain",
+    "test": "indexes::time_index::tests::a_start_reads_only_what_the_file_does_not_have"
+  },
+  {
+    "name": "fast_start_the_pool_has_no_file",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "TimestampIndex::with_file_in(store.height_log().dir())",
+    "replace": "TimestampIndex::new()",
+    "package": "zenon-chain",
+    "test": "momentum_pool::tests::full_pages_of_timestamps_are_kept_beside_the_history"
+  }
+]

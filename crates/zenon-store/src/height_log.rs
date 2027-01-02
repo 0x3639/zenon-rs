@@ -498,6 +498,11 @@ impl HeightLog {
         Ok(())
     }
 
+    /// The directory of its files.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Current durable tip (0 = empty).
     pub fn tip_height(&self) -> u64 {
         self.tip.load(Ordering::Acquire)

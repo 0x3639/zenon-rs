@@ -152,6 +152,13 @@ pub trait StateBackend: Send + Sync + 'static {
     fn commit_tx_id(&self) -> Result<u64, StoreError> {
         Ok(self.snapshot()?.tx_id())
     }
+
+    /// Ends the use of the files, if there are any. After that everything else fails with
+    /// [`StoreError::Closed`], the reads of a snapshot at the latest where they need a file. What
+    /// has been committed stays, also if this fails.
+    fn close(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// Smallest key strictly greater than every key prefixed by `prefix`, or `None` (unbounded)

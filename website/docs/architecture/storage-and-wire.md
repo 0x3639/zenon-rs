@@ -25,6 +25,7 @@ Consensus compatibility with `go-zenon-v1` requires exact byte-level parity acro
 - **Exact `PatchHash` / `ChangesHash` parity:** Every state transition encodes its KV mutation batch in the exact `goleveldb.Batch.Dump()` byte format before hashing, so `changesHash` values match on every momentum and account block. `ChangesHash` is computed from the in-memory overlay before anything reaches disk.
 - **Exact KV key prefixes:** All logical key layouts are preserved, including little-endian epoch keys for `RewardDepositHistory` and `PillarEpochHistory`.
 - **Legacy data directories:** v2 cannot read the stores of go-zenon-v1 (Pebble), go-zenon (LevelDB) or zenon-rs v1 (`fjall`). `legacy_db::check_data_dir` (in `zenon-node`) inspects `nom/`, `cache/`, `consensus/` and `network/` before any store file is created and refuses to start when it finds one of them without a v2 store.
+- **Start:** a start takes about as long after a crash as after a normal stop. Every `redb` commit also stores which pages of `state.db` are in use, so nothing has to be repaired. The timestamps of all momentums come from `nom/history/timestamps.dat`; a page of it that is missing, damaged or of another branch is made again from the `HeightLog`.
 - **Crash safety:** `crates/zenon-store/tests/sigkill_chaos.rs` kills writer processes with `SIGKILL` mid-commit and checks that the reopened store has no corrupt superblocks or `HeightLog` CRC errors and matches the committed state byte for byte.
 
 ## Stack-Safe Wire Decoders
