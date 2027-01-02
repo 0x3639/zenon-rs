@@ -365,7 +365,8 @@ fn a_relayed_momentum_that_can_not_be_next_is_not_looked_at() {
 }
 
 /// Any peer may relay as many as it likes, also the same one again and again, so there is no line at
-/// the level info for them. Only the elected producer can sign one that gets such a line, once.
+/// the level info for one that is not signed by the elected producer, leaves a gap to the head or
+/// was refused before.
 #[test]
 fn a_relayed_momentum_that_is_refused_is_not_in_the_info_log() {
     let f = node();
