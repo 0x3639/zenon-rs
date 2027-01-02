@@ -1219,6 +1219,40 @@ mod tests {
         assert!(chain.get_frontier_momentum_store().is_none());
     }
 
+    /// Every momentum is stored by then, so nothing is uncertain.
+    #[test]
+    fn a_database_that_can_not_be_closed_does_not_halt_the_chain() {
+        struct FailingClose(MemEngine);
+
+        impl StateBackend for FailingClose {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                self.0.snapshot()
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                self.0.commit_batch(batch)
+            }
+            fn close(&self) -> Result<(), StoreError> {
+                Err(StoreError::Io(std::io::Error::other("no close")))
+            }
+        }
+
+        let dir = TempDir::new("stop_close_fails");
+        let store = VersionedStore::from_parts_in_dir(
+            Arc::new(FailingClose(MemEngine::new())),
+            Arc::new(HeightLog::open(dir.path()).unwrap()),
+            None,
+            test_store_cfg(),
+        )
+        .unwrap();
+        let chain = new_chain(store, "mem", false, Some(TestGenesis::new(None, 0x01)));
+        chain.init().unwrap();
+
+        let err = chain.stop().unwrap_err();
+        assert!(err.to_string().contains("no close"), "got {err}");
+        assert!(!err.is_canonical_state_uncertain());
+        chain.check_not_halted().unwrap();
+    }
+
     #[test]
     fn spork_address_binding_persists_and_rejects_mismatch() {
         let dir = TempDir::new("spork_bind");

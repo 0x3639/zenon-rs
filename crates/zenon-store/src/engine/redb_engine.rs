@@ -2,6 +2,10 @@
 //!
 //! One `state.db` file per store directory, guarded by an exclusive [`DirLock`]; every commit
 //! is a single `Durability::Immediate` write transaction that also bumps `commit_tx_id`.
+//!
+//! An open after a crash takes no longer than any other: every commit also stores which pages of
+//! the file are in use (`set_quick_repair`), about 1 MiB for the 8 GiB of Alphanet. `redb` would
+//! have to find that out from the whole file otherwise, which takes minutes.
 
 use std::fs::File;
 use std::io;
@@ -11,9 +15,10 @@ use std::sync::Arc;
 
 use redb::{
     Builder, CompactionMode, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
-    TableDefinition,
+    TableDefinition, WriteTransaction,
 };
 use zenon_common::fs_lock::{DirLock, FileLockError};
+use zenon_common::sync::RwLock;
 
 use super::unchanged_file::UnchangedFile;
 use super::{
@@ -61,8 +66,18 @@ fn map_redb_err(err: impl Into<redb::Error>) -> StoreError {
 
 /// `redb`-backed engine holding an exclusive directory lock for its lifetime.
 pub struct RedbEngine {
-    db: Database,
+    /// `None` once it is closed.
+    db: RwLock<Option<Database>>,
     _lock: DirLock,
+}
+
+/// Begins a transaction that is on disk when its commit returns, see the module documentation.
+fn begin_write(db: &Database) -> Result<WriteTransaction, StoreError> {
+    let mut tx = db.begin_write().map_err(map_redb_err)?;
+    tx.set_durability(Durability::Immediate)
+        .map_err(map_redb_err)?;
+    tx.set_quick_repair(true);
+    Ok(tx)
 }
 
 impl RedbEngine {
@@ -106,19 +121,22 @@ impl RedbEngine {
     }
 
     fn with_tables(db: Database, lock: DirLock) -> Result<Self, StoreError> {
-        let mut tx = db.begin_write().map_err(map_redb_err)?;
-        tx.set_durability(Durability::Immediate)
-            .map_err(map_redb_err)?;
+        let tx = begin_write(&db)?;
         for def in TABLES {
             tx.open_table(def).map_err(map_redb_err)?;
         }
         tx.commit().map_err(map_redb_err)?;
-        Ok(Self { db, _lock: lock })
+        Ok(Self {
+            db: RwLock::new(Some(db)),
+            _lock: lock,
+        })
     }
 
     /// Gives the space of deleted rows back to the file system. No snapshot may be left.
     pub(crate) fn compact(&mut self) -> Result<(), StoreError> {
-        self.db
+        let mut db = self.db.write();
+        db.as_mut()
+            .ok_or(StoreError::Closed)?
             .compact(CompactionMode::default())
             .map_err(map_redb_err)?;
         Ok(())
@@ -163,7 +181,9 @@ impl StateSnapshot for RedbSnapshot {
 
 impl StateBackend for RedbEngine {
     fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
-        let tx = self.db.begin_read().map_err(map_redb_err)?;
+        let db = self.db.read();
+        let db = db.as_ref().ok_or(StoreError::Closed)?;
+        let tx = db.begin_read().map_err(map_redb_err)?;
         let mut opened = Vec::with_capacity(TableId::COUNT);
         for def in TABLES {
             opened.push(tx.open_table(def).map_err(map_redb_err)?);
@@ -183,9 +203,8 @@ impl StateBackend for RedbEngine {
 
     fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
         let ops = batch.into_sorted()?;
-        let mut tx = self.db.begin_write().map_err(map_redb_err)?;
-        tx.set_durability(Durability::Immediate)
-            .map_err(map_redb_err)?;
+        let db = self.db.read();
+        let tx = begin_write(db.as_ref().ok_or(StoreError::Closed)?)?;
         let tx_id = {
             let mut meta = tx
                 .open_table(TABLES[TableId::NomMeta.idx()])
@@ -224,6 +243,12 @@ impl StateBackend for RedbEngine {
         tx.commit().map_err(map_redb_err)?;
         Ok(tx_id)
     }
+
+    /// Also gives the free space at the end of the file back.
+    fn close(&self) -> Result<(), StoreError> {
+        let db = self.db.write().take();
+        db.map_or(Ok(()), |db| db.close().map_err(map_redb_err))
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +256,72 @@ mod tests {
     use zenon_common::fs_lock::ScratchDir;
 
     use super::*;
+
+    fn batch(n: u8) -> WriteBatch {
+        let mut batch = WriteBatch::new();
+        for i in 0..200u8 {
+            batch.put(TableId::NomState, vec![i, i % n.max(1)], vec![n; 100]);
+        }
+        batch
+    }
+
+    /// Opens what a crash would leave of the store in `dir`, but repairs nothing.
+    fn open_after_a_crash(dir: &Path) -> Result<Database, redb::DatabaseError> {
+        let left = ScratchDir::new("zenon_store_redb_crash").unwrap();
+        let file = left.path().join(DB_FILE);
+        std::fs::copy(dir.join(DB_FILE), &file).unwrap();
+        Builder::new()
+            .set_repair_callback(|repair| repair.abort())
+            .open(file)
+    }
+
+    /// A repair reads all of the file, and there are gigabytes of it.
+    #[test]
+    fn a_start_after_a_crash_repairs_nothing() {
+        let dir = ScratchDir::new("zenon_store_redb_no_repair").unwrap();
+        let check = |when: &str| {
+            if let Err(err) = open_after_a_crash(dir.path()) {
+                panic!("{when}: {err}");
+            }
+        };
+        let mut engine = RedbEngine::open(dir.path(), 1 << 20).unwrap();
+        check("a new store");
+        for n in 0..5 {
+            engine.commit_batch(batch(n)).unwrap();
+            check(&format!("commit {n}"));
+        }
+        engine.compact().unwrap();
+        drop(engine);
+        let _engine = RedbEngine::open(dir.path(), 1 << 20).unwrap();
+        check("opened again");
+    }
+
+    #[test]
+    fn a_closed_engine_has_let_go_of_the_file() {
+        let dir = ScratchDir::new("zenon_store_redb_close").unwrap();
+        let mut engine = RedbEngine::open(dir.path(), 1 << 20).unwrap();
+        engine.commit_batch(batch(1)).unwrap();
+        // Only a database that was closed can be opened read-only.
+        let open = || redb::ReadOnlyDatabase::open(dir.path().join(DB_FILE));
+        assert!(matches!(
+            open(),
+            Err(redb::DatabaseError::DatabaseAlreadyOpen)
+        ));
+
+        engine.close().unwrap();
+        let db = open().unwrap();
+        let rows = db.begin_read().unwrap();
+        let rows = rows.open_table(TABLES[TableId::NomState.idx()]).unwrap();
+        assert_eq!(redb::ReadableTableMetadata::len(&rows).unwrap(), 200);
+
+        assert!(matches!(engine.snapshot().err(), Some(StoreError::Closed)));
+        assert!(matches!(
+            engine.commit_batch(batch(2)),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(engine.compact(), Err(StoreError::Closed)));
+        engine.close().unwrap();
+    }
 
     #[test]
     fn storage_database_closed_maps_to_store_closed() {
